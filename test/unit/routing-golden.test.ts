@@ -2,20 +2,18 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough, Readable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
 import { aliasesByProvider, loadConfig } from "../../src/config.js";
 import { runDoctor } from "../../src/doctor.js";
 import { MODEL_REGISTRY, buildRoutingTable, resolveModel } from "../../src/models.js";
-import { err, ok } from "../../src/result.js";
+import { ok } from "../../src/result.js";
 import { routingGolden } from "../fixtures/routing-golden.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 import { fakeAgy } from "../helpers/agy-fake-acp.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 import { settle } from "../helpers/cursor-fake-host.js";
 import { END, fixture as cursorRelay, request, say, user } from "../helpers/cursor-leg-fixture.js";
 import { count, toolCall } from "../helpers/cursor-session-rig.js";
@@ -43,13 +41,8 @@ const load = (active: boolean) => {
 const cliFixture = async (t: TestContext) => {
   const folders = await cliChildFolders();
   cleanUp(t, () => rm(folders.home, { recursive: true }));
-  const binaryPath = await writeFakeCursorAgent(folders.home, {
-    "--version": { stdout: "2026.11.9-build Fixture account\n" },
-    models: { stdout: "Available models\n\ncomposer-2.5 - Included\nclaude-opus-5-5-high - Paid\n\nTip: Fixture catalog\n" },
-  });
-  const options = { offlineDarwin: true, env: { NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1" } };
-  const config = await offlineDoctorConfig({ providers: { ...providers, agy: { ...providers.agy, binaryPath: "/fixture/bin/agy" },
-    cursor: { ...providers.cursor, binaryPath }, ollama: { enabled: false } } });
+  const options = { offlineDarwin: true, env: { NO_COLOR: "1" } };
+  const config = await offlineDoctorConfig({ providers: { ...providers, agy: { ...providers.agy, binaryPath: "/fixture/bin/agy" }, ollama: { enabled: false } } });
   await writeFile(folders.configFile, JSON.stringify(config), { mode: 0o600 });
   return { folders, config, run: (args: string[]) => runCliChild(folders, args, options) };
 };
@@ -139,12 +132,7 @@ test("pins the doctor JSON rows and off text for Cursor and agy", async (t) => {
   pinRouting("doctorJsonOff", await read());
 });
 
-const doctorReplies = {
-  version: "2026.11.9-build Fixture account\n", status: "Logged in\n",
-  models: "Available models\n\ncomposer-2.5 - Included\n\nTip: Fixture catalog\n",
-};
-
-test("pins the successful doctor rows with simulated CLIs", async (t) => {
+test("pins the successful doctor rows with a simulated agy and Cursor host", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "subswitch-doctor-golden-"));
   cleanUp(t, () => rm(dir, { recursive: true }));
   const fake = fakeAgy(dir);
@@ -155,18 +143,13 @@ test("pins the successful doctor rows with simulated CLIs", async (t) => {
     write: (line) => lines.push(line), readAuthFile: async () => "", listAgentFiles: async () => [], readTextFile: async () => "",
     httpGet: async () => ({ ok: true, status: 200, body: '{"name":"subswitch","version":"1.0.0"}' }),
     tlsConnect: async () => ({ kind: "reachable" }), color: false, ollama: noOllama,
-    cursorRunner: ok({ binaryPath: "/fixture/bin/cursor-agent", runner: { start: ({ kind }) => {
-      if (kind !== "version" && kind !== "status" && kind !== "models") return err("run_failed");
-      return ok({ stdin: new PassThrough(), stdout: Readable.from([Buffer.from(doctorReplies[kind])]),
-        stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup: () => {} });
-    } } }),
+    cursor: { locateSdk: () => ok({ version: "1.6.1" }), signInState: async () => ok({ source: "stored", expiresAtMs: Date.UTC(2099, 0, 1) }) },
     agy: { runner: fake.runner, prepareWorkspaces: async () => ok({
       create: async () => ok({ cwd: dir, bridgeName: "ssaaaaaaaaaaaaaaaa", evidencePath: dir }),
       check: async () => ok(undefined), remove: async () => ok(undefined),
     }) },
   }, loaded.configuredProviders);
-  const cursorVersion = mask(doctorRows(lines), /(?<=^  cursor version: +)\d+\.\d+\.\d+$/m, "<version>", "Cursor version");
-  pinRouting("doctorReady", `${code}\n${mask(cursorVersion, /(?<=^  agy version: +)\d+\.\d+\.\d+$/m, "<version>", "agy version")}`);
+  pinRouting("doctorReady", `${code}\n${mask(doctorRows(lines), /(?<=^  agy version: +)\d+\.\d+\.\d+$/m, "<version>", "agy version")}`);
 });
 
 test("pins Cursor and agy route refusals", async (t) => {

@@ -61,7 +61,7 @@ export const startCommand = (t: TestContext, folders: CliChildFolders, args: rea
   let ended: readonly [number | null, NodeJS.Signals | null] | undefined;
   child.once("close", (code, signal) => { ended = [code, signal]; });
   return {
-    child, output: () => output,
+    child, output: () => output, until,
     waitFor: (text: string) => until(text, () => output.includes(text)),
     end: async () => {
       await until("the end of the command", () => ended !== undefined);

@@ -9,18 +9,16 @@ import { z } from "zod";
 import { CURSOR_POOL_MODEL_IDS } from "../../src/cursor-models.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 describe("CLI models", { concurrency: 3 }, () => {
   for (const [mode, label] of [["auto", "auto (no block)"], ["off", "turned off (enabled: false)"]] as const) {
     it(`reports ${mode} Cursor without a provider file call, command or host probe`, async (t) => {
       const folders = await cliChildFolders();
       t.after(() => rm(folders.home, { recursive: true, force: true }));
-      const binaryPath = join(folders.configHome, "agent");
       await mkdir(folders.configHome);
-      await writeFile(binaryPath, "", { mode: 0o700 });
+      await writeFile(join(folders.configHome, "agent"), "", { mode: 0o700 });
       if (mode === "off") {
-        await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { enabled: false, binaryPath } } }));
+        await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { enabled: false } } }));
       }
 
       const result = await runCliChild(folders, ["models"], {
@@ -496,20 +494,6 @@ describe("CLI models --json", { concurrency: 3 }, () => {
       qualifier: "cursor:", aliasQualifier: "grok-build:", active: false, allowPaidModels: false,
       basePool: [...CURSOR_POOL_MODEL_IDS],
     });
-  });
-
-  it("displays only verified Cursor CLI IDs under the correct billing group", async (t) => {
-    const folders = await cliChildFolders();
-    t.after(() => rm(folders.home, { recursive: true, force: true }));
-    const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: [
-      "Available models", "", "grok-4.7-high - Included", "claude-opus-5-5-high - Paid", "grok-4.7 - Version", "unknown-id - Unknown",
-      "", "Tip: Fixture catalog", "",
-    ].join("\n") } });
-    await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { binaryPath, allowPaidModels: true } } }));
-    const run = await runCliChild(folders, ["models"], { env: { NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1" } });
-    assert.equal(run.code, 0);
-    assert.match(run.stdout, /base pool: cursor:grok-4\.7-high; paid: cursor:claude-opus-5-5-high \(can incur charges\)/);
-    assert.doesNotMatch(run.stdout, /cursor:(?:unknown-id|grok-4\.7\b(?!-high))/);
   });
 
   it("P5 — reports the static Cursor policy without a process, credential read or network probe", async (t) => {

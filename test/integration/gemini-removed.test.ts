@@ -92,7 +92,7 @@ it("records a doctor file call to the Codex fixture under Keychains", async (t) 
 });
 
 const doctorReport = z.object({ providers: z.array(z.strictObject({
-  id: z.string(), enabled: z.boolean(), state: z.string(), expiresAt: z.string().nullable(), renewable: z.boolean(),
+  id: z.string(), enabled: z.boolean(), state: z.string(), expiresAt: z.string().nullable(), renewable: z.boolean(), sdk: z.string().optional(),
 })) });
 
 const blockForms = [
@@ -121,10 +121,8 @@ for (const [tp, label, block] of blockForms) {
     assert.equal(json.code, 0, json.stderr);
     assert.deepEqual(doctorReport.parse(JSON.parse(json.stdout)).providers.find(row => row.id === "gemini"),
       { id: "gemini", enabled: false, state: "removed", expiresAt: null, renewable: false });
-    // Cursor's presence probe proves that the darwin child records a real Keychain call attempt.
-    const login = join(keychainsPath(relay.folders), "login.keychain-db");
-    assert.deepEqual(json.calls, ["execFile /usr/bin/security",
-      `keychain ${JSON.stringify(["find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", login])}`]);
+    // The Together call of text doctor proves that the darwin child records a Keychain call attempt.
+    assert.deepEqual(json.calls, []);
     assert.deepEqual({ text: doctor.fileCalls, json: json.fileCalls }, { text: [], json: [] },
       "Doctor must not directly access Keychain files");
 

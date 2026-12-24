@@ -49,7 +49,7 @@ it("opts in from the user config and exposes a CLI sign-in credential with no UR
   assert.deepEqual(credential, {
     kind: "cli-signin", displayName: "Grok Build SDK", active: true, loginCommand: "subswitch login cursor", binaryPath,
   });
-  assert.match(formatProviderBanner("cursor", 0, credential), /→ Cursor CLI$/);
+  assert.match(formatProviderBanner("cursor", 0, credential), /→ Grok Build SDK$/);
 });
 
 it("loads each current key, and binaryPath has one fixed notice and no part in the restart settings (TP-3)", () => {

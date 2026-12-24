@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, link, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { after, it, type TestContext } from "node:test";
 import { SDK_CALL, textDelta, toolEvent } from "../fixtures/cursor-sdk-events.js";
 import { cleanUp } from "../helpers/clean-up.js";
@@ -14,66 +14,59 @@ import { HOST_KEY, STORED_KEY } from "../helpers/cursor-host-child.js";
 import { follow, messageOf, request, resultFor, script, textBlock } from "../helpers/cursor-leg-fixture.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 
-const scenario = {
-  "--version": { stdout: "2026.11.29 Fixture build\n" },
-  status: { stdout: "Unparsed fixture status\n" },
-  models: { stdout: "Available models\n\ncomposer-2.5 - ​Fixture label\nclaude-opus-5-5-max - Fixture paid label\ncursor-grok-4.5-high - Fixture label\nclaude-opus-5-5-high - Fixture paid label\nunknown-model - Fixture label\n\nTip: Fixture tip\n" },
-};
+const install = installCursorServe();
+after(() => install.remove());
 
-const paidOnlyCatalog = "Available models\n\nclaude-opus-5-5-max - Fixture paid label\nclaude-opus-5-5-high - Fixture paid label\nunknown-model - Fixture label\n\nTip: Fixture tip\n";
-
-const setup = async (t: TestContext, catalog = scenario.models.stdout) => {
+type CursorBlock = Readonly<Record<string, unknown>>;
+/** A scratch home. Its state folder does not exist before the command. */
+const commandHome = async (t: TestContext, block?: CursorBlock) => {
   const folders = await cliChildFolders();
-  t.after(() => rm(folders.home, { recursive: true, force: true }));
-  const binaryPath = await writeFakeCursorAgent(folders.home, { ...scenario, models: { stdout: catalog } });
-  return { folders, binaryPath, state: join(folders.cacheHome, "subswitch") };
+  cleanUp(t, () => rm(folders.home, { recursive: true, force: true }));
+  const cursor = cursorFolders(folders);
+  const configure = async (changed?: CursorBlock) => writeFile(folders.configFile,
+    JSON.stringify(await offlineDoctorConfig({ providers: { ollama: { enabled: false }, ...(changed === undefined ? {} : { cursor: changed }) } })));
+  await configure(block);
+  const from = install.hosts().length;
+  return {
+    folders, cursor, configure, hosts: () => install.hosts().length - from,
+    signIn: async (fields: Readonly<Record<string, unknown>> = {}, mode = 0o600) => {
+      await mkdir(dirname(cursor.authFile), { recursive: true, mode: 0o700 });
+      await writeFile(cursor.authFile, JSON.stringify(privateSignIn(fields)));
+      await chmod(cursor.authFile, mode);
+    },
+    run: (args: readonly string[], env: Readonly<Record<string, string>> = {}, recordFsUnder = folders.cacheHome) =>
+      runCliChild(folders, args, { ...installedCommand(install, env), recordFsUnder }),
+    checkGone: () => checkNoHostStays(install, folders, from),
+  };
 };
+const linesOf = (stdout: string, pattern: RegExp): readonly string[] => stdout.split("\n").filter((line) => pattern.test(line));
+const cursorRows = (stdout: string) => linesOf(stdout, /^ {2}cursor[ .]/);
+const modelRows = (stdout: string) => linesOf(stdout, /^ {2}(?:cursor:|The Cursor account list)/);
+const MODELS_PREFIX = "  cursor:<model-id> or grok-build:<model-id>  →  ";
+const ROUTE_ENV = { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" };
 
-const options = (path: string, watch: string) => ({
-  env: { PATH: path, NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
-  recordFsUnder: watch,
-});
-
-const modelLine = (stdout: string): string => {
-  const rows = stdout.split("\n").filter((line) => /^\s+cursor:/.test(line));
-  assert.equal(rows.length, 1, "Show exactly one Cursor summary");
-  return rows.join("");
-};
-
-for (const command of ["doctor", "models"] as const) {
-  it(`${command} probes neither PATH nor Cursor folders before opt-in`, async (t) => {
-    const { folders, binaryPath } = await setup(t);
-    const candidate = join(folders.cacheHome, "agent");
-    await mkdir(folders.cacheHome);
-    await link(binaryPath, candidate);
-    const opts = options(folders.cacheHome, folders.cacheHome);
-    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { ollama: { enabled: false } } })));
-    const absent = await runCliChild(folders, [command], opts);
-    const calls = await readExecLog(folders);
-    assert.deepEqual(calls.filter((line) => line !== "execFile /usr/bin/security"), ["preload"]);
-
-    // The preload refuses the hard link as an executable. It still records discovery.
-    await writeFile(folders.execLog, "");
-    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: {} } })));
-    await runCliChild(folders, [command], opts);
-    const optedIn = await readExecLog(folders);
-    assert.ok(optedIn.includes(`fs.lstatSync ${candidate}`), "Record PATH discovery with the block");
-    assert.ok(optedIn.includes(`fs/promises.mkdir ${join(folders.cacheHome, "subswitch", "cursor-cwd")}`));
-    assert.ok(optedIn.includes(`spawn ${candidate}`), "Record the refused start with the block");
-    if (command === "models") {
-      assert.match(modelLine(absent.stdout), /cursor:<model-id>.*auto \(no block\)$/);
+for (const [block, models] of [[undefined, "auto (no block)"], [{ enabled: false }, "turned off (enabled: false)"]] as const) {
+  it(`doctor and models look for no Cursor file and start no host with ${block === undefined ? "no block" : "a block that is off"}`, async (t) => {
+    const { signIn, folders, hosts, run } = await commandHome(t, block);
+    await signIn();
+    for (const args of [["doctor"], ["models"], ["models", "--json"]]) {
+      await writeFile(folders.execLog, "");
+      const result = await run(args, { CURSOR_API_KEY: HOST_KEY, PATH: folders.cacheHome });
+      const calls = (await readExecLog(folders)).filter((line) => !/^(?:preload|network connect|tls\.connect|execFile \/usr\/bin\/security|keychain .*)$/.test(line));
+      assert.deepEqual(calls, [], args.join(" "));
+      if (args[0] === "doctor") assert.match(cursorRows(result.stdout).join("\n"), /^ {2}cursor auth: +not turned on [^\n]*$/);
+      else if (args.length === 1) assert.deepEqual(modelRows(result.stdout), [MODELS_PREFIX + models]);
     }
+    assert.equal(hosts(), 0);
   });
 }
 
-it("serve waits for a valid Cursor turn before the folder setup and the host start", async (t) => {
-  const install = installCursorServe();
-  cleanUp(t, () => install.remove());
+it("serve waits for a valid Cursor turn before the folder setup and the host start", async () => {
   for (const active of [false, true]) {
     const earlier = install.hosts().length;
     const relay = await startRelayChild({
       install, config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: active ? { cursor: {} } : {} },
-      env: (folders) => ({ ...options(folders.cacheHome, folders.cacheHome).env, CURSOR_API_KEY: HOST_KEY }),
+      env: (folders) => ({ ...ROUTE_ENV, PATH: folders.cacheHome, CURSOR_API_KEY: HOST_KEY }),
       recordFsUnder: "xdg-cache",
       prepare: async (folders) => {
         await mkdir(folders.cacheHome);
@@ -114,28 +107,13 @@ it("serve waits for a valid Cursor turn before the folder setup and the host sta
   }
 });
 
-const install = installCursorServe();
-after(() => install.remove());
-
-/** A scratch home. Its state folder does not exist before the command. */
-const commandHome = async (t: TestContext, config: Readonly<Record<string, unknown>> = { providers: { cursor: {} } }) => {
-  const folders = await cliChildFolders();
-  cleanUp(t, () => rm(folders.home, { recursive: true, force: true }));
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig(config)));
-  const from = install.hosts().length;
-  return {
-    folders, cursor: cursorFolders(folders), hosts: () => install.hosts().length - from,
-    run: (args: readonly string[], env: Readonly<Record<string, string>> = {}) => runCliChild(folders, args, installedCommand(install, env)),
-    checkGone: () => checkNoHostStays(install, folders, from),
-  };
-};
 const LOGIN = ["login", "cursor"];
 const loginUrl = "https://sign-in.example.test/login?flow=marker";
 
 it("login signs in through the real host with no terminal, prints the URL and no private text, and leaves no host (TP-10)", async (t) => {
   const stored = privateSignIn();
   install.configure({ stored, loginUrl });
-  const { folders, cursor, hosts, run, checkGone } = await commandHome(t);
+  const { folders, cursor, hosts, run, checkGone } = await commandHome(t, {});
   const config = await readFile(folders.configFile, "utf8");
   const started = performance.now();
   const result = await run(LOGIN);
@@ -154,7 +132,7 @@ it("login signs in through the real host with no terminal, prints the URL and no
   assert.equal(await readFile(folders.configFile, "utf8"), config);
   assert.ok(!existsSync(join(folders.home, ".cursor")));
   // The preload saw the start of the host and of no other program.
-  assert.deepEqual((await readExecLog(folders)).filter((line) => line !== "preload"), [`allowed spawn ${process.execPath}`]);
+  assert.deepEqual((await readExecLog(folders)).filter((line) => !/^(?:preload$|fs[./])/.test(line)), [`allowed spawn ${process.execPath}`]);
   checkPrivate(folders, [STORED_KEY], result.stdout, result.stderr);
 });
 
@@ -258,10 +236,11 @@ it("login stops its host when the terminal ends the host first, and when nobody 
   closed.checkGone();
 });
 
-it("a relay uses a new sign-in with no restart, also after an expired one, and the login leaves its open chat alone", async (t) => {
-  install.configure({ stored: privateSignIn(), loginUrl });
+it("a relay uses a new sign-in with no restart, also after an expired one, and no command touches its open chat", async (t) => {
+  install.configure({ stored: privateSignIn(), loginUrl, models: listed("grok-4.7") });
+  // The doctor of this config checks only addresses of this machine.
   const relay = await startRelayChild({
-    install, config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: {} }, env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
+    install, config: await offlineDoctorConfig({ providers: { cursor: {} } }), env: ROUTE_ENV,
   });
   cleanUp(t, () => relay.cleanup());
   await relay.waitFor("run `subswitch doctor`");
@@ -275,7 +254,8 @@ it("a relay uses a new sign-in with no restart, also after an expired one, and t
     assert.equal(response.status, 200, text);
     assert.deepEqual((await messageOf(response)).content, [textBlock(text)]);
   };
-  const login = async () => assert.equal((await runCliChild(relay.folders, LOGIN, installedCommand(install))).code, 0);
+  const command = (...args: readonly string[]) => runCliChild(relay.folders, args, installedCommand(install));
+  const login = async () => assert.equal((await command(...LOGIN)).code, 0);
 
   // With no stored file, no wait starts. The first request after the login works.
   const signedOut = await send(request(script(["update", textDelta("early")])));
@@ -295,13 +275,15 @@ it("a relay uses a new sign-in with no restart, also after an expired one, and t
   await writeFile(cursor.authFile, JSON.stringify(privateSignIn({ apiKeyExpiresAtMs: 1 })));
   assert.equal((await send(request(script(["update", textDelta("late")])))).status, 401);
   await login();
+  assert.match((await command("doctor")).stdout, /^ {2}cursor sign-in: +stored sign-in /m);
+  assert.match((await command("models")).stdout, /base pool: cursor:grok-4\.7$/m);
   assert.deepEqual(cursor.stores(relay.port), stores);
   await say("second");
   const call = held.content.find(({ type }) => type === "tool_use");
   const resumed = await messageOf(await send(follow(body, held, [resultFor(call ?? {}, "fixture result")])));
   assert.match(JSON.stringify(resumed.content), /fixture result/);
-  // Three starts: the relay and two logins. So the held run went on in the first host of the relay.
-  assert.equal(install.hosts().length, from + 3);
+  // One start for the relay and four for the commands. So the held run went on in the first host of the relay.
+  assert.equal(install.hosts().length, from + 5);
   assert.deepEqual(cursor.stores(), []);
   checkPrivate(relay.folders, [], relay.stdout, relay.stderr);
 });
@@ -310,19 +292,22 @@ const pathNotice = "  The Cursor route does not use providers.cursor.binaryPath.
 const noticesIn = (output: string): readonly string[] => output.split("\n").filter((line) => /binaryPath/.test(line));
 
 it("doctor gives one fixed notice for binaryPath, also in a block that is off, and keeps its exit code (TP-3)", async (t) => {
-  const { folders, binaryPath, state } = await setup(t);
-  const opts = options(folders.home, state);
-  const doctor = async (cursor: Record<string, unknown>, ...flags: readonly string[]) => {
-    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
-    return runCliChild(folders, ["doctor", ...flags], opts);
+  const binaryPath = "/fixture/private/agent";
+  const { signIn, configure, run } = await commandHome(t);
+  await signIn();
+  const doctor = async (block: CursorBlock, ...flags: readonly string[]) => {
+    await configure(block);
+    return run(["doctor", ...flags]);
   };
-  const off = await doctor({ enabled: false });
-  const offWithPath = await doctor({ enabled: false, binaryPath });
-  const on = await doctor({ binaryPath });
-  assert.deepEqual([off, offWithPath, on].map(({ stdout }) => noticesIn(stdout)), [[], [pathNotice], [pathNotice]]);
-  assert.equal(offWithPath.code, off.code);
-  assert.ok(!offWithPath.stdout.includes(binaryPath));
-
+  for (const enabled of [false, true]) {
+    const plain = await doctor({ enabled });
+    const withPath = await doctor({ enabled, binaryPath });
+    assert.deepEqual([plain, withPath].map(({ stdout }) => noticesIn(stdout)), [[], [pathNotice]]);
+    assert.equal(withPath.code, plain.code);
+    // The path changes no other row.
+    assert.deepEqual(cursorRows(withPath.stdout), cursorRows(plain.stdout));
+    assert.ok(!withPath.stdout.includes(binaryPath));
+  }
   const json = await doctor({ enabled: false }, "--json");
   const jsonWithPath = await doctor({ enabled: false, binaryPath }, "--json");
   assert.equal(jsonWithPath.code, json.code);
@@ -333,7 +318,7 @@ for (const enabled of [true, false]) {
   it(`serve gives one fixed warning at its start for binaryPath in a block with enabled ${enabled} (TP-3)`, async (t) => {
     const relay = await startRelayChild({
       config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: { cursor: { enabled, binaryPath: "/fixture/private/agent" } } },
-      env: { NO_COLOR: "1", PATH: "", SUBSWITCH_LIMIT_RECORDING: "0" }, offlineDarwin: true,
+      env: { ...ROUTE_ENV, PATH: "" }, offlineDarwin: true,
     });
     t.after(relay.cleanup);
     await relay.waitFor("run `subswitch doctor`");
@@ -345,75 +330,185 @@ for (const enabled of [true, false]) {
 
 for (const args of [["doctor"], ["serve", "--detach"]]) {
   it(`${args[0]} refuses a Cursor block in a project file before any Cursor lookup`, async (t) => {
-    const { folders, binaryPath, state } = await setup(t);
-    await writeFile(join(folders.home, "subswitch.config.json"), JSON.stringify({ providers: { cursor: { binaryPath } } }));
-    const opts = options(folders.home, state);
-    const result = await runCliChild(folders, args, { ...opts, env: { ...opts.env, SUBSWITCH_CONFIG: "" } });
+    const { folders, hosts, run } = await commandHome(t);
+    await writeFile(join(folders.home, "subswitch.config.json"), JSON.stringify({ providers: { cursor: {} } }));
+    const result = await run(args, { SUBSWITCH_CONFIG: "", CURSOR_API_KEY: HOST_KEY });
     assert.equal(result.code, 1);
     assert.match(result.stderr, /providers\.cursor not allowed in project configuration/);
     assert.deepEqual(await readExecLog(folders), ["preload"]);
+    assert.equal(hosts(), 0);
   });
 }
 
-it("reads the fake catalog once per doctor or models invocation from the neutral folder", async (t) => {
-  const { folders, binaryPath, state } = await setup(t);
-  const linkPath = join(folders.home, "cursor-link");
-  await symlink(binaryPath, linkPath);
-  const opts = options(folders.home, state);
-  const configure = async (cursor: { readonly allowPaidModels?: boolean }) => writeFile(folders.configFile,
-    JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath: linkPath, ...cursor } } })));
+const SDK_ROW = "  cursor SDK:         1.6.1";
+const paidRow = (state: string) => `  cursor paid models: ${state} — providers.cursor.allowPaidModels`;
 
+it("doctor shows the SDK, the source and the end of the sign-in from one host, and starts no program", async (t) => {
+  install.configure({});
+  const { folders, cursor, signIn, configure, hosts, run, checkGone } = await commandHome(t, { enabled: false });
+  const base = await run(["doctor"]);
   await configure({});
-  const doctor = await runCliChild(folders, ["doctor"], opts);
-  assert.ok(doctor.stdout.includes(binaryPath));
-  assert.ok(!doctor.stdout.includes(linkPath));
-  assert.match(doctor.stdout, /cursor sign-in: +WARN .*unknown/);
-  const base = await runCliChild(folders, ["models"], opts);
-  assert.equal(base.code, 0);
-  assert.match(modelLine(base.stdout), /cursor:<model-id>.*base pool only.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high$/);
-  assert.doesNotMatch(base.stdout, /paid:|cursor:claude-opus-5-5-max|cursor:claude-opus-5-5-high|unknown-model|Fixture/);
+  await signIn({ apiKeyExpiresAtMs: Date.UTC(2099, 0, 2, 3, 4, 5) });
+  await writeFile(folders.execLog, "");
+  const started = performance.now();
+  const stored = await run(["doctor"]);
+  assert.ok(performance.now() - started < 5_000, "The command must not wait for a timer");
+  assert.deepEqual(cursorRows(stored.stdout), [SDK_ROW, "  cursor sign-in:     stored sign-in (expires 2099-01-02T03:04:05.000Z)", paidRow("disabled")]);
+  assert.equal(stored.code, base.code);
+  assert.deepEqual((await readExecLog(folders)).filter((line) => line.includes("spawn ")), [`allowed spawn ${process.execPath}`]);
   await configure({ allowPaidModels: true });
-  const paid = await runCliChild(folders, ["models"], opts);
-  assert.equal(paid.code, 0);
-  assert.match(modelLine(paid.stdout),
-    /paid models allowed.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high; paid: cursor:claude-opus-5-5-max, cursor:claude-opus-5-5-high.*can incur charges/);
-  assert.doesNotMatch(base.stdout + paid.stdout, /providers\.cursor\.allowPaidModels/);
-  assert.doesNotMatch(doctor.stdout + doctor.stderr + paid.stdout, /Fixture|Unparsed/);
-
-  const trace = await readFile(join(folders.home, "trace.jsonl"), "utf8");
-  assert.deepEqual([...trace.matchAll(/"kind":"([^"]+)"/g)].map(([, kind]) => kind), ["--version", "status", "models", "models", "models"]);
-  assert.deepEqual([...trace.matchAll(/"cwd":"([^"]+)"/g)].map(([, cwd]) => cwd),
-    Array<string>(5).fill(join(state, "cursor-cwd")));
+  const key = await run(["doctor"], { CURSOR_API_KEY: HOST_KEY });
+  assert.deepEqual(cursorRows(key.stdout), [SDK_ROW, "  cursor sign-in:     CURSOR_API_KEY (from this shell; Cursor did not check it)", paidRow("enabled")]);
+  assert.equal(key.code, base.code);
+  assert.equal(hosts(), 2);
+  checkGone();
+  // The doctor asks for no model list, so it sends nothing to Cursor.
+  assert.ok(!cursor.calls().some((kind) => ["models", "login", "create"].includes(kind)));
+  checkPrivate(folders, [STORED_KEY, HOST_KEY], stored.stdout, stored.stderr, key.stdout, key.stderr);
 });
 
-it("lists only the paid group when the catalog has only paid models and the user opts in", async (t) => {
-  const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
-  const cursor = { binaryPath, allowPaidModels: true };
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
-  const result = await runCliChild(folders, ["models"], options(folders.home, state));
-  assert.equal(result.code, 0);
-  assert.match(modelLine(result.stdout),
-    /paid models allowed; paid: cursor:claude-opus-5-5-max, cursor:claude-opus-5-5-high \(can incur charges\)$/);
-  assert.doesNotMatch(result.stdout, /base pool:/);
+it("doctor fails with one fixed row that says what to do for each sign-in fault", async (t) => {
+  install.configure({ errorText: PRIVATE.error });
+  const { folders, cursor, signIn, hosts, run, checkGone } = await commandHome(t, {});
+  const signedOut = await run(["doctor"]);
+  const outRow = "  cursor sign-in:     FAIL (Subswitch has no valid Cursor sign-in. Run `subswitch login cursor`, or set CURSOR_API_KEY.)";
+  assert.deepEqual(cursorRows(signedOut.stdout), [SDK_ROW, outRow, paidRow("disabled")]);
+  assert.equal(signedOut.code, 1);
+  // A signed-out state needs no host.
+  assert.equal(hosts(), 0);
+  for (const [prepare, env, text] of [
+    [() => signIn({ apiKeyExpiresAtMs: 1 }), {}, /Run `subswitch login cursor`/],
+    [() => signIn({ version: 2 }), {}, /could not read the stored Cursor sign-in/],
+    [() => signIn({}, 0o644), {}, /sign-in is not private/],
+    [() => signIn(), { CURSOR_API_KEY: "marker key" }, /CURSOR_API_KEY/],
+  ] as const) {
+    await prepare();
+    const result = await run(["doctor"], env);
+    assert.equal(result.code, 1);
+    const [sdk, row = "", paid] = cursorRows(result.stdout);
+    assert.deepEqual([sdk, paid], [SDK_ROW, paidRow("disabled")]);
+    assert.match(row, /^ {2}cursor sign-in: +FAIL \(/);
+    assert.match(row, text);
+    assert.match(row, /subswitch login cursor/);
+    checkGone();
+    checkPrivate(folders, [STORED_KEY, "marker key"], result.stdout, result.stderr);
+  }
+  assert.ok(!cursor.calls().includes("login"));
 });
 
-it("lists no eligible models when the catalog has only paid models and the policy refuses them", async (t) => {
-  const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
-  const cursor = { binaryPath, allowPaidModels: false };
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
-  const result = await runCliChild(folders, ["models"], options(folders.home, state));
-  assert.equal(result.code, 0);
-  assert.match(modelLine(result.stdout), /base pool only; no eligible models listed$/);
-  assert.doesNotMatch(result.stdout, /claude-opus-5-5-max|claude-opus-5-5-high/);
+it("doctor names an absent or incompatible SDK, an unsafe folder and a host that does not start", async (t) => {
+  const missing = "The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.";
+  const bare = installCursorServe();
+  cleanUp(t, () => bare.remove());
+  await rm(join(bare.roots[0] ?? "", "@cursor"), { recursive: true });
+  const { folders, cursor, signIn, run, checkGone } = await commandHome(t, {});
+  await signIn();
+  const absent = await runCliChild(folders, ["doctor"], installedCommand(bare));
+  assert.deepEqual([absent.code, cursorRows(absent.stdout)], [1, [`  cursor SDK:         FAIL (${missing})`]]);
+  const absentModels = await runCliChild(folders, ["models"], installedCommand(bare));
+  assert.deepEqual([absentModels.code, modelRows(absentModels.stdout)], [0, [`${MODELS_PREFIX}base pool only; model list unknown: ${missing}`]]);
+  assert.equal(bare.hosts().length, 0);
+
+  install.configure({ failImport: true, errorText: PRIVATE.error });
+  const incompatible = await run(["doctor"]);
+  assert.equal(incompatible.code, 1);
+  assert.match(cursorRows(incompatible.stdout).join("\n"), /^ {2}cursor SDK: +FAIL \(The Cursor SDK is not compatible\./m);
+  checkGone();
+  checkPrivate(folders, [STORED_KEY], incompatible.stdout, incompatible.stderr);
+
+  await chmod(cursor.root, 0o755);
+  const unsafe = await run(["doctor"]);
+  assert.equal(unsafe.code, 1);
+  assert.match(cursorRows(unsafe.stdout).join("\n"), /^ {2}cursor host: +FAIL \(Subswitch could not use a private Cursor state folder\./m);
 });
 
-it("fails doctor before a spawn when the Cursor neutral folder is not private", async (t) => {
-  const { folders, binaryPath, state } = await setup(t);
-  await mkdir(state, { recursive: true, mode: 0o700 });
-  await symlink(folders.home, join(state, "cursor-cwd"));
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath } } })));
-  const doctor = await runCliChild(folders, ["doctor"], options(folders.home, state));
-  assert.equal(doctor.code, 1);
-  assert.match(doctor.stdout, /cursor\.binary: +FAIL .*Subswitch could not use a private Cursor state folder\./);
-  assert.ok((await readExecLog(folders)).every((line) => !line.includes("spawn ")));
+const listed = (...ids: readonly string[]) => ids.map((id) => ({ id, displayName: PRIVATE.name, description: PRIVATE.email }));
+const PLAN = "  The Cursor account list does not show what your plan includes.";
+
+it("models offers only known versions of the account list, by billing group, with one plan sentence", async (t) => {
+  const { folders, cursor, signIn, configure, hosts, run, checkGone } = await commandHome(t, {});
+  await signIn();
+  const all = listed("unknown-model", "claude-opus-5-5", "grok-4.7", "composer-2.5", "gpt-6.3-astra", "grok-4.7-high");
+  const paidOnly = listed("claude-opus-5-5");
+  const pool = "base pool: cursor:composer-2.5, cursor:grok-4.7";
+  for (const [models, changed, text] of [
+    [all, {}, `base pool only; ${pool}`],
+    [all, { allowPaidModels: true }, `paid models allowed; ${pool}; paid: cursor:claude-opus-5-5, cursor:gpt-6.3-astra (can incur charges)`],
+    [paidOnly, { allowPaidModels: true }, "paid models allowed; paid: cursor:claude-opus-5-5 (can incur charges)"],
+    [paidOnly, {}, "base pool only; no eligible models listed"],
+    [listed(), {}, "base pool only; no eligible models listed"],
+  ] as const) {
+    install.configure({ models });
+    await configure(changed);
+    const result = await run(["models"]);
+    assert.deepEqual([result.code, result.stderr], [0, ""]);
+    assert.deepEqual(modelRows(result.stdout), [MODELS_PREFIX + text, PLAN]);
+    checkGone();
+    checkPrivate(folders, [STORED_KEY, "unknown-model"], result.stdout);
+  }
+  assert.equal(hosts(), 5);
+  assert.equal(cursor.calls().filter((kind) => kind === "models").length, 5);
 });
+
+it("models keeps its exit code and gives one fixed row for a list that did not come", async (t) => {
+  const { folders, signIn, hosts, run, checkGone } = await commandHome(t, {});
+  const signedOut = await run(["models"]);
+  assert.deepEqual([signedOut.code, modelRows(signedOut.stdout), hosts()],
+    [0, [MODELS_PREFIX + "base pool only; model list unknown: Subswitch has no valid Cursor sign-in. Run `subswitch login cursor`, or set CURSOR_API_KEY."], 0]);
+  await signIn();
+  for (const [name, text] of [["AuthenticationError", /subswitch login cursor/], ["NetworkError", /./], ["RateLimitError", /./], ["Error", /./]] as const) {
+    install.configure({ modelsFail: { name }, errorText: PRIVATE.error });
+    const result = await run(["models"]);
+    assert.deepEqual([result.code, result.stderr], [0, ""]);
+    const [row = "", ...rest] = modelRows(result.stdout);
+    assert.deepEqual(rest, []);
+    assert.ok(row.startsWith(MODELS_PREFIX + "base pool only; model list unknown: "));
+    assert.match(row, text);
+    checkGone();
+    checkPrivate(folders, [STORED_KEY], result.stdout);
+  }
+});
+
+it("doctor --json and models --json start no host and load no SDK, also with a sign-in", async (t) => {
+  install.configure({ models: listed("grok-4.7") });
+  const { folders, cursor, signIn, hosts, run } = await commandHome(t, {});
+  const cursorOf = async (env: Readonly<Record<string, string>> = {}) => {
+    const result = await run(["doctor", "--json"], env);
+    assert.deepEqual([result.code, result.stderr], [0, ""]);
+    checkPrivate(folders, [STORED_KEY, HOST_KEY, "marker key"], result.stdout);
+    const { schema, providers } = JSON.parse(result.stdout) as { schema: number; providers: readonly { id: string }[] };
+    assert.equal(schema, 1);
+    return providers.find(({ id }) => id === "cursor");
+  };
+  const row = (state: string) => ({ id: "cursor", enabled: true, state, expiresAt: null, renewable: false, sdk: "present" });
+  assert.deepEqual(await cursorOf(), row("signed_out"));
+  assert.deepEqual(await cursorOf({ CURSOR_API_KEY: HOST_KEY }), row("signed_in"));
+  assert.ok(!existsSync(cursor.root));
+  await signIn();
+  await writeFile(folders.execLog, "");
+  assert.deepEqual(await cursorOf(), row("signed_in"));
+  const calls = await readExecLog(folders);
+  // One check of the directory entry, and no read of the file.
+  assert.deepEqual(calls.filter((line) => line.includes(cursor.authFile)), [`fs.lstatSync ${cursor.authFile}`]);
+  assert.ok(!calls.some((line) => line.includes("spawn ")));
+  assert.deepEqual(await cursorOf({ CURSOR_API_KEY: "marker key" }), row("unknown"));
+  assert.equal((await run(["models", "--json"])).code, 0);
+  assert.deepEqual([hosts(), cursor.calls()], [0, []]);
+});
+
+for (const command of ["doctor", "models"]) {
+  it(`${command} stops its host after Ctrl+C, SIGTERM and a closed terminal`, async (t) => {
+    install.configure({ slowImport: true });
+    const { folders, cursor, signIn, hosts, checkGone } = await commandHome(t, {});
+    await signIn();
+    for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
+      const before = hosts();
+      const running = startCommand(t, folders, [command], installedCommand(install));
+      await running.until("a host with its store", () => hosts() > before && cursor.stores().length === 1);
+      running.child.kill(signal);
+      assert.deepEqual(await running.end(), [code, null]);
+      assert.equal(hosts(), before + 1);
+      checkGone();
+    }
+  });
+}

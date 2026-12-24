@@ -1,7 +1,7 @@
 // Base capture from d65b686. The Cursor streams and the restart input are captures of the SDK route. Keep these literals independent of the source.
 export const routingGolden = {
   banner: `subswitch ready — http://127.0.0.1:<port>
-  cursor  4 models  → Cursor CLI
+  cursor  4 models  → Grok Build SDK
   agy  12 models  → agy CLI
   run \`subswitch doctor\` to verify setup
 
@@ -48,7 +48,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   →  agy:gemini-4-neon  agy  gen:4  enabled  (direct)
   →  agy:gemini-4-carbon  agy  gen:4  enabled  (direct)
   agy  12 models  → agy CLI
-  cursor:<model-id> or grok-build:<model-id>  →  base pool only; base pool: cursor:composer-2.5
+  cursor:<model-id> or grok-build:<model-id>  →  base pool only; model list unknown: Subswitch has no valid Cursor sign-in. Run \`subswitch login cursor\`, or set CURSOR_API_KEY.
 `,
 
   modelsLegacy: `{
@@ -127,21 +127,20 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "danglingAliases": []
 }`,
 
-  doctorJsonOn: `{"id":"cursor","enabled":true,"state":"unknown","expiresAt":null,"renewable":false}
+  doctorJsonOn: `{"id":"cursor","enabled":true,"state":"signed_out","expiresAt":null,"renewable":false,"sdk":"absent"}
 {"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false}`,
 
   doctorOff: `1
   cursor auth:        not turned on (add a "providers.cursor" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)
   agy auth:           not turned on (run \`subswitch login agy\`)`,
 
-  doctorJsonOff: `{"id":"cursor","enabled":false,"state":"unknown","expiresAt":null,"renewable":false}
+  doctorJsonOff: `{"id":"cursor","enabled":false,"state":"signed_out","expiresAt":null,"renewable":false,"sdk":"absent"}
 {"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false}`,
 
   doctorReady: `1
-  cursor.binary:      "/fixture/bin/cursor-agent"
-  cursor version:     <version>
-  cursor sign-in:     signed in
-  cursor paid models: disabled (1 base pool available) — providers.cursor.allowPaidModels
+  cursor SDK:         1.6.1
+  cursor sign-in:     stored sign-in (expires 2099-01-01T00:00:00.000Z)
+  cursor paid models: disabled — providers.cursor.allowPaidModels
   agy.binary:         "/mock/bin/agy"
   agy layout:         native
   agy version:        <version>

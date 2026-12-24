@@ -18,7 +18,7 @@ import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
 import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { isTrustedBinaryFile, type AppBundleTrustFs, type BinaryTrustFs } from "./binary-trust.js";
-import { selectCursorAuth } from "./cursor-auth.js";
+import { cursorKeyEnvPresence, probeCursorStoredSignIn, selectCursorAuth } from "./cursor-auth.js";
 import { createCursorCliProvider, type CursorCliDeps, type CursorStartup } from "./cursor-cli-provider.js";
 import type { CursorLegLimits } from "./cursor-handler.js";
 import { createCursorHost, type CursorHost, type CursorHostDeps } from "./cursor-host.js";
@@ -49,7 +49,6 @@ import { createKimiNativeStore } from "./kimi-native-store.js";
 import { readDoctorFile } from "./doctor-file-read.js";
 import type { DoctorJsonDeps } from "./doctor-json.js";
 import { createKimiHandler } from "./kimi-handler.js";
-import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -372,15 +371,10 @@ export function liveOllamaDeps({ env = process.env, home = homedir(), childSpawn
   };
 }
 
-const loginKeychainDeps = () => ({
-  env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
-  exec: promisify(execFile), setTimer: scheduleTimer,
-});
-
 /** Give JSON doctor only local reads and presence probes. */
 export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   const readers = liveApiKeyReaderDeps();
-  const { env, platform } = readers.together;
+  const { platform } = readers.together;
   const apiKeys = mapKeyProviders(id => {
     const spec = PROVIDER_KEY_SPECS[id];
     const { env: keyEnv } = readers[id];
@@ -388,9 +382,12 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
     return { env: () => apiKeyEnvPresence(keyEnv, spec), probe: reader.keychainItemPresence };
   });
   const { openStore } = liveKimiStoreDeps();
-  const { probe } = createKeychainReader(loginKeychainDeps());
   return {
-    now: Date.now, platform, home: env.HOME, apiKeys,
+    now: Date.now, platform, apiKeys,
+    cursor: {
+      locateSdk: locateCursorSdk, key: () => cursorKeyEnvPresence(process.env),
+      stored: () => probeCursorStoredSignIn(cursorHostHome(process.env, homedir())),
+    },
     ollama: liveOllamaDoctorDeps(),
     readBoundedFile: readDoctorFile,
     readKimi: async (path, signal) => {
@@ -401,8 +398,6 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
         return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
       }
     },
-    probeKeychain: probe,
-    lstat: (path) => lstat(path),
   };
 };
 

@@ -1,4 +1,7 @@
 import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type LoadConfigResult, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { CURSOR_COMMAND_ERRORS } from "./cursor-errors.js";
+import type { CursorHostFault } from "./cursor-host.js";
+import type { CursorModelList } from "./cursor-host-connection.js";
 import { CURSOR_ALIAS_QUALIFIER, CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -8,6 +11,7 @@ import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } f
 
 import { CONTROL_CHARS } from "./logger.js";
 import { redactCredentials } from "./errors.js";
+import type { Result } from "./result.js";
 import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
 const BANNER_HOST: CredentialKindTable<string> = {
@@ -21,7 +25,7 @@ const BANNER_HOST: CredentialKindTable<string> = {
       return baseUrl;
     }
   },
-  "cli-signin": () => "Cursor CLI",
+  "cli-signin": () => "Grok Build SDK",
   "acp-cli": () => "agy CLI",
   local: () => "local",
 };
@@ -164,6 +168,39 @@ export const modelRedirectRows = (config: Config) => {
     if (result.ok && result.value.kind === "dead") return { ...row, targets, status: "dead", reason: "route_removed" } as const;
     return { ...row, targets, status: "on", reason: "ok" } as const;
   });
+};
+
+/** The Cursor lines of `models`. The account list is only necessary for a config with a block. */
+export const formatCursorModels = (
+  { providers: { cursor } }: Config, listed?: Result<CursorModelList, CursorHostFault>,
+): readonly string[] => {
+  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id> or ${CURSOR_ALIAS_QUALIFIER}<model-id>  →  `;
+  const state = providerState("cursor", cursor);
+  switch (state.kind) {
+    case "auto": return [`${prefix}auto (no block)`];
+    case "off": return [`${prefix}turned off (enabled: false)`];
+    case "removed": return [`${prefix}removed`];
+    case "configured": break;
+    default: {
+      const exhaustive: never = state;
+      return exhaustive;
+    }
+  }
+  const { allowPaidModels } = cursor;
+  const summary = `${prefix}${allowPaidModels ? "paid models allowed" : "base pool only"}`;
+  if (listed === undefined) return [summary];
+  if (!listed.ok) return [`${summary}; model list unknown: ${CURSOR_COMMAND_ERRORS[listed.error]}`];
+
+  // Offer only the versions of the compiled table. Their billing is known, and the route accepts their IDs.
+  const account = new Set(listed.value.map(({ id }) => id));
+  const names = (billing: ReturnType<typeof cursorBillingState>): string => CURSOR_FAMILIES
+    .filter((version) => account.has(version.id) && cursorBillingState(version) === billing)
+    .map(({ id }) => `${CURSOR_MODEL_QUALIFIER}${id}`).join(", ");
+  const pool = names("pool");
+  const paid = allowPaidModels ? names("paid-only") : "";
+  const groups = [...(pool === "" ? [] : [`base pool: ${pool}`]), ...(paid === "" ? [] : [`paid: ${paid} (can incur charges)`])];
+  return [`${summary}; ${groups.length > 0 ? groups.join("; ") : "no eligible models listed"}`,
+    "  The Cursor account list does not show what your plan includes."];
 };
 
 export const cursorPolicy = ({ providers: { cursor } }: Config) => ({
