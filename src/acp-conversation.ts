@@ -302,7 +302,8 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
 
   type Event =
     | { readonly type: "request"; readonly body: AcpRequest; readonly reply: Reply;
-        readonly tail: readonly AcpHistoryMessage[]; readonly key: AcpHistoryKey; readonly base: AcpHistoryKey }
+        readonly tail: readonly AcpHistoryMessage[]; readonly key: AcpHistoryKey; readonly base: AcpHistoryKey;
+        readonly deadlineAt: number | undefined }
     | { readonly type: "disconnect" | "window" | "idle_deadline" | "cancel_deadline" | "shutdown" }
     | { readonly type: "permission_rejected"; readonly id: string | undefined; readonly reason: "late_tool_call" | undefined }
     | { readonly type: "call" | "lost"; readonly turn: Turn; readonly call: AcpBridgeCall }
@@ -696,11 +697,13 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     slot.turn = turn;
     return turn;
   };
-  const prompt = (slot: Slot, turn: Turn, reply: Reply, text: string): void => {
+  const prompt = (slot: Slot, turn: Turn, reply: Reply, text: string, deadlineAt?: number): void => {
     const session = slot.session;
     if (session === undefined) { stop(slot, "process_exited"); return; }
     phase(slot, { type: "preparing", reply });
-    armDeadline(slot, turn, limits.requestTimeoutMs);
+    const remaining = deadlineAt === undefined ? limits.requestTimeoutMs : deadlineAt - now();
+    if (remaining <= 0) { stop(slot, "turn_timeout"); return; }
+    armDeadline(slot, turn, remaining);
     attest(slot, turn, "prompt", () => {
       if (reply.signal.aborted) { stop(slot); return; }
       phase(slot, { type: "streaming", reply });
@@ -760,7 +763,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     });
   };
   const admit = (slot: Slot, event: Extract<Event, { type: "request" }>): TurnOutcome => {
-    const { body, reply, tail, key, base } = event;
+    const { body, reply, tail, key, base, deadlineAt } = event;
     const state = slot.state;
     if (state.type !== "held" && state.type !== "idle") return err("conversation_busy");
     if (slot.tools.digest !== body.toolDigest) return refuse(slot, "tool_list_changed");
@@ -792,11 +795,10 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     const turn = slot.turn;
     if (turn === undefined) return refuse(slot, "result_not_used");
     const entries = [...turn.entries.values()];
-    const expires = now() + limits.requestTimeoutMs;
     const answers = checkResults(slot, turn, body, tail);
     if (!answers.ok) return answers;
-    if (policy.limitScope === "reply") {
-      const remaining = expires - now();
+    if (deadlineAt !== undefined) {
+      const remaining = deadlineAt - now();
       if (remaining <= 0) return refuse(slot, "turn_timeout");
       armDeadline(slot, turn, remaining);
     }
@@ -879,12 +881,15 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     return policy.admitPermission({ tool, callId, tools, held, turn });
   };
 
-  const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot,
-    previous?: Session): void => {
+  const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply,
+    { evict, previous, deadlineAt }: { readonly evict: Slot | undefined; readonly previous: Session | undefined;
+      readonly deadlineAt: number | undefined }): void => {
     slots.add(slot);
     const turn = makeTurn(slot, body, key);
+    if (deadlineAt !== undefined) armDeadline(slot, turn, Math.max(0, deadlineAt - now()));
     const launch = async (): Promise<void> => {
       if (slot.state.type !== "starting") return;
+      if (deadlineAt !== undefined && now() >= deadlineAt) { stop(slot, "turn_timeout"); return; }
       const carry = previous?.rotation?.carry();
       const context: StartContext<E, C> = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
         ...(carry === undefined ? {} : { carry }),
@@ -898,7 +903,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       if (!result.ok) { dispatch(slot, { type: "failure", error: result.error, detail: result.detail }); return; }
       if (slot.state.type !== "starting") { await result.value.stop(); return; }
       slot.session = result.value;
-      prompt(slot, turn, reply, text);
+      prompt(slot, turn, reply, text, deadlineAt);
     };
     const run = (): void => {
       slot.launch = Promise.resolve().then(launch).catch(() => { stop(slot, "start_failed"); });
@@ -948,6 +953,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     }
     const matches = [...slots].filter(({ state }) => (state.type === "held" || state.type === "idle") && priorKey.ok && state.key === priorKey.value);
     const held = matches.find(({ state }) => state.type === "held");
+    const deadlineAt = held !== undefined && policy.limitScope === "reply" ? now() + limits.requestTimeoutMs : undefined;
     if (matches.length > 1) {
       const error = policy.unmatchedResults === "end" && (hasResults || held !== undefined) ? "tool_results_mismatch"
         : resultIds.length > 0 ? "result_not_used" : "conversation_busy";
@@ -1023,7 +1029,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     if (matched !== undefined && (matched.state.type === "held" || !hasResults)) {
       const due = policy.rotation && matched.state.type === "held" && matched.session?.rotation?.due() === true;
       if (!due && !acpListGrew(matched.tools, body)) {
-        return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value });
+        return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value, deadlineAt });
       }
       const admitted = admitReplacement(matched, body, newTail);
       if (!admitted.ok) return admitted;
@@ -1062,10 +1068,11 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     const text = renderAcpHistory(body.systemText, history, limits.maxPromptBytes, body.listed);
     // This request can never pass. A held process must not wait for its result.
     if (!text.ok) return replaced?.state.type === "held" ? refuse(replaced, text.error) : text;
+    if (replaced !== undefined && deadlineAt !== undefined && now() >= deadlineAt) return refuse(replaced, "turn_timeout");
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
     const slot: Slot = { id: `${policy.conversationIdPrefix}${++next}`, model, tools: { names: new Set(body.tools.map(({ name }) => name)), digest: body.toolDigest },
       systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply } };
-    start(slot, body, key.value, text.value, reply, evict, policy.rotation ? replaced?.session : undefined);
+    start(slot, body, key.value, text.value, reply, { evict, previous: policy.rotation ? replaced?.session : undefined, deadlineAt });
     if (replaced !== undefined) slot.turn?.keys.add(priorKey.value);
     return ok(undefined);
   };

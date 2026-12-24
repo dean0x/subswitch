@@ -605,6 +605,35 @@ const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => 
   return { ...first, replace: () => h.submit(history, { tools: FOUND_TOOLS }) };
 };
 
+it("counts result validation time in the reply deadline for a replacement", async () => {
+  let validate = () => {};
+  const h = rig({ limitScope: "reply" }, { ...oneSlot, requestTimeoutMs: 100 }, {
+    admitResults: () => { validate(); return true; },
+  });
+  const { peer: p, replace } = await search(h);
+  validate = () => { h.advance(100); };
+  assert.deepEqual(replace().submitted, err("turn_timeout"));
+  await tick();
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
+  assert.equal(h.peers.length, 1);
+});
+
+it("keeps one reply deadline while a replacement waits for cleanup", async () => {
+  const h = rig({ limitScope: "reply", fullSlots: "release_oldest_held" }, { ...oneSlot, requestTimeoutMs: 100 });
+  const { peer: p, replace } = await search(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  const next = replace();
+  assert.ok(next.submitted.ok);
+  h.advance(99);
+  assert.deepEqual(next.errors, []);
+  h.advance(1);
+  assert.deepEqual(next.errors, [["turn_timeout", undefined]]);
+  gate.resolve();
+  await tick();
+  assert.equal(h.peers.length, 1);
+});
+
 it("passes the stopped session carry on a tool-search replacement", async () => {
   const h = rig({ rotation: true }, oneSlot);
   const { peer: p, replace } = await search(h);
