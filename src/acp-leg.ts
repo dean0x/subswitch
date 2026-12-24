@@ -260,6 +260,7 @@ const startSession = <W extends Workspace, E extends string, H>(
     if (!opened.ok) { await stop(); return opened; }
     const checkControls: Session<E, H>["checkControls"] = (phase) => controls.checkControls(workspace, phase);
     const prompt: Session<E, H>["prompt"] = async (text, timeoutMs) => {
+      if (timeoutMs === undefined) return err("acp_protocol");
       const result = await acp.prompt([{ type: "text", text }], timeoutMs);
       if (!result.ok) return result;
       const checked = await controls.afterPrompt(workspace);

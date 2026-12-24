@@ -26,7 +26,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
-  usageScope: "prompt", maxTurnCalls: 8,
+  usageScope: "prompt", limitScope: "prompt", maxTurnCalls: 8,
   lostResults: () => "refuse",
   reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
@@ -36,7 +36,7 @@ type Deps = AcpConversationDeps<"sample_error">;
 type Peer = ReturnType<typeof peer>;
 const peer = (context: Parameters<Deps["start"]>[0]) => {
   const operations: string[] = [];
-  const prompts: { text: string; timeout: number }[] = [];
+  const prompts: { text: string; timeout: number | undefined }[] = [];
   const sessionId = {};
   let requestId = 0;
   let pending = deferred<Awaited<ReturnType<AcpSession<"sample_error">["prompt"]>>>();
@@ -125,8 +125,52 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
   await tick();
   const call = start.reply.calls[0];
   assert.ok(call);
-  return { ...start, id: call.id, history: [...start.history, assistant([call])] };
+  const text = start.reply.text.join("");
+  const blocks = text === "" ? [call] : [{ type: "text", text }, call];
+  return { ...start, id: call.id, history: [...start.history, assistant(blocks)] };
 };
+
+const oneSlot = { maxConversations: 1, maxActivePrompts: 1 };
+
+for (const limitScope of ["prompt", "reply"] as const) {
+  it(`counts held time only with a prompt deadline: ${limitScope}`, async () => {
+    const h = rig({ limitScope }, { ...oneSlot, requestTimeoutMs: 100 });
+    const { id, history, peer: p } = await held(h);
+    h.advance(100);
+    assert.deepEqual(p.operations, limitScope === "prompt" ? ["cancel", "stop"] : []);
+    assert.deepEqual(p.prompts.map(({ timeout }) => timeout), [limitScope === "prompt" ? 100 : undefined]);
+    if (limitScope === "prompt") return;
+    const resumed = h.submit([...history, user([result(id)])]);
+    assert.ok(resumed.submitted.ok);
+    h.advance(99);
+    assert.deepEqual(resumed.errors, []);
+    h.advance(1);
+    assert.deepEqual(resumed.errors, [["turn_timeout", undefined]]);
+  });
+
+  it(`gives each reply a new output cap and ends at equality: ${limitScope}`, async () => {
+    const h = rig({ limitScope }, { ...oneSlot, maxRunOutputTokens: 3 });
+    const { id, history, peer: p } = await held(h, (p) => p.text("12345678"));
+    const resumed = h.submit([...history, user([result(id)])]);
+    assert.ok(resumed.submitted.ok);
+    await tick();
+    p.text("abcdefghijkl");
+    assert.deepEqual(resumed.text, [limitScope === "prompt" ? "abcd" : "abcdefghijkl"]);
+    assert.deepEqual(resumed.ends, ["max_tokens"]);
+  });
+
+  it(`charges hidden text and tool input only with reply limits: ${limitScope}`, async () => {
+    const h = rig({ limitScope }, { ...oneSlot, maxRunOutputTokens: 2 });
+    const { peer: p, reply } = await begin(h);
+    p.context.onUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "123456" } });
+    p.call();
+    h.advance(10);
+    await tick();
+    assert.deepEqual(reply.text, []);
+    assert.deepEqual(reply.ends, limitScope === "prompt" ? [] : ["max_tokens"]);
+    assert.equal(reply.calls.length, limitScope === "prompt" ? 1 : 0);
+  });
+}
 
 it("restarts the idle timer on a hidden thought", async () => {
   const h = rig({}, { streamIdleTimeoutMs: 50 });

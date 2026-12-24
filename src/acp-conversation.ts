@@ -45,7 +45,7 @@ export interface AcpConversationReply<E extends string = never> {
 export interface AcpSession<E extends string = never, H = never> {
   readonly bridgeName: string;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
-  readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<E, PromptEnd>>;
+  readonly prompt: (text: string, timeoutMs: number | undefined) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
   readonly revoke: () => void;
   /** Revoke the MCP binding and stop the process group. Settle after cleanup. */
@@ -107,6 +107,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly finalStatus: (update: ObjectValue, open: number, held: number) => boolean;
   readonly usageScope: "prompt" | "record_only";
   readonly reuseAfterCancel: boolean;
+  readonly limitScope: "prompt" | "reply";
   readonly repeat: "non_stream" | "any";
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
@@ -224,6 +225,7 @@ export const createAcpConversations = <E extends string, H = never>(
     segment: Segment;
     buffer: string[];
     bufferedBytes: number;
+    bufferedHiddenBytes: number;
     inputBytes: number;
     outputBytes: number;
     readonly maxBytes: number;
@@ -305,7 +307,12 @@ export const createAcpConversations = <E extends string, H = never>(
     slot.unlisten = () => { reply.signal.removeEventListener("abort", disconnect); };
   };
   const stopSilence = (turn: Turn): void => { turn.silence?.(); delete turn.silence; };
-  const stopTimers = (turn: Turn): void => { turn.deadline?.(); delete turn.deadline; stopSilence(turn); };
+  const stopDeadline = (turn: Turn): void => { turn.deadline?.(); delete turn.deadline; };
+  const stopTimers = (turn: Turn): void => { stopDeadline(turn); stopSilence(turn); };
+  const armDeadline = (slot: Slot, turn: Turn, delay: number): void => {
+    stopDeadline(turn);
+    turn.deadline = schedule(delay, () => { dispatch(slot, { type: "failure", error: "turn_timeout" }); });
+  };
   const releaseIds = (turn: Turn): void => {
     for (const id of turn.entries.keys()) {
       liveIds.delete(id);
@@ -326,8 +333,9 @@ export const createAcpConversations = <E extends string, H = never>(
   const segmentUsage = (turn: Turn): AcpUsage =>
     (policy.usageScope === "prompt" ? usageFrom(turn.segment.baseline, turn) : undefined)
     ?? estimateUsage(turn.segment.inputBytes, turn.segment.bytes);
-  const overUsageCap = (turn: Turn, usage: AcpUsage): boolean =>
-    usage.outputTokens > turn.segment.maxBytes / ACP_TOKEN_BYTES
+  const overUsageCap = (turn: Turn, usage: AcpUsage): boolean => policy.limitScope === "reply"
+    ? usage.outputTokens >= turn.segment.maxBytes / ACP_TOKEN_BYTES
+    : usage.outputTokens > turn.segment.maxBytes / ACP_TOKEN_BYTES
     || (usageFrom(ZERO_COUNTS, turn)?.outputTokens ?? 0) > turn.maxBytes / ACP_TOKEN_BYTES;
   const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"]): void => {
     if (!turn.started || turn.recorded) return;
@@ -404,17 +412,25 @@ export const createAcpConversations = <E extends string, H = never>(
     reply?.usage?.(usage);
     reply?.end({ stopReason: "max_tokens" });
   };
+  const chargeHidden = (slot: Slot, turn: Turn, size: number): boolean => {
+    turn.segment.bytes += size;
+    turn.outputBytes += size;
+    if (turn.segment.bytes < turn.segment.maxBytes) return true;
+    maxOutput(slot, turn, replyOf(slot.state));
+    return false;
+  };
   const pushText = (slot: Slot, turn: Turn, text: string): void => {
     if (text === "") return;
     const state = slot.state;
     if (state.type === "held" || state.type === "answering") {
       turn.bufferedBytes += Buffer.byteLength(text);
       if (turn.bufferedBytes > BUFFER_BYTES) { stop(slot, "acp_protocol"); return; }
-      if (turn.outputBytes + turn.bufferedBytes > turn.maxBytes) { maxOutput(slot, turn, replyOf(state)); return; }
+      if (policy.limitScope === "prompt" && turn.outputBytes + turn.bufferedBytes > turn.maxBytes) { maxOutput(slot, turn, replyOf(state)); return; }
       turn.buffer.push(text);
     } else if (state.type === "streaming" || state.type === "collecting" || state.type === "releasing") {
       const raw = Buffer.from(text);
-      const remaining = Math.min(turn.maxBytes - turn.outputBytes, turn.segment.maxBytes - turn.segment.bytes);
+      const replyRemaining = turn.segment.maxBytes - turn.segment.bytes;
+      const remaining = policy.limitScope === "reply" ? replyRemaining : Math.min(turn.maxBytes - turn.outputBytes, replyRemaining);
       let size = Math.min(raw.length, remaining);
       // Do not split a UTF-8 code point at the limit.
       for (let i = 0; i < 3 && size > 0 && size < raw.length && ((raw[size] ?? 0) & 0xc0) === 0x80; i++) size--;
@@ -425,7 +441,9 @@ export const createAcpConversations = <E extends string, H = never>(
         turn.segment.parts.push(visible);
         state.reply.text(visible);
       }
-      if (size < raw.length && slot.turn === turn) maxOutput(slot, turn, state.reply);
+      if (slot.turn === turn && (size < raw.length || (policy.limitScope === "reply" && size === remaining))) {
+        maxOutput(slot, turn, state.reply);
+      }
     }
   };
   const violate = (slot: Slot, id: string | undefined, update?: ObjectValue): void => {
@@ -472,11 +490,23 @@ export const createAcpConversations = <E extends string, H = never>(
         pushText(slot, turn, block.text);
         return;
       }
+      case "agent_thought_chunk": {
+        if (policy.limitScope !== "reply") return;
+        const block = object(update.content);
+        if (block?.type !== "text" || typeof block.text !== "string") { stop(slot, "acp_protocol"); return; }
+        const bytes = Buffer.byteLength(block.text);
+        if (streaming) chargeHidden(slot, turn, bytes);
+        else {
+          turn.bufferedHiddenBytes += bytes;
+          if (turn.bufferedHiddenBytes >= turn.maxBytes) turn.bufferedHiddenBytes = turn.maxBytes;
+        }
+        return;
+      }
       case "usage_update": {
         readUsage(turn, update.usage ?? update);
         const reply = replyOf(slot.state);
         const usage = segmentUsage(turn);
-        if (policy.usageScope === "prompt" && overUsageCap(turn, usage)) maxOutput(slot, turn, reply);
+        if (policy.usageScope === "prompt" && (policy.limitScope !== "reply" || streaming) && overUsageCap(turn, usage)) maxOutput(slot, turn, reply);
         else reply?.usage?.(usage);
         return;
       }
@@ -498,6 +528,9 @@ export const createAcpConversations = <E extends string, H = never>(
       || (turn.mcpSession !== undefined && turn.mcpSession !== call.session)) return err("tool_results_mismatch");
     if (turn.entries.size >= limits.maxHeldCalls || turn.requests.size >= policy.maxTurnCalls) {
       stop(slot, "too_many_tool_calls"); return err("too_many_tool_calls");
+    }
+    if (policy.limitScope === "reply" && !chargeHidden(slot, turn, Buffer.byteLength(JSON.stringify(call.input)))) {
+      return err("result_not_used");
     }
     let id: string | undefined;
     for (let i = 0; i < 2; i++) {
@@ -548,6 +581,7 @@ export const createAcpConversations = <E extends string, H = never>(
       for (const entry of entries) entry.sent = true;
       phase(slot, { type: "held", key: key.value });
       stopSilence(turn);
+      if (policy.limitScope === "reply") stopDeadline(turn);
       clearReply(slot);
       reply.usage?.(segmentUsage(turn));
       reply.tools(uses);
@@ -577,8 +611,8 @@ export const createAcpConversations = <E extends string, H = never>(
     const classified = policy.classifyEnd(result.value, { textBytes: turn.outputBytes, calls: turn.requests.size });
     if (!classified.ok) { stop(slot, classified.error); return; }
     const usage = segmentUsage(turn);
-    // Final counters can not cut a complete reply.
-    if (classified.value.stopReason === "max_tokens") { maxOutput(slot, turn, reply); return; }
+    if (classified.value.stopReason === "max_tokens"
+      || (policy.limitScope === "reply" && policy.usageScope === "prompt" && overUsageCap(turn, usage))) { maxOutput(slot, turn, reply); return; }
     stopTimers(turn);
     clearReply(slot);
     const key = assistantKey(turn, []);
@@ -603,7 +637,7 @@ export const createAcpConversations = <E extends string, H = never>(
     keys: new Set([key]),
     segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, maxBytes) },
-    buffer: [], bufferedBytes: 0, inputBytes: 0, outputBytes: 0, maxBytes, started: false, recorded: false };
+    buffer: [], bufferedBytes: 0, bufferedHiddenBytes: 0, inputBytes: 0, outputBytes: 0, maxBytes, started: false, recorded: false };
     slot.turn = turn;
     return turn;
   };
@@ -611,7 +645,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const session = slot.session;
     if (session === undefined) { stop(slot, "process_exited"); return; }
     phase(slot, { type: "preparing", reply });
-    turn.deadline = schedule(limits.requestTimeoutMs, () => { dispatch(slot, { type: "failure", error: "turn_timeout" }); });
+    armDeadline(slot, turn, limits.requestTimeoutMs);
     attest(slot, turn, "prompt", () => {
       if (reply.signal.aborted) { stop(slot); return; }
       phase(slot, { type: "streaming", reply });
@@ -620,7 +654,7 @@ export const createAcpConversations = <E extends string, H = never>(
       turn.started = true;
       reply.begin?.(segmentUsage(turn));
       silence(slot, turn);
-      void session.prompt(text, limits.requestTimeoutMs).then(
+      void session.prompt(text, policy.limitScope === "prompt" ? limits.requestTimeoutMs : undefined).then(
         (result) => dispatch(slot, { type: "end", turn, result }),
         () => { if (slot.turn === turn) dispatch(slot, { type: "failure", error: "acp_protocol" }); },
       );
@@ -663,8 +697,14 @@ export const createAcpConversations = <E extends string, H = never>(
     const turn = slot.turn;
     if (turn === undefined) return refuse(slot, "result_not_used");
     const entries = [...turn.entries.values()];
+    const expires = now() + limits.requestTimeoutMs;
     const answers = checkResults(slot, turn, body, tail);
     if (!answers.ok) return answers;
+    if (policy.limitScope === "reply") {
+      const remaining = expires - now();
+      if (remaining <= 0) return refuse(slot, "turn_timeout");
+      armDeadline(slot, turn, remaining);
+    }
     // No await separates admission from the consume step.
     releaseIds(turn);
     turn.keys.add(key);
@@ -686,6 +726,11 @@ export const createAcpConversations = <E extends string, H = never>(
       const buffered = turn.buffer;
       turn.buffer = [];
       turn.bufferedBytes = 0;
+      if (policy.limitScope === "reply") {
+        const bytes = turn.bufferedHiddenBytes;
+        turn.bufferedHiddenBytes = 0;
+        if (!chargeHidden(slot, turn, bytes)) return;
+      }
       for (const text of buffered) { if (slot.turn !== turn) break; pushText(slot, turn, text); }
     });
     return ok(undefined);
