@@ -51,7 +51,7 @@ export const engineRig = ({ maxConversationTokens = 2_000_000, ...options }: Rig
     randomToolId: () => (++ids).toString(16).padStart(32, "0"),
     start: (context) => startCursorSession(context, {
       host: fake.host, clock: fake.clock, logger: { log: (...line) => { logs.push(line); } }, model: MODEL,
-      conversationIdleMs: engineLimits.conversationIdleMs, maxRunOutputTokens: engineLimits.maxRunOutputTokens, maxConversationTokens,
+      conversationIdleMs: engineLimits.conversationIdleMs, maxConversationTokens,
     }),
     report: (error) => { reports.push(error); }, recordUsage: (sample) => { records.push(sample); },
   }, policy);
@@ -118,7 +118,7 @@ export const sessionRig = async (options: Partial<CursorSessionOptions> = {}, fa
   const side = contextOf();
   const started = await startCursorSession(side.context, {
     host: fake.host, clock: fake.clock, logger: { log: () => {} }, model: MODEL,
-    conversationIdleMs: 240 * MINUTE_MS, maxRunOutputTokens: 32_000, maxConversationTokens: 2_000_000, ...options,
+    conversationIdleMs: 240 * MINUTE_MS, maxConversationTokens: 2_000_000, ...options,
   });
   if (!started.ok) throw new Error(`The session did not start: ${started.error}`);
   const session = started.value;
@@ -140,7 +140,7 @@ export const sessionRig = async (options: Partial<CursorSessionOptions> = {}, fa
 export const codeOfStart = async (side: ReturnType<typeof contextOf>, options: Partial<CursorSessionOptions> = {}, fake = createFakeHost()) => {
   const started = await startCursorSession(side.context, {
     host: fake.host, clock: fake.clock, logger: { log: () => {} }, model: MODEL,
-    conversationIdleMs: MINUTE_MS, maxRunOutputTokens: 32_000, maxConversationTokens: 1_000, ...options,
+    conversationIdleMs: MINUTE_MS, maxConversationTokens: 1_000, ...options,
   });
   return started.ok ? "ok" : started.error;
 };

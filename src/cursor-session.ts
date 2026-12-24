@@ -15,7 +15,7 @@ const MIB = 1024 * 1024;
 export const CURSOR_SESSION_LIMITS = {
   /** The next tool results move the chat to a new run at one of these numbers. */
   rotateModelSteps: 200, rotateToolCalls: 200, rotateOutputTokens: 200_000,
-  /** The channel takes no larger output limit for one run. */
+  /** The channel takes no larger number. A run can outlive a change of the output cap, so its limit does not use the cap. */
   runOutputTokens: 328_000,
   replyBytes: 64 * MIB,
   /** The cost of an event with no text and no tool input. */
@@ -39,7 +39,6 @@ export interface CursorSessionOptions {
   readonly logger: Pick<Logger, "log">;
   readonly model: CursorChatOptions["model"];
   readonly conversationIdleMs: number;
-  readonly maxRunOutputTokens: number;
   readonly maxConversationTokens: number;
 }
 
@@ -155,10 +154,8 @@ export const startCursorSession = async (
     return run.cancelled ? ok({ stopReason: "cancelled" }) : err("run_failed");
   };
   const play = async (run: ActiveRun, text: string): Promise<PromptResult> => {
-    const maxOutputTokens = Math.min(
-      CURSOR_SESSION_LIMITS.rotateOutputTokens + options.maxRunOutputTokens, CURSOR_SESSION_LIMITS.runOutputTokens);
     try {
-      const sent = await host.send(chat, text, maxOutputTokens);
+      const sent = await host.send(chat, text, CURSOR_SESSION_LIMITS.runOutputTokens);
       // The channel takes 4 MiB of text, and its JSON form must fit in one line. It never shortens a prompt.
       if (!sent.ok) return err(run.failure ?? (sent.error === "message_refused" ? "prompt_too_large" : toError(sent.error)));
       const end = await readRun(run, sent.value);

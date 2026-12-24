@@ -60,13 +60,11 @@ it("gives prompt_too_large when the JSON form does not fit in one line of the ch
   assert.equal(await rig.prompt("\0".repeat(2 * MIB)), "prompt_too_large");
 });
 
-for (const [cap, sent] of [[32_000, 232_000], [128_000, 328_000], [1_000_000, 328_000]] as const) {
-  it(`sends an output limit that the channel takes for the cap ${cap}`, async () => {
-    const rig = await sessionRig({ maxRunOutputTokens: cap });
-    await rig.run();
-    assert.equal(rig.child().last("send").maxOutputTokens, sent);
-  });
-}
+it("sends the same output limit for each run, whatever the cap of the config", async () => {
+  const rig = await sessionRig();
+  await rig.run();
+  assert.equal(rig.child().last("send").maxOutputTokens, 328_000);
+});
 
 it("sends a result of 1 MiB and ends the run at one more byte", async () => {
   const empty = Buffer.byteLength(JSON.stringify(text("")));
