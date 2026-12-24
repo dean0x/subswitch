@@ -23,13 +23,20 @@ const fakeSdk = {
   tool: () => ({}),
 };
 
-const fixture = (t: TestContext, layout = "global") => {
+type Layout = "global" | "homebrew" | "nvm" | "npx" | "project";
+
+const fixture = (t: TestContext, layout: Layout = "global") => {
   const base = mkdtempSync(join(realpathSync(tmpdir()), "subswitch-sdk-"));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const working = join(base, "work");
   const home = join(base, "home");
-  const prefix = layout === "npx" ? join(home, ".npm/_npx/0123456789abcdef")
-    : layout === "project" ? join(base, "project") : join(base, "prefix/lib");
+  const prefix = {
+    global: join(base, "prefix/lib"),
+    homebrew: join(base, "opt/homebrew/lib"),
+    nvm: join(home, ".nvm/versions/node/v22.0.0/lib"),
+    npx: join(home, ".npm/_npx/0123456789abcdef"),
+    project: join(base, "project"),
+  }[layout];
   const installRoot = join(prefix, "node_modules/subswitch");
   const root = layout === "npx" ? dirname(installRoot) : join(installRoot, "node_modules");
   const sdk = join(root, SDK);
@@ -69,7 +76,7 @@ const refuseLoad = async (f: Fixture) => {
 
 const refused = { ok: false, error: "sdk_incompatible" } as const;
 
-for (const layout of ["global", "npx"]) {
+for (const layout of ["global", "npx"] as const) {
   it(`locates a trusted npm ${layout} layout without evaluating the module`, async (t) => {
     const f = fixture(t, layout);
     const entryUrl = pathToFileURL(writeSdk(f));
@@ -104,11 +111,43 @@ it("rejects a project install even if it has an SDK nested in Subswitch", async 
   await refuseLoad(f);
 });
 
-it("rejects even an npm-shaped install inside a project", (t) => {
+for (const [layout, ancestor, hasManifest] of [
+  ["homebrew", "opt/homebrew", false],
+  ["nvm", "home/.nvm", true],
+  ["npx", "home", true],
+] as const) {
+  it(`accepts a trusted npm ${layout} install below a repository`, (t) => {
+    const f = fixture(t, layout);
+    writeSdk(f);
+    const folder = join(f.base, ancestor);
+    mkdirSync(join(folder, ".git"));
+    if (hasManifest) writePackage(folder, "local-project");
+    assert.equal(locateCursorSdk(f.deps).ok, true);
+  });
+}
+
+for (const [layout, project] of [
+  ["global", "prefix"], ["global", "prefix/lib"],
+  ["npx", "home/.npm/_npx"], ["npx", "home/.npm"],
+] as const) {
+  it(`refuses an npm-shaped install with a project manifest at ${project}`, async (t) => {
+    const f = fixture(t, layout);
+    writeSdk(f);
+    writePackage(join(f.base, project), "local-project");
+    assert.deepEqual(locateCursorSdk(f.deps), refused);
+    await refuseLoad(f);
+  });
+}
+
+it("refuses a project manifest check that fails with a filesystem error", (t) => {
   const f = fixture(t);
   writeSdk(f);
-  writePackage(join(f.base, "prefix"), "local-project");
-  assert.deepEqual(locateCursorSdk(f.deps), refused);
+  const marker = join(f.base, "prefix/lib/package.json");
+  const fs = { ...f.deps.fs, lstat: (path: string) => {
+    if (path === marker) throw Object.assign(new Error("no access"), { code: "EACCES" });
+    return f.deps.fs.lstat(path);
+  } };
+  assert.deepEqual(locateCursorSdk({ ...f.deps, fs }), refused);
 });
 
 it("rejects an SDK under the relay working folder", (t) => {

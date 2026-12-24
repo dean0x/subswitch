@@ -131,21 +131,15 @@ const isAbsent = (cause: unknown): boolean =>
   cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 
 const outsideProject = (start: string, fs: TreeTrustFs): boolean => {
-  let dir = start;
-  for (let depth = 0; depth < MAX_ANCESTORS; depth++) {
-    for (const marker of ["package.json", ".git"]) {
-      try {
-        fs.lstat(join(dir, marker));
-        return false;
-      } catch (cause) {
-        if (!isAbsent(cause)) return false;
-      }
+  for (const dir of [start, dirname(start)]) {
+    try {
+      fs.lstat(join(dir, "package.json"));
+      return false;
+    } catch (cause) {
+      if (!isAbsent(cause)) return false;
     }
-    const parent = dirname(dir);
-    if (parent === dir) return true;
-    dir = parent;
   }
-  return false;
+  return true;
 };
 
 const readManifest = (folder: string, name: string, fs: TreeTrustFs): Manifest | undefined => {
