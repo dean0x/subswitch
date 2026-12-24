@@ -158,6 +158,70 @@ test("takes a user opt-in but ignores defaults, own addresses and wrong types", 
   }
 });
 
+for (const [path, earlier] of [["/earlier-subscription-marker", "restored"], ["/backend-api/codex", "none"]] as const) {
+  test(`reports ${earlier} for an earlier subscription address at ${path}`, async t => {
+    const address = `https://chatgpt.com${path}`;
+    const f = fixture(t, `${line(subscription)}\n${repaired}`);
+    fs.writeFileSync(f.settings, JSON.stringify({ codexIngress: { subscriptionBaseUrl: address } }));
+    const [result] = await f.run();
+    assert.equal(result?.kind, "changed");
+    assert.equal(result.key, "subscriptionBaseUrl");
+    assert.equal(result.earlier, earlier);
+    assert.equal(f.text(), earlier === "restored" ? `${line(address)}\n${repaired}` : repaired);
+    assert.ok(!result.message.includes("earlier-subscription-marker"));
+  });
+}
+
+const configByteLimit = 1024 * 1024;
+const padConfig = (text: string, size: number) => text + "#" + " ".repeat(size - Buffer.byteLength(text) - 1);
+
+function assertUnchanged(f: ReturnType<typeof fixture>, text: string) {
+  assert.ok(fs.readFileSync(f.file).equals(Buffer.from(text)), "The config bytes changed");
+  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+}
+
+test("refuses a config above one MiB at the first read", async t => {
+  const before = padConfig(repaired, configByteLimit + 1);
+  const f = fixture(t, before);
+  assert.equal((await f.run())[0]?.kind, "manual");
+  assertUnchanged(f, before);
+});
+
+test("refuses to restore an address that makes the config exceed one MiB", async t => {
+  const before = padConfig(original, configByteLimit);
+  const f = fixture(t, before);
+  fs.writeFileSync(f.settings, JSON.stringify({ codexIngress: { apiBaseUrl: "https://api.openai.com/longer-than-the-local-address" } }));
+  assert.equal((await f.run())[0]?.kind, "manual");
+  assertUnchanged(f, before);
+});
+
+test("reports manual repair when the line appears after prepare", async t => {
+  const { prepare } = await import("../../src/codex-config-repair.js");
+  const f = fixture(t, repaired);
+  const run = await prepare(f.input);
+  fs.writeFileSync(f.file, original);
+  assert.equal(run()[0]?.kind, "manual");
+  assertUnchanged(f, original);
+});
+
+test("does not report manual repair when the line disappears between reads", async t => {
+  const { prepare } = await import("../../src/codex-config-repair.js");
+  const f = fixture(t);
+  const run = await prepare(f.input);
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    const [file, flags] = args;
+    if (file === f.file && typeof flags === "number" && (flags & fs.constants.O_NOFOLLOW) !== 0) {
+      fs.writeFileSync(f.file, repaired);
+    }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  try { assert.deepEqual(run(), [{ kind: "none" }]); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assertUnchanged(f, repaired);
+});
+
 test("broken settings give manual advice only for the exact old line", async t => {
   const { readDoctorState } = await import("../../src/codex-config-repair.js");
   for (const [before, withCopy] of [[undefined, false], [repaired, false], [`# ${line()}\n`, false],
@@ -479,17 +543,20 @@ test("refuses unsafe files, ownership and directories before a write", async t =
   Object.defineProperty(process, "getuid", { ...uid, value: undefined });
   try { assert.equal((await f.run())[0]?.kind, "manual"); }
   finally { Object.defineProperty(process, "getuid", uid); }
-  const ino = fs.statSync(f.file).ino;
+  const { dev, ino } = fs.statSync(f.file);
+  const otherOwner = (stat: fs.Stats) => stat.dev === dev && stat.ino === ino
+    ? Object.assign(stat, { uid: stat.uid + 1 }) : stat;
   const fstat = fs.fstatSync;
-  const mock = t.mock.method(fs, "fstatSync", (fd: number) => {
-    const stat = fstat(fd);
-    return stat.ino === ino ? Object.assign(stat, { uid: stat.uid + 1 }) : stat;
+  const lstat = fs.lstatSync;
+  const byFd = t.mock.method(fs, "fstatSync", (fd: number) => otherOwner(fstat(fd)));
+  const byPath = t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatSyncOptions) => {
+    const stat = lstat(path, options);
+    return stat instanceof fs.Stats ? otherOwner(stat) : stat;
   });
   syncBuiltinESMExports();
   try { assert.equal((await f.run())[0]?.kind, "manual"); }
-  finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(f.text(), original);
-  assert.deepEqual(fs.readdirSync(f.folder), ["config.toml"]);
+  finally { byFd.mock.restore(); byPath.mock.restore(); syncBuiltinESMExports(); }
+  assertUnchanged(f, original);
 });
 
 test("ignores a linked config without our line", async t => {

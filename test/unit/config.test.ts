@@ -71,6 +71,16 @@ describe("retired Codex client configuration", () => {
     assert.equal(result.value.config.routes?.work?.primary.model, "claude-sonnet-5");
   });
 
+  it("uses and reports a Claude alias when only the fallback names it", () => {
+    const result = inlineConfig({ ...config, accessProfiles: { team: profile, second: { ...profile, account: "second" } },
+      routes: { work: { ...route, primary: { ...route.primary, model: "claude-opus-5" },
+        fallbacks: [{ ...route.primary, profile: "second" }] } },
+    });
+    assert.ok(result.ok, result.ok ? undefined : result.error.message);
+    assert.equal(result.value.config.routes?.work?.fallbacks[0]?.model, "claude-sonnet-5");
+    assert.equal(result.value.ignoredCodexIngress?.[0]?.usesClaudeAlias, true);
+  });
+
   it("refuses a legacy alias that matches a Codex-only route name", () => {
     const result = inlineConfig({ ...config, routes: { worker: { ...route, clients: ["codex"] } } });
     assert.ok(!result.ok);
@@ -2720,8 +2730,8 @@ describe("a project config can not change sign-in addresses or credential files"
     assert.equal(result.value.config.anthropic.connectTimeoutMs, 5000);
     assert.deepEqual(result.value.config.providers.codex.aliases, { fast: "gpt-6-sol" });
     assert.deepEqual(result.value.ignoredCodexIngress, [
-      { path: userPath, earlierAddressKey: "subscriptionBaseUrl", usesClaudeAlias: false },
-      { path: projectPath, usesClaudeAlias: false },
+      { path: userPath, earlierAddressKeys: ["subscriptionBaseUrl", "apiBaseUrl"], usesClaudeAlias: false, hasOtherSettings: true },
+      { path: projectPath, earlierAddressKeys: [], usesClaudeAlias: false, hasOtherSettings: true },
     ]);
     assert.deepEqual(result.value.configPaths, [userPath, projectPath]);
   });
@@ -2736,7 +2746,7 @@ describe("a project config can not change sign-in addresses or credential files"
       for (const [path, value] of everyEntry.filter(([key]) => !key.startsWith("codexIngress.")))
         assert.equal(valueAt(result.value.config, path), value("selected.example"), `${path} must come from the selected file`);
       assert.deepEqual(result.value.ignoredCodexIngress,
-        [{ path: explicitPath, earlierAddressKey: "subscriptionBaseUrl", usesClaudeAlias: false }]);
+        [{ path: explicitPath, earlierAddressKeys: ["subscriptionBaseUrl", "apiBaseUrl"], usesClaudeAlias: false, hasOtherSettings: true }]);
       assert.deepEqual(result.value.configPaths, [explicitPath]);
     });
   }

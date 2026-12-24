@@ -79,11 +79,17 @@ it("does not use a Codex-only account and keeps the Claude Code side of a mixed 
   const relay = await startRelayChild({ config, env: isolated });
   t.after(relay.cleanup);
   await relay.waitFor(bannerFooter);
-  assert.ok(relay.stderr.includes("Route retired is not used: it lists only the codex client."));
-  assert.equal(relay.stderr.split("Routes that list both clients apply only to claude-code.").length, 2);
+  const routeNotices = [
+    "Route retired is not used: it lists only the codex client.",
+    "Routes that list both clients apply only to claude-code.",
+  ];
+  const routeLines = (text: string) => text.split("\n").map(line => line.trim()).filter(line => routeNotices.includes(line));
+  assert.deepEqual(routeLines(relay.stderr), routeNotices);
   assert.deepEqual(retiredLines(relay.stderr), [
     "codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.",
   ]);
+  const doctor = await runCliChild(relay.folders, ["doctor"], { offlineDarwin: true });
+  assert.deepEqual(routeLines(doctor.stdout), routeNotices);
   const send = (model: string) => fetch(`http://127.0.0.1:${relay.port}/v1/messages`, {
     method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5_000),
     body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "fixture" }] }),

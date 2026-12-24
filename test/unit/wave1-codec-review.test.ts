@@ -1,4 +1,6 @@
 import { nativeCredential } from "../fixtures/native-profile.js";
+import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
+import { startFakeUpstream } from "../integration/fake-upstreams.js";
 /** Synthetic review fixtures: no inference or credentials. */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -925,4 +927,46 @@ describe("reviewed refusal text and terminals", () => {
     }
   });
 
+  for (const reason of ["max_tokens", "refusal"]) {
+    for (const stream of [true, false]) {
+      it(`preserves routed Claude ${reason} terminals with tools when stream=${stream}`, async t => {
+        const loaded = loadConfig({ configPath: "/synthetic/config", env: {}, globalConfigPath: false,
+          readFile: () => JSON.stringify({ configVersion: 2, accessProfiles: { claude: profile },
+            routes: { work: { clients: ["claude-code"],
+              primary: { profile: "claude", model: "claude-sonnet-5-5", effort: "high" } } },
+          }),
+        });
+        assert.ok(loaded.ok);
+        const tool = { type: "tool_use", id: "toolu_fixture", name: "Read", input: { path: "fixture.txt" } };
+        const events = nativeEvents([tool]).map(event => event.type === "message_delta"
+          ? { ...event, delta: { stop_reason: reason, stop_sequence: null } } : event);
+        const routing = new SharedRouting(loaded.value.config, noopLogger, systemClock, async () =>
+          new Response(messageFrames(events).join(""), { headers: { "content-type": "text/event-stream" } }));
+        t.after(() => routing.close());
+        const body = { model: "work", max_tokens: 128, messages: [{ role: "user", content: "read" }], stream,
+          tools: [{ name: tool.name, input_schema: { type: "object", properties: { path: { type: "string" } } } }] };
+        const relay = await startFakeUpstream((req, res) => { void routing.http(req, res, body, "claude-code", "work"); });
+        t.after(relay.close);
+        const response = await fetch(`${relay.url}/v1/messages`, { method: "POST", signal: AbortSignal.timeout(5_000) });
+        const text = await response.text();
+        assert.equal(response.status, 200, text);
+        if (!stream) {
+          const message: Item = JSON.parse(text);
+          assert.equal(message.type, "message");
+          assert.equal(message.role, "assistant");
+          assert.equal(message.stop_reason, reason);
+          assert.deepEqual(message.content, [tool]);
+          return;
+        }
+        const received: Item[] = text.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+        assert.equal(received.at(-1)?.type, "message_stop", text);
+        const stop = received.find(event => event.type === "message_delta")?.delta as Item | undefined;
+        assert.equal(stop?.stop_reason, reason);
+        const start = received.find(event => event.type === "content_block_start");
+        const deltas = received.filter(event => event.type === "content_block_delta" && event.index === start?.index);
+        const input = JSON.parse(deltas.map(event => (event.delta as Item).partial_json).join(""));
+        assert.deepEqual({ ...start?.content_block as Item, input }, tool);
+      });
+    }
+  }
 });
