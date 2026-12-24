@@ -1481,10 +1481,11 @@ The relay stops the turn at the first Devin tool call outside the allowed set th
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
-**The live check is not complete.** The start checks passed on CLI 3000.18.2. Five live runs sent 19 real prompts in total, the last on 2026-12-24.
-The last run used the short check (step 4). The checks of the start hook, of `skill` and of one tool round trip with two test tools passed.
-In the test of `skill`, the block hook ran and no tool reported a start. The record does not name the tool.
-Devin did not try `read`, so that check has no result. The full check (step 2) has not passed. It also covers parallel and slow tool calls.
+**The live check is not complete.** The start checks passed on CLI 3000.18.2.
+Six live runs sent 29 real prompts in total, the last on 2026-12-24.
+Run 6 used the full check (step 2). It did not pass.
+The `edit` check, the tool round trip and the cancel check passed.
+No built-in tool reported a start. The check found no change to a test file.
 No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).
 

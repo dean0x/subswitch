@@ -310,7 +310,10 @@ The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `a
 The relay requires `accept-edits` before the first prompt. A chat stops if its session mode changes.
 
 The watch can see a call after it runs. A stop does not prove that the tool did not run.
-The live check did not test whether the CLI can use `edit` or `write`.
+Six live runs sent 29 real prompts in total, the last on 2026-12-24.
+Run 6 used the full check (step 2). It did not pass.
+The `edit` check, the tool round trip and the cancel check passed.
+No built-in tool reported a start. The check found no change to a test file.
 Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
 A new Devin CLI version can change a control before Subswitch tests it.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew.

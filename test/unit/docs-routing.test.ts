@@ -255,16 +255,22 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
   for (const [key, value] of Object.entries(defaults)) {
     if (typeof value === "number") assertClaims(devinConfig, [`| \`providers.devin.${key}\` | \`${value}\` |`]);
   }
-  assertClaims(devinControls, ["The live check is not complete", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`,
-    "Five live runs sent 19 real prompts in total, the last on 2026-12-24.",
-    "The checks of the start hook, of `skill` and of one tool round trip with two test tools passed.",
-    "Devin did not try `read`, so that check has no result. The full check (step 2) has not passed."]);
-  const blockLimit = "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.";
-  assertClaims(devinControls, [blockLimit]);
-  for (const claim of [blockLimit, "No live run tested a block hook that can not run.",
+  for (const claim of ["No live run tested a block hook that can not run.",
     "The config permits only `mcp_list_tools` without a permission request."]) {
     assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
   }
+});
+
+it("states the results and limits of the sixth Devin live run", () => {
+  const claims = [
+    "Six live runs sent 29 real prompts in total, the last on 2026-12-24.",
+    "Run 6 used the full check (step 2). It did not pass.",
+    "The `edit` check, the tool round trip and the cancel check passed.",
+    "No built-in tool reported a start. The check found no change to a test file.",
+    "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.",
+  ];
+  assertClaims(devinControls, ["The live check is not complete", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`, ...claims]);
+  for (const claim of claims) assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
 });
 
 it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {
