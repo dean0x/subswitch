@@ -255,8 +255,9 @@ const dataHost = () => {
   const calls: string[] = [];
   let queue = createCursorRunQueue(() => { calls.push("full"); });
   let event = 0;
-  const host: Pick<CursorHost, "create" | "send" | "answer" | "cancel" | "close"> = {
+  const host: Pick<CursorHost, "create" | "check" | "send" | "answer" | "cancel" | "close"> = {
     create: async () => ok(1),
+    check: async () => ok(undefined),
     send: async () => { queue = createCursorRunQueue(() => { calls.push("full"); }); event = 0; return ok(queue.run); },
     answer: () => Promise.reject(new Error("no host")),
     cancel: () => { calls.push("cancel"); return Promise.reject(new Error("no host")); },

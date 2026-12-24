@@ -19,6 +19,8 @@ type ToolResult = Extract<CursorParentToHost, { kind: "answer" }>["result"];
  */
 export interface CursorHost {
   create(options: CursorChatOptions): Answer<number>;
+  /** Check before a new turn that the sign-in of the chat is still there. The answer is a fault after a sign-out or a new sign-in. */
+  check(chat: number): Answer<void>;
   /** Start a run. Read its events with next(). A chat has one run at a time. */
   send(chat: number, prompt: string, maxOutputTokens: number): Answer<CursorHostRun>;
   answer(chat: number, call: number, result: ToolResult): Answer<void>;
@@ -111,6 +113,10 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
 
   return {
     create: (options) => withSignIn((host) => host.create(++lastChat, options)),
+    async check(chat) {
+      const auth = deps.auth();
+      return auth.ok ? connection?.check(chat) ?? chatEnded : auth;
+    },
     send: async (chat, prompt, maxOutputTokens) => connection?.send(chat, prompt, maxOutputTokens) ?? chatEnded,
     answer: async (chat, call, result) => connection?.answer(chat, call, result) ?? chatEnded,
     cancel: async (chat) => connection?.cancel(chat),

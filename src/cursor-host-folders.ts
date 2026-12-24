@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { removeOldSignInCopies } from "./cursor-sdk-sign-in.js";
 import { sweepCursorStores } from "./cursor-sdk-stores.js";
 import { err, ok, type Result } from "./result.js";
 import { checkStateOutsideRepository, isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
@@ -57,6 +58,7 @@ export const prepareCursorHostFolders = async (
       const checked = outsideRepository(folder);
       if (!checked.ok) return checked;
     }
+    removeOldSignInCopies(folders.home);
     if (sweep() && !sweepCursorStores(stores)) return err("state_folder");
     return makePrivate(folders.store) ? ok(folders) : err("state_folder");
   } catch {

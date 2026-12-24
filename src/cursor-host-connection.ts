@@ -255,6 +255,13 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
         return ok(chat);
       });
     },
+    async check(chat: number): Answer<void> {
+      if (!chats.has(chat)) return err("chat_ended");
+      return request({ kind: "check", chat }, CURSOR_HOST_DEADLINE_MS.command, (message) => {
+        if (message.kind !== "chat_state") return undefined;
+        return message.current ? ok(undefined) : err("chat_ended");
+      });
+    },
     send,
     async answer(chat: number, call: number, result: Command<"answer">["result"]): Answer<void> {
       if (!chats.has(chat)) return err("chat_ended");

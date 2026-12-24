@@ -17,6 +17,8 @@ type CommandHeader = Pick<CursorParentToHost, "generation" | "operationId">;
 
 interface Chat {
   readonly agent: SdkAgent;
+  /** The agent keeps this key to its end. */
+  readonly key: string;
   readonly tools: readonly CursorTool[];
   readonly fs: unknown;
   run?: { readonly operationId: number; readonly run: CursorRun };
@@ -59,7 +61,7 @@ export const createCursorChats = (deps: ChatDeps) => {
           customTools: customTools(tools, async () => refusedToolResult()),
         },
       });
-      return isSdkAgent(agent) ? { agent, tools, fs } : undefined;
+      return isSdkAgent(agent) ? { agent, key: key.value, tools, fs } : undefined;
     });
     const result = await within(created, CREATE_MS);
     if (!result.ok) {
@@ -112,6 +114,12 @@ export const createCursorChats = (deps: ChatDeps) => {
       removeStore(command.chat);
       chats.delete(command.chat);
       refused(command, created.error);
+    },
+    /** Tell if the key of the chat is still the present key. After a new sign-in, the old key gets no new turn. */
+    async check(command: Command<"check">): Promise<void> {
+      const key = await deps.readKey();
+      if (!key.ok) return refused(command, key.error);
+      write({ ...headerOf(command), kind: "chat_state", current: (await find(command.chat))?.key === key.value });
     },
     /** The ack comes before the first event. Each acknowledged send ends with one run_end or run_fault. */
     async send(command: Command<"send">): Promise<void> {

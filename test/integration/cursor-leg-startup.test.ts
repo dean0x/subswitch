@@ -109,7 +109,7 @@ test("checks the sign-in for each new chat, with no new host after a new sign-in
   assert.equal(relay.fake.children.length, 1);
 });
 
-test("lets an open chat go on after a sign-out, because its agent has its own key", async (t) => {
+test("refuses the next turn of an open chat after a sign-out, but takes the result of its held call", async (t) => {
   let signedIn = true;
   const relay = await fixture(t, { authFallbacks }, createFakeHost({
     auth: () => signedIn ? ok({ source: "env", key: FIXTURE_KEY }) : err("signed_out"),
@@ -118,9 +118,16 @@ test("lets an open chat go on after a sign-out, because its agent has its own ke
   const { message } = await relay.hold(first, toolCall(1, 1, {}, "alpha"));
   signedIn = false;
   const answer = follow(first, message, [resultFor(message.content[0] ?? {}, "result")]);
-  assert.deepEqual((await messageOf(await relay.resume(answer, say("done"), END))).content, [textBlock("done")]);
-  await refused(await relay.post(request("second")), "signed_out");
-  assert.deepEqual([relay.count("create"), relay.count("answer"), relay.upstream.requests.length], [1, 1, 0]);
+  const done = await messageOf(await relay.resume(answer, say("done"), END));
+  assert.deepEqual(done.content, [textBlock("done")]);
+  const next = follow(answer, done, "next");
+  for (const stream of [false, true]) await refused(await relay.post({ ...next, stream }), "signed_out");
+  assert.deepEqual([relay.count("create"), relay.count("answer"), relay.count("send"), relay.upstream.requests.length], [1, 1, 1, 0]);
+  // After a new sign-in, a new chat gets the full history.
+  signedIn = true;
+  assert.equal((await relay.run(next, say("again"), END)).status, 200);
+  assert.equal(relay.count("create"), 2);
+  assert.match(relay.prompts().at(-1) ?? "", /first[^]*done[^]*next/);
 });
 
 test("gives a refusal in the text of the model to the client unchanged", async (t) => {

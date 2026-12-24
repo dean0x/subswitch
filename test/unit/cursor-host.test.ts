@@ -80,6 +80,29 @@ it("starts no host for a request with no valid key or sign-in, and checks each r
   assert.equal(fake.child().kinds().length, 2);
 });
 
+it("checks the sign-in of an open chat in the relay and in the host, and starts no host for it", async () => {
+  let signedIn = true;
+  const fake = createFakeHost({ auth: () => signedIn ? ok({ source: "stored" }) : err("signed_out") });
+  assert.equal(codeOf(await fake.host.check(1)), "chat_ended");
+  assert.equal(fake.children.length, 0);
+  const chat = await fake.chat();
+  assert.equal(codeOf(await fake.host.check(chat)), "ok");
+  signedIn = false;
+  assert.equal(codeOf(await fake.host.check(chat)), "signed_out");
+  assert.equal(fake.child().kinds().filter((kind) => kind === "check").length, 1);
+  signedIn = true;
+  fake.muted.add("check");
+  for (const [answer, code] of [
+    [{ kind: "chat_state", current: false }, "chat_ended"], [{ kind: "operation_fault", code: "auth_file_unsafe" }, "auth_file_unsafe"],
+  ] as const) {
+    const checked = fake.host.check(chat);
+    await settle();
+    fake.child().reply(fake.child().last("check"), answer);
+    assert.equal(codeOf(await checked), code);
+  }
+  assert.equal(codeOf(await fake.host.check(chat + 1)), "chat_ended");
+});
+
 it("gives the sign-in state and the model list, and signs in with no key", async () => {
   const fake = createFakeHost({ auth: () => err("signed_out") });
   const urls: string[] = [];
@@ -241,6 +264,7 @@ it("gives each operation its own deadline", async () => {
   const operations = [
     ["create", 65_000, (fake: ReturnType<typeof createFakeHost>) => fake.host.create(CHAT)],
     ["model_list", 35_000, (fake: ReturnType<typeof createFakeHost>) => fake.host.modelList()],
+    ["check", 10_000, async (fake: ReturnType<typeof createFakeHost>) => fake.host.check(await fake.chat())],
     ["sign_in_state", 10_000, (fake: ReturnType<typeof createFakeHost>) => fake.host.signInState()],
     ["login", 26 * 60_000, (fake: ReturnType<typeof createFakeHost>) => fake.host.login(() => {})],
   ] as const;

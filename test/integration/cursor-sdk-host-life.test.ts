@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ before(() => { install = installCursorHost(); });
 after(() => install.remove());
 
 const STORED = { source: "stored" } as const;
+const OTHER_KEY = randomBytes(16).toString("hex");
 const encode = (message: CursorParentToHost): Buffer => {
   const line = cursorParentToHost.encode(message);
   assert.ok(line.ok);
@@ -79,6 +81,26 @@ it("uses the stored key, checks it again for each chat and makes no SDK call wit
   assert.equal((await host.wait(host.send({ kind: "model_list" }), "operation_fault")).code, "auth_file_unsafe");
   assert.equal((await host.wait(host.send({ kind: "sign_in_state" }), "operation_fault")).code, "auth_file_unsafe");
   assert.deepEqual([host.records("create").length, host.records("models").length], [1, 0]);
+});
+
+it("tells if a chat still has the present key, and refuses the check after a sign-out", async (t) => {
+  const host = startHost(t, install, { auth: STORED, prepare: ({ home }) => { writeSignIn(home); } });
+  await host.ready();
+  const file = join(host.folders.home, ".cursor/sdk/auth.json");
+  const chat = await host.chat();
+  const check = async (id = chat) => (await host.wait(host.send({ kind: "check", chat: id }), "chat_state")).current;
+  assert.deepEqual([await check(), await check(chat + 1)], [true, false]);
+  writeSignIn(host.folders.home, { apiKey: OTHER_KEY });
+  assert.equal(await check(), false);
+  assert.equal(await check(await host.chat()), true);
+  for (const [code, change] of [
+    ["signed_out", () => { writeSignIn(host.folders.home, { apiKeyExpiresAtMs: 1 }); }],
+    ["signed_out", () => rmSync(file)],
+  ] as const) {
+    change();
+    assert.equal((await host.wait(host.send({ kind: "check", chat }), "operation_fault")).code, code);
+  }
+  assert.deepEqual([host.output(), host.raw().includes(STORED_KEY), host.raw().includes(OTHER_KEY)], ["", false, false]);
 });
 
 it("does not start with an unusable sign-in, SDK or folder, and makes no agent", async (t) => {

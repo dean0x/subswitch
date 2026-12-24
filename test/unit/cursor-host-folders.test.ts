@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -50,6 +50,38 @@ it("removes old stores and keeps the sign-in, but not while another relay can be
   removeCursorHostStore(third);
   removeCursorHostStore(third);
   assert.equal(existsSync(third.store), false);
+});
+
+it("removes an old copy of the sign-in at each start, also of a command, and no other file", async (t) => {
+  const { base, ready, prepare } = fixture(t);
+  const { home } = await ready();
+  const folder = join(home, ".cursor/sdk");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const copy = (digits: string): string => `.auth.json.${digits}.tmp`;
+  const place = (name: string, ageMs: number): void => {
+    writeFileSync(join(folder, name), "x", { mode: 0o600 });
+    const at = (Date.now() - ageMs) / 1000;
+    utimesSync(join(folder, name), at, at);
+  };
+  const target = join(base, "target");
+  writeFileSync(target, "x");
+  const kept = [copy("0123456789ac"), copy("xyz"), "auth.json", "other.tmp"].sort();
+  const old = copy("0123456789ab");
+  for (const [scope, sweep] of [["commands", false], [4141, true], [4141, false]] as const) {
+    // A young copy can belong to a sign-in that runs now.
+    for (const name of [old, ...kept]) place(name, name === copy("0123456789ac") ? 1_000 : 120_000);
+    assert.equal((await prepare(sweep, scope)).ok, true);
+    assert.deepEqual(readdirSync(folder).sort(), kept);
+  }
+  symlinkSync(target, join(folder, old));
+  await ready();
+  assert.equal(existsSync(join(folder, old)), true);
+  unlinkSync(join(folder, old));
+
+  place(old, 120_000);
+  chmodSync(folder, 0o755);
+  await ready();
+  assert.equal(existsSync(join(folder, old)), true);
 });
 
 for (const name of ["home", "4141", "4141/cwd", "4141/path", "4141/store"]) {

@@ -67,6 +67,7 @@ const parentSchema = z.discriminatedUnion("kind", [
   // The parent computes the trusted SDK roots. The host checks them again.
   message("hello", { auth, roots: z.array(absolutePath).min(1).max(8), store: absolutePath }),
   message("create", { ...chat, model: modelSelection, tools: z.array(tool).max(CURSOR_CHANNEL_LIMITS.tools) }),
+  message("check", chat),
   message("send", { ...chat, prompt: text(CURSOR_CHANNEL_LIMITS.promptBytes), maxOutputTokens: positiveId.max(328_000) }),
   message("answer", { ...chat, call: positiveId, result }),
   message("cancel", { ...chat, runOperationId: positiveId }),
@@ -100,6 +101,7 @@ const hostSchema = z.discriminatedUnion("kind", [
   message("start_fault", { code: z.enum(["sdk_missing", "sdk_incompatible", "host_start_failed", ...authFaults]) }),
   message("ack", {}),
   message("operation_fault", { code: z.enum([...authFaults, "rate_limited", "usage_limit", "plan_no_sdk", "network_error", "run_failed"]) }),
+  message("chat_state", { current: z.boolean() }),
   message("text_delta", { ...event, text: text(CURSOR_CHANNEL_LIMITS.promptBytes, 1) }),
   message("hidden_usage", { ...event, bytes: positiveId.max(CURSOR_CHANNEL_LIMITS.promptBytes) }),
   message("tool_call", {

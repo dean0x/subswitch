@@ -1,5 +1,5 @@
-import { lstatSync, type Stats } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readdirSync, rmSync, type Stats } from "node:fs";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { parseApiKeyFormat } from "./api-key-reader.js";
 import type { CursorHostToParent } from "./cursor-host-protocol.js";
@@ -42,6 +42,25 @@ const authFile = (home: string): string => join(home, ".cursor", "sdk", "auth.js
 // The home folder is private, so other users can not reach the folders in it.
 const authFolders = (home: string) =>
   [[home, isPrivateFolder], [join(home, ".cursor"), isOwnFolder], [join(home, ".cursor", "sdk"), isPrivateFolder]] as const;
+
+/** The SDK writes a new sign-in to a file with this name, then gives it the name auth.json. */
+const SIGN_IN_COPY = /^\.auth\.json\.[0-9a-f]{12}\.tmp$/;
+/** A younger file can belong to a sign-in that another process writes now. */
+const OLD_COPY_MS = 60_000;
+
+/** Remove the copies of the sign-in that a killed process left. A folder that is not safe stays as it is. */
+export const removeOldSignInCopies = (home: string, now: () => number = Date.now): void => {
+  if (!checkPaths(authFolders(home)).ok) return;
+  const folder = dirname(authFile(home));
+  try {
+    for (const name of readdirSync(folder)) {
+      const path = join(folder, name);
+      if (!SIGN_IN_COPY.test(name)) continue;
+      const stat = lstatSync(path);
+      if (stat.isFile() && stat.uid === process.getuid?.() && now() - stat.mtimeMs > OLD_COPY_MS) rmSync(path);
+    }
+  } catch { /* The next start removes the rest. */ }
+};
 
 /** Check the private sign-in before the SDK class reads it, because that class also repairs a wrong mode. */
 export const readCursorSignIn = async (

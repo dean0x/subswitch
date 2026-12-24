@@ -96,6 +96,7 @@ const createChild = (folders: CursorHostFolders, muted: ReadonlySet<Kind>, play:
       case "heartbeat": return reply(command, { kind: "heartbeat" });
       case "model_list": return reply(command, { kind: "model_list", models: [{ id: "grok-4.7", name: "Grok 4.7" }] });
       case "sign_in_state": return reply(command, { kind: "sign_in_state", state: { source: "stored", expiresAtMs: 5 } });
+      case "check": return reply(command, { kind: "chat_state", current: true });
       case "login":
         reply(command, { kind: "login_url", url: "https://sign-in.example.test/login" });
         return reply(command, { kind: "login_end", status: "success" });

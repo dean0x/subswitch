@@ -34,7 +34,7 @@ type Failure = Parameters<Parameters<StartSession>[0]["onFailure"]>[0];
 type PromptResult = Awaited<ReturnType<CursorSession["prompt"]>>;
 
 export interface CursorSessionOptions {
-  readonly host: Pick<CursorHost, "create" | "send" | "answer" | "cancel" | "close">;
+  readonly host: Pick<CursorHost, "create" | "check" | "send" | "answer" | "cancel" | "close">;
   readonly clock: Pick<CursorHostClock, "after">;
   readonly logger: Pick<Logger, "log">;
   readonly model: CursorChatOptions["model"];
@@ -89,6 +89,8 @@ export const startCursorSession = async (
   let playing: Promise<PromptResult> | undefined;
   let stopped: Promise<void> | undefined;
   let replyBytes = 0;
+  /** The start of the chat checked the sign-in for its first prompt. */
+  let signInChecked = true;
 
   /** Settle each held call and stop the run, one time. The host gives its fixed error to the calls that it still holds. */
   const endRun = (run: ActiveRun): boolean => {
@@ -194,7 +196,13 @@ export const startCursorSession = async (
         return ok(undefined);
       }
       if (overBudget()) return err("conversation_tokens_exceeded");
-      if (phase === "prompt") usage.expectPrompt();
+      if (phase !== "prompt") return ok(undefined);
+      if (!signInChecked) {
+        const checked = await host.check(chat);
+        if (!checked.ok) return err(toError(checked.error));
+      }
+      signInChecked = false;
+      usage.expectPrompt();
       return ok(undefined);
     },
     async prompt(text) {

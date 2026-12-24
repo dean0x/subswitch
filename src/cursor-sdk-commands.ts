@@ -88,6 +88,7 @@ export const createCursorCommands = (deps: CommandDeps) => {
       const header = { generation, operationId };
       switch (command.kind) {
         case "create": return chats.create(command);
+        case "check": return chats.check(command);
         case "send": return chats.send(command);
         case "answer": return chats.answer(command);
         case "cancel": return chats.cancel(command);
