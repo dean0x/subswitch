@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import type { CursorSdk } from "../../src/cursor-sdk-loader.js";
 import { readCursorSignIn, signInToCursor } from "../../src/cursor-sdk-sign-in.js";
-import { writeSignIn } from "../helpers/cursor-host-child.js";
+import { STORED_KEY, writeSignIn } from "../helpers/cursor-host-child.js";
 
 const setup = (t: TestContext) => {
   const home = mkdtempSync(join(realpathSync(tmpdir()), "cursor-sdk-sign-in-"));
@@ -31,7 +31,7 @@ it("gives the key and the expiry of a private sign-in", async (t) => {
   const apiKeyExpiresAtMs = Date.now() + 60_000;
   const file = writeSignIn(home, { apiKeyExpiresAtMs });
   assert.deepEqual(await readCursorSignIn({ FileCredentialStore }, home),
-    { ok: true, value: { key: "stored-key-0123456789", expiresAtMs: apiKeyExpiresAtMs } });
+    { ok: true, value: { key: STORED_KEY, expiresAtMs: apiKeyExpiresAtMs } });
   assert.deepEqual(loads, [file]);
 });
 
@@ -108,7 +108,7 @@ const login = async (
       const options = given as LoginOptions;
       calls.push(options);
       await act(options, home);
-      return { apiKey: "returned-key-0123456789" };
+      return { apiKey: STORED_KEY };
     } },
   };
   return { status: await signInToCursor({ Cursor, FileCredentialStore }, home, showUrl, signal), calls, home };

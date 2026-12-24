@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import type { Duplex } from "node:stream";
 import { join } from "node:path";
@@ -157,9 +158,11 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
 };
 export type HostChild = ReturnType<typeof startHost>;
 
+export const STORED_KEY = randomBytes(16).toString("hex");
+
 /** Write a stored sign-in in the form of SDK 1.6.1. */
 export const storedSignIn = (fields: Readonly<Record<string, unknown>> = {}) => ({
-  version: 1, backendUrl: "https://api2.cursor.sh", apiKey: "stored-key-0123456789", apiKeyExpiresAtMs: Date.now() + 86_400_000,
+  version: 1, backendUrl: "https://api2.cursor.sh", apiKey: STORED_KEY, apiKeyExpiresAtMs: Date.now() + 86_400_000,
   createdAtMs: 1, email: "person@example.test", ...fields,
 });
 export const writeSignIn = (home: string, fields: Readonly<Record<string, unknown>> = {}, mode = 0o600): string => {

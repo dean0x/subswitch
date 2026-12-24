@@ -6,7 +6,7 @@ import { after, before, it } from "node:test";
 import { cursorParentToHost, type CursorParentToHost } from "../../src/cursor-host-protocol.js";
 import { SDK_CALL, textDelta, toolEvent } from "../fixtures/cursor-sdk-events.js";
 import { installCursorHost, type FakeSdkInstall } from "../helpers/cursor-fake-sdk.js";
-import { HOST_KEY, MODEL, READ_TOOL, startHost, storedSignIn, writeSignIn, type HostFolders } from "../helpers/cursor-host-child.js";
+import { HOST_KEY, MODEL, READ_TOOL, startHost, STORED_KEY, storedSignIn, writeSignIn, type HostFolders } from "../helpers/cursor-host-child.js";
 
 let install: FakeSdkInstall;
 before(() => { install = installCursorHost(); });
@@ -44,7 +44,7 @@ it("uses the stored key, checks it again for each chat and makes no SDK call wit
   await host.ready();
   assert.deepEqual((await host.wait(host.send({ kind: "sign_in_state" }), "sign_in_state")).state, { source: "stored", expiresAtMs: 4_102_444_800_000 });
   await host.chat();
-  assert.equal((host.records("create")[0] as { apiKey: string }).apiKey, "stored-key-0123456789");
+  assert.equal((host.records("create")[0] as { apiKey: string }).apiKey, STORED_KEY);
   chmodSync(join(host.folders.home, ".cursor/sdk/auth.json"), 0o644);
   const create = host.send({ kind: "create", chat: 2, model: MODEL, tools: [] });
   assert.equal((await host.wait(create, "operation_fault")).code, "auth_file_unsafe");
@@ -163,6 +163,6 @@ it("shows only the URL and the state of a sign-in", async (t) => {
   assert.equal((await host.wait(second, "login_end")).status, "login_failed");
   assert.equal((await host.wait(login, "login_end")).status, "success");
   assert.deepEqual(host.records("login"), [{ openBrowser: false, path: join(host.folders.home, ".cursor/sdk/auth.json") }]);
-  for (const text of ["stored-key", "person@"]) assert.equal(host.raw().includes(text), false);
+  for (const text of [STORED_KEY, "person@"]) assert.equal(host.raw().includes(text), false);
   assert.equal(host.output(), "");
 });
