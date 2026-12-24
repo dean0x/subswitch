@@ -245,8 +245,8 @@ export const createAcpConversations = <E extends string, H = never>(
     readonly requests: Set<AcpBridgeCall["requestId"]>;
     readonly reportedCalls: Map<string, ReportedCall>;
     pendingReports?: Map<string, { readonly disarm: Disarm; parts: ObjectValue }>;
-    /** Reported calls that had no accepted identity when the client cancelled. */
-    pendingAtCancel?: ReadonlySet<string>;
+    /** Reported calls that had a name but no input when the client cancelled. */
+    pendingAtCancel?: ReadonlyMap<string, { readonly parts: ObjectValue }>;
     /** Reported bridge calls that have no final status yet. */
     readonly openCalls: Set<string>;
     readonly keys: Set<AcpHistoryKey>;
@@ -517,8 +517,10 @@ export const createAcpConversations = <E extends string, H = never>(
     if (known !== undefined) {
       if (!omitted && !matches(known)) { violate(slot, id, update); return; }
     } else {
-      // After a cancel, accept only these status updates without content or output.
-      if (omitted && turn.pendingAtCancel?.has(id) && update.content === undefined && update.rawOutput === undefined
+      // After a cancel, accept only these status updates without input, content or output.
+      const cancelled = updateOnly ? turn.pendingAtCancel?.get(id) : undefined;
+      if (cancelled !== undefined && policy.partialCalls?.awaitsInput(policy.partialCalls.merge(update, cancelled.parts, bridge), bridge) === true
+        && update.content === undefined && update.rawOutput === undefined
         && (update.status === undefined || update.status === "pending" || update.status === "failed" || update.status === "cancelled")) return;
       if (tool === undefined && policy.partialCalls?.awaitsInput(parts, bridge) === true
         && turn.started && active(slot.state) && slot.state.type !== "closing"
@@ -811,7 +813,7 @@ export const createAcpConversations = <E extends string, H = never>(
         else if (open(slot.state) && turn !== undefined) {
           if (turn.entries.size > 0) { stop(slot); break; }
           clearReply(slot);
-          turn.pendingAtCancel = new Set(turn.pendingReports?.keys());
+          turn.pendingAtCancel = new Map(turn.pendingReports);
           stopTimers(turn);
           phase(slot, { type: "closing", reason: "cancel" });
           if (slot.session?.cancel().ok !== true) { stop(slot); break; }

@@ -33,7 +33,7 @@ describe("step 2 starts, stops and accepted reports", { concurrency: 4 }, () => 
     });
   }
 
-  for (const scenario of ["full-updates", "null-updates", "list-late-input"]) {
+  for (const scenario of ["full-updates", "null-updates", "list-late-input", "late-input"]) {
     it(`accepts the call reports for ${scenario}`, async t => {
       const { args, io, out } = await setup(t);
       assert.equal(await runDevinGate(args, io, scenario), 0);

@@ -62,6 +62,36 @@ for (const [label, events, order, proven] of [
   assert.deepEqual(facts.report().order.O3, order);
 });
 
+for (const [label, name] of [["wrapped", "mcp_call_tool"], ["direct", "mcp__bridge__ProbeFirst"]] as const) {
+  it(`proves the order of a ${label} call that gets its input in a later report`, () => {
+    const { causes, facts, update, send } = feedTools(), call = { toolCallId: "host", _meta: callMeta(name) };
+    update("tool_call", { ...call, status: "pending" });
+    assert.equal(facts.roundtripProven(["ProbeFirst"]), false);
+    update("tool_call_update", { toolCallId: "host", rawInput: name === "mcp_call_tool" ? hostInput : {} });
+    send({ method: "session/request_permission", id: 1, params: { toolCall: { toolCallId: "host" }, options: [] } });
+    facts.mcp("tools/call", "ProbeFirst");
+    assert.deepEqual(causes, []);
+    assert.equal(facts.roundtripProven(["ProbeFirst"]), true);
+    assert.deepEqual(facts.report().order.O3, ["UPH"]);
+  });
+}
+
+it("does not prove a call that never gets its input", () => {
+  const { facts, update, send } = feedTools();
+  update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), status: "pending" });
+  send({ method: "session/request_permission", id: 1, params: { toolCall: { toolCallId: "host" }, options: [] } });
+  facts.mcp("tools/call", "ProbeFirst");
+  assert.equal(facts.roundtripProven(["ProbeFirst"]), false);
+});
+
+for (const [label, fields] of [["a start status", { status: "in_progress" }], ["an input that is not an object", { rawInput: "text" }]] as const) {
+  it(`records a different call form for a named call with ${label}`, () => {
+    const { causes, update } = feedTools();
+    update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), ...fields });
+    assert.deepEqual(causes, ["call_form"]);
+  });
+}
+
 it("records a different form when an update names another offered tool", () => {
   const { update, causes, facts } = feedTools();
   update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), rawInput: hostInput });

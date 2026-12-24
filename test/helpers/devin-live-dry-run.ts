@@ -230,7 +230,7 @@ export async function dryDevinTurn(optsIn: {
   }
   const use = async (name: string, index: number) => {
     const id = `call-${turn}-${index}`, shape = callShape(name, id), first = roundtrip && index === 0;
-    const reportFirst = liveForm || first && (scenario === "id-first" || scenario === "permission-title");
+    const reportFirst = liveForm || first && (scenario === "id-first" || scenario === "late-input" || scenario === "permission-title");
     const order = reportFirst ? "UPH" : first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
     const split = first && scenario === "split-order";
     const bad = first && scenario === "different";
@@ -243,7 +243,11 @@ export async function dryDevinTurn(optsIn: {
       if (event === "U") {
         // A bad identity can stop the fake before it reports the list calls.
         process.stdout.cork();
-        if (!split) report("tool_call", shape);
+        if (first && scenario === "late-input") {
+          const { rawInput, ...identity } = shape;
+          report("tool_call", { ...identity, status: "pending" });
+          report("tool_call_update", { toolCallId: id, rawInput });
+        } else if (!split) report("tool_call", shape);
         if (bad) report("tool_call_update", { toolCallId: id, name: "other" });
         if (first && scenario === "list-servers") report("tool_call", { toolCallId: `${id}-servers`, rawInput: {},
           _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } });

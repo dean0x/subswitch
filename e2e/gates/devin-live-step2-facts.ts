@@ -216,6 +216,10 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       if (otherForms.has(nameForm(call.name ?? inference(call), bridge, tools))) form("direct_name", "different_form", call);
       const identified = hasIdentity(call);
       const status = call.status;
+      // The relay waits for the input of a named call. A later report must give it.
+      const partial = devinProfile.conversation.partialCalls;
+      const waits = client && !perm && id !== undefined && (type === "tool_call" || prior !== undefined) && (status == null || status === "pending")
+        && partial?.awaitsInput(partial.merge(parts, undefined, bridge), bridge) === true;
       if (id !== undefined && (identified || prior !== undefined)) known.set(id, { parts, accounted: earlierHost ?? candidate });
       if (list) {
         listed = true; listAsked ||= perm;
@@ -229,7 +233,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         else if (!perm) form(listTool, "confirmed", call);
       }
       if (host && id !== undefined && offered !== undefined) callTools.set(id, offered);
-      if (host && (perm || type === "tool_call")) {
+      if ((host || waits) && (perm || type === "tool_call")) {
         if (id !== undefined) signal({ letter: perm ? "P" : "U", id });
         note("O5", "host_call");
       }
@@ -249,7 +253,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           surprise("tool_ran");
         }
       }
-      if (client && !host && !list && !otherServer) surprise("call_form");
+      if (client && !host && !waits && !list && !otherServer) surprise("call_form");
       if (after) note("O6", "late_tool_status");
       if (errorTool) note("O14", call.status === "failed" || call.status === "completed" ? call.status : "other_status");
     } else if (row.id !== undefined && typeof method === "string" && !perm) {

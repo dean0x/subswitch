@@ -148,7 +148,8 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
 const waitsForInput = {
   bridgeTool: (call) => call?.rawInput !== undefined ? profile.bridgeTool(call, "") : undefined,
   partialCalls: {
-    merge: (call, prior) => ({ name: call.name ?? prior?.name, rawInput: call.rawInput ?? prior?.rawInput }),
+    // As for Devin, a name that differs from an earlier one makes the call invalid.
+    merge: (call, prior) => ({ name: call.name != null && prior?.name != null && call.name !== prior.name ? null : call.name ?? prior?.name, rawInput: call.rawInput ?? prior?.rawInput }),
     awaitsInput: (call) => typeof call.name === "string" && call.rawInput === undefined,
   },
 } satisfies Partial<typeof profile>;
@@ -224,6 +225,8 @@ for (const exit of ["cancel", "end", "failure"] as const) {
 for (const [label, update, blocked] of [
   ["no status", {}, false], ["pending status", { status: "pending" }, false],
   ["failed status", { status: "failed" }, false], ["cancelled status", { status: "cancelled" }, false],
+  ["failed status and the same name", { name: tool.name, status: "failed" }, false],
+  ["completed status and the same name", { name: tool.name, status: "completed" }, true],
   ["start status", { status: "in_progress" }, true], ["completed status", { status: "completed" }, true],
   ["failed status and output", { status: "failed", rawOutput: {} }, true], ["content", { content: [] }, true],
   ["null status", { status: null }, true], ["unknown status", { status: "other" }, true],
