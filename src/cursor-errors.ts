@@ -212,7 +212,7 @@ const HOST_STOPPED = {
   text: `The Cursor host of Subswitch stopped before the reply ended. ${SEND_AGAIN}`,
 } as const;
 // Claude Code sends a request again in other forms after a 400 or 422, and a form can start a second run.
-// So a fault that comes after a run started, and that the user must solve, has the status 409.
+// A form can also have fewer tools. So a fault of the chat or of its tool list has the status 409.
 const FOREIGN_TOOL = {
   status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.toolNotAllowed, headers: NO_RETRY_HEADERS,
   text: `Cursor tried to use a tool of its own, outside the allowed set. Subswitch stopped the run. ${CONTINUE_HINT}`,
@@ -385,13 +385,13 @@ export const CURSOR_SESSION_ERRORS = {
     text: "A tool result exceeds the Cursor tool result size limit. Ask for a smaller result.",
   },
   message_refused: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.messageRefused, headers: NO_RETRY_HEADERS,
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.messageRefused, headers: NO_RETRY_HEADERS,
     text: `The tool list is too large for the Cursor route. It can have at most ${CURSOR_CHANNEL_LIMITS.tools} tools, `
       + `and ${CURSOR_CHANNEL_LIMITS.toolDescriptionBytes / 1024} KiB for each description. A large tool schema can also pass the limit. `
       + "Turn on tool search, or remove MCP servers.",
   },
   tool_name_unsupported: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.toolNameUnsupported, headers: NO_RETRY_HEADERS,
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.toolNameUnsupported, headers: NO_RETRY_HEADERS,
     text: "The Cursor route does not support a tool name in this request. Use 1 to 128 letters, digits, underscores or hyphens. "
       + "The name task is reserved. Rename the tool, or remove its MCP server.",
   },
@@ -399,9 +399,9 @@ export const CURSOR_SESSION_ERRORS = {
     status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.resultNotUsed, headers: NO_RETRY_HEADERS,
     text: `The Cursor conversation can not use this tool result. ${CONTINUE_HINT}`,
   },
-  tool_results_mismatch: CURSOR_ERRORS.tool_results_mismatch,
-  system_text_changed: CURSOR_ERRORS.system_text_changed,
-  tool_list_changed: CURSOR_ERRORS.tool_list_changed,
+  tool_results_mismatch: { ...CURSOR_ERRORS.tool_results_mismatch, status: 409 },
+  system_text_changed: { ...CURSOR_ERRORS.system_text_changed, status: 409 },
+  tool_list_changed: { ...CURSOR_ERRORS.tool_list_changed, status: 409 },
   invalid_request: CURSOR_ERRORS.invalid_request,
   forced_tool_choice: CURSOR_ERRORS.forced_tool_choice,
   stop_sequences_unsupported: CURSOR_ERRORS.stop_sequences_unsupported,

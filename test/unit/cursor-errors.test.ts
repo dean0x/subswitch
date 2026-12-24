@@ -49,6 +49,7 @@ const CODES = Object.keys(EXPECTED) as CursorErrorCode[];
 
 const LOGIN = "`subswitch login cursor`";
 const CONTINUE = "Send a new message to continue.";
+const conflict = ([, type, text, event]: ErrorRow): ErrorRow => [409, type, text, event];
 const FOREIGN = [409, "invalid_request_error", `Cursor tried to use a tool of its own, outside the allowed set. Subswitch stopped the run. ${CONTINUE}`, "cursor_tool_not_allowed"] as const;
 const STOPPED = [502, "api_error", "The Cursor host of Subswitch stopped before the reply ended. Send the message again.", "cursor_host_stopped"] as const;
 const CHAT_BUSY = [429, "rate_limit_error", "This Cursor conversation already has a request in progress. Wait until it ends, then try again.", "cursor_busy_chat"] as const;
@@ -101,12 +102,12 @@ const SESSION_EXPECTED = {
   conversation_tokens_exceeded: [409, "invalid_request_error", "The Cursor session exceeds providers.cursor.maxConversationTokens. Start a new session, or use /compact.", "cursor_conversation_tokens_exceeded"],
   prompt_too_large: [413, "request_too_large", "The conversation exceeds the Cursor prompt size limit. Start a new session, or use /compact.", "cursor_prompt_too_large"],
   tool_result_too_large: [413, "request_too_large", "A tool result exceeds the Cursor tool result size limit. Ask for a smaller result.", "cursor_tool_result_too_large"],
-  message_refused: [400, "invalid_request_error", "The tool list is too large for the Cursor route. It can have at most 256 tools, and 64 KiB for each description. A large tool schema can also pass the limit. Turn on tool search, or remove MCP servers.", "cursor_message_refused"],
-  tool_name_unsupported: [400, "invalid_request_error", "The Cursor route does not support a tool name in this request. Use 1 to 128 letters, digits, underscores or hyphens. The name task is reserved. Rename the tool, or remove its MCP server.", "cursor_tool_name_unsupported"],
+  message_refused: [409, "invalid_request_error", "The tool list is too large for the Cursor route. It can have at most 256 tools, and 64 KiB for each description. A large tool schema can also pass the limit. Turn on tool search, or remove MCP servers.", "cursor_message_refused"],
+  tool_name_unsupported: [409, "invalid_request_error", "The Cursor route does not support a tool name in this request. Use 1 to 128 letters, digits, underscores or hyphens. The name task is reserved. Rename the tool, or remove its MCP server.", "cursor_tool_name_unsupported"],
   result_not_used: [409, "invalid_request_error", `The Cursor conversation can not use this tool result. ${CONTINUE}`, "cursor_result_not_used"],
-  tool_results_mismatch: EXPECTED.tool_results_mismatch,
-  system_text_changed: EXPECTED.system_text_changed,
-  tool_list_changed: EXPECTED.tool_list_changed,
+  tool_results_mismatch: conflict(EXPECTED.tool_results_mismatch),
+  system_text_changed: conflict(EXPECTED.system_text_changed),
+  tool_list_changed: conflict(EXPECTED.tool_list_changed),
   invalid_request: EXPECTED.invalid_request,
   forced_tool_choice: EXPECTED.forced_tool_choice,
   stop_sequences_unsupported: EXPECTED.stop_sequences_unsupported,
