@@ -56,7 +56,7 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onUpdate: (update: ObjectValue) => void;
   /** The detail is safe for the user. It replaces the fixed text of the error. */
   readonly onFailure: (error: E | AcpClientError, detail?: string, retryAfterSeconds?: number) => void;
-  readonly onPermissionRejected: (toolCallId: string | undefined, reason?: "late_tool_call") => void;
+  readonly onPermissionRejected: (toolCallId: string | undefined, reason?: "late_tool_call", ownTool?: boolean) => void;
   readonly onFact?: (fact: AcpFact) => void;
   /** Runs before onFailure, with the place of a protocol stop. */
   readonly onStop?: (source: AcpStopSource) => void;
@@ -64,6 +64,8 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onSkip?: (source: AcpSkipSource) => void;
 }
 
+/** A report in an unknown form can hide a tool of the agent. */
+const hidesReport = (frame: unknown): boolean => JSON.stringify(frame)?.includes("tool_call") === true;
 const isToolReport = (kind: unknown): boolean => kind === "tool_call" || kind === "tool_call_update";
 const isPeerError = (error: ObjectValue | undefined): error is AcpPeerError =>
   typeof error?.code === "number" && Number.isSafeInteger(error.code);
@@ -176,6 +178,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   };
   /** An update that belongs to no prompt of this session. It can still show that a tool of the agent runs. */
   const strayUpdate = (source: AcpStopSource, update: ObjectValue | undefined): void => {
+    if (profile.classifyReport !== undefined && update !== undefined && !checkSession("update", update)) return;
     const tool = update !== undefined && (update.toolCallId !== undefined || isToolReport(update.sessionUpdate));
     if (profile.classifyReport === undefined) failAt(source, source === "update_before_prompt" && isToolReport(update?.sessionUpdate) ? "builtin_tool_blocked" : "acp_protocol");
     else if (tool && profile.classifyReport(update, merge(update, undefined), deps.bridgeName) === "agent") failAt(source, "builtin_tool_blocked");
@@ -207,19 +210,21 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   };
   const acceptsPermission = (id: unknown): boolean => pending.get(nextId)?.kind === "session/prompt"
     && !cancelSent && sessionId !== undefined && id === sessionId;
-  const answerPermission = (id: RpcId, options: unknown, callId: string | undefined, tool: string | undefined, session: unknown): void => {
+  const answerPermission = (id: RpcId, options: unknown, callId: string | undefined, tool: string | undefined, session: unknown, ownTool: boolean): void => {
     const admission = acceptsPermission(session) && tool !== undefined
       && (deps.admitPermission === undefined ? profile.admitPermission(tool, callId, deps.tools) : deps.admitPermission(tool, callId));
     const option = permissionOption(options, admission === true, profile);
     if (option === undefined) { refusePermission(id); return; }
     write(rpcResult(id, { outcome: { outcome: "selected", optionId: option.id } }));
-    if (!option.allowed) deps.onPermissionRejected(callId, admission === "late_tool_call" ? admission : undefined);
+    if (!option.allowed) deps.onPermissionRejected(callId, admission === "late_tool_call" ? admission : undefined, ownTool);
   };
   const answerClient = (id: RpcId, method: string, params: unknown): void => {
     if (method !== "session/request_permission") {
-      if (profile.clientMethod(method) === "decline") write(rpcResult(id, { action: "decline" }));
+      const answer = profile.clientMethod(method);
+      if (answer === "decline") write(rpcResult(id, { action: "decline" }));
       else write(rpcError(id, -32601, "Method not found"));
-      skip("client_method");
+      if (answer === "stop" || (profile.classifyReport !== undefined && hidesReport({ method, params }))) failAt("client_method", "builtin_tool_blocked");
+      else skip("client_method");
       return;
     }
     const request = object(params);
@@ -234,7 +239,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { failAt("identity_limit"); return; }
       identities.set(callId, { tool, parts, reported: known !== undefined });
     }
-    answerPermission(id, request?.options, callId, tool, request?.sessionId);
+    answerPermission(id, request?.options, callId, tool, request?.sessionId, parts !== undefined && profile.namesOwnTool?.(parts, deps.bridgeName) === true);
   };
   const observeIdentity = (update: ObjectValue): void => {
     if (identities === undefined || !acceptsPermission(sessionId) || failed !== undefined) return;
@@ -255,10 +260,20 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const update = object(params?.update);
     const id = params?.sessionId;
     const kind = update?.sessionUpdate;
-    if (update === undefined || typeof kind !== "string" || typeof id !== "string") { strayUpdate("update_form", update); return; }
+    if (update === undefined || typeof kind !== "string" || typeof id !== "string") {
+      const known = update !== undefined && typeof kind === "string";
+      if (!known && profile.classifyReport !== undefined && hidesReport(params)) failAt("update_form", "builtin_tool_blocked");
+      else strayUpdate("update_form", update);
+      return;
+    }
     if (!prompted && !QUIET_UPDATES.has(kind)) { strayUpdate("update_before_prompt", update); return; }
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
-    if (id !== (sessionId ?? earlySessionId)) { strayUpdate("update_session", update); return; }
+    if (id !== (sessionId ?? earlySessionId)) {
+      // A second session is not under the control of the relay.
+      if (QUIET_UPDATES.has(kind) || isToolReport(kind)) strayUpdate("update_session", update);
+      else failAt("update_session");
+      return;
+    }
     if (sessionId !== undefined && !checkSession("update", update)) return;
     if (!prompted) return;
     deps.onUpdate(update);
@@ -274,7 +289,10 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (!frame) { skipOrFail("line_form"); return; }
     if (typeof frame.method === "string") {
       if (isRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
-      else if (Object.hasOwn(frame, "id")) skipOrFail("client_method_id");
+      else if (Object.hasOwn(frame, "id")) {
+        if (profile.classifyReport !== undefined && hidesReport(frame)) failAt("client_method_id", "builtin_tool_blocked");
+        else skipOrFail("client_method_id");
+      }
       else if (frame.method === "session/update") receiveUpdate(object(frame.params));
       return;
     }

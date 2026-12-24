@@ -283,6 +283,8 @@ for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", poli
   it(`states when a Devin chat stops or continues in ${doc}`, () => {
     for (const claim of ["If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.",
       "If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.",
+      "For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.",
+      "If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.",
       "A call through the bridge always needs the permissions of Claude Code, also after such a report.",
       "So Devin can report a call as failed and Claude Code can still run it.", "If Devin then calls the tool again, the action can occur twice.",
       "The limit of 256 tool calls for one message includes the refused calls."]) {

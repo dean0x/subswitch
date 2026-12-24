@@ -55,7 +55,7 @@ const wire = (t: TestContext, script: Script = {}, context?: Parameters<AcpConve
     ...(context === undefined ? {} : { admitPermission: context.admitPermission }),
     onUpdate: frame => context?.onUpdate(frame),
     onFailure: (error, detail) => { failures.push({ error, detail }); context?.onFailure(error, detail); },
-    onPermissionRejected: (id, reason) => context?.onPermissionRejected(id, reason),
+    onPermissionRejected: (id, reason, ownTool) => context?.onPermissionRejected(id, reason, ownTool),
     onStop: source => context?.onStop?.(source), onSkip: source => context?.onSkip?.(source),
   });
   return { sent, failures, client, send, time, stops: () => stops,
@@ -141,8 +141,19 @@ it("TP-25, 26, 29, 44: sends only the approved requests and keeps the prompt on 
   assert.deepEqual(object(f.sent[2]?.params)?.prompt, [{ type: "text", text: "prompt text" }]);
 });
 
-for (const method of ["fs/read_text_file", "fs/write_text_file", "terminal/create", "session/unknown", "elicitation/create"]) {
-  it(`TP-27, 28: refuses ${method}`, async t => {
+for (const method of ["fs/read_text_file", "fs/write_text_file", "terminal/create"]) {
+  it(`TP-27, 28: refuses ${method} and stops, because a tool of Devin asks for it`, async t => {
+    const f = wire(t);
+    assert.ok((await f.open()).ok);
+    const running = f.prompt("sample");
+    f.send({ id: "method", method });
+    assert.equal(object(f.sent.find(frame => frame.id === "method")?.error)?.code, -32601);
+    assert.deepEqual(await running, err("builtin_tool_blocked"));
+  });
+}
+
+for (const method of ["session/unknown", "elicitation/create"]) {
+  it(`TP-27, 28: refuses ${method} and goes on`, async t => {
     const f = wire(t);
     assert.ok((await f.open()).ok);
     const running = f.prompt("sample");
@@ -463,7 +474,8 @@ for (const [bad, blocked] of [
     const asked = await opened(t);
     asked.client.permission(bad, [allowOnce, { kind: "reject_always", optionId: "always" }, rejectOnce]);
     assert.deepEqual(asked.client.answer(), selected("no"));
-    goesOn(asked.f);
+    // A request with no name can be for a client tool.
+    (blocked && !("_meta" in bad && bad._meta === undefined) ? stops : goesOn)(asked.f);
     const reported = await opened(t);
     reported.client.send(report(bad));
     (blocked ? stops : goesOn)(reported.f);
@@ -518,7 +530,7 @@ for (const [label, name, blocked] of [
     const asked = await opened(t);
     asked.client.permission(call);
     assert.deepEqual(asked.client.answer(), selected("no"));
-    goesOn(asked.f);
+    (blocked ? stops : goesOn)(asked.f);
     const reported = await opened(t);
     reported.client.send(report(call));
     (blocked ? stops : goesOn)(reported.f);
@@ -794,12 +806,53 @@ it("continues after the two failed reports that ended the live task of 2026-12-2
   assert.deepEqual([f.failures, f.uses.map(uses => uses.length), f.skips], [[], [2], ["call_refused", "call_refused"]]);
 });
 
+// An earlier refusal must not hide a tool of Devin that uses the same ID.
+const ownCall = named("exec", { rawInput: { command: "sample" } });
+const unnamed = (status: string) => update("tool_call_update", { toolCallId: "call", status, content: [{ type: "terminal", terminalId: "terminal" }] });
+for (const [label, frames] of [
+  ["a failed own tool with the ID of a client call", [report({ ...directCall, toolCallId: "call" }), report(named("exec", { status: "failed" })), unnamed("completed")]],
+  ["a failed own tool after a failed client call", [update("tool_call_update", { ...directCall, toolCallId: "call", status: "failed" }),
+    report(named("exec", { status: "failed" })), unnamed("in_progress")]],
+  ["an update with a message ID", [{ ...report(ownCall), id: 7 }]], ["an update with a null ID", [{ ...report(ownCall), id: null }]],
+  ["a report outside the update", [{ method: "session/update", params: { sessionId: created.sessionId, sessionUpdate: "tool_call", ...ownCall } }]],
+  ["a list of updates", [{ method: "session/update", params: { sessionId: created.sessionId, update: [{ sessionUpdate: "tool_call", ...ownCall }] } }]],
+] as const) {
+  it(`stops on ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(...frames);
+    stops(f);
+  });
+}
+
+for (const [label, prior] of [["with no earlier report", []], ["with the ID of a client call", [report({ ...directCall, toolCallId: "call" })]]] as const) {
+  it(`refuses a permission request for a tool of Devin ${label} and stops`, async t => {
+    const { f, client } = await opened(t);
+    client.send(...prior);
+    client.permission(ownCall);
+    assert.deepEqual(client.answer(), selected("no"));
+    stops(f);
+  });
+}
+
+for (const [label, frame] of [
+  ["text of a second session", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "sample" } }],
+  ["a mode change of a second session", { sessionUpdate: "current_mode_update", currentModeId: "bypass" }],
+] as const) {
+  it(`stops on ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send({ method: "session/update", params: { sessionId: "second", update: frame } });
+    assert.equal(f.failures.length, 1);
+  });
+}
+
 const diff = { type: "diff", path: "fixture.txt", newText: "text" };
 for (const [label, fields, blocked] of [
   ["no name", {}, false], ["a built-in name", named("exec"), false], ["a built-in name and input", named("exec", { rawInput: {} }), false],
-  ["a built-in name, an error text and a file name", named("read", { kind: "read", content: [textPart()], locations: [{ path: "fixture.txt" }] }), false],
+  ["a built-in name, an error text and a file name", named("read", { kind: "read", content: [textPart()], locations: [{ path: "fixture.txt" }] }), true],
+  ["a built-in name and a command", named("exec", { rawInput: { command: "sample" }, content: [textPart()] }), true],
+  ["a built-in name, a kind and an error text", named("read", { kind: "read", content: [textPart()], locations: [] }), false],
   ["another bridge", named(`mcp__${otherServer}__Read`), false], ["a different name", named(directName, { name: "exec" }), false],
-  ["input for another server", named("mcp_call_tool", { rawInput: { server_name: otherServer, tool_name: "Read" } }), false],
+  ["input for another server", named("mcp_call_tool", { rawInput: { server_name: otherServer, tool_name: "Read" } }), true],
   ["an unlisted tool", named(`mcp__${bridgeName}__Write`), false], ["input for an unlisted tool",
     named("mcp_call_tool", { rawInput: { server_name: bridgeName, tool_name: "Write" } }), false],
   ["output of our bridge", named(directName, { rawOutput: "result" }), false],
@@ -842,7 +895,8 @@ for (const [label, first, call, accepted] of [
     client.send(report(first));
     client.permission(call);
     assert.deepEqual(client.answer(), selected(accepted ? "yes" : "no"));
-    assert.deepEqual([f.failures, f.skips], [[], accepted ? [] : ["permission_refused"]]);
+    if (label === "a built-in name") stops(f);
+    else assert.deepEqual([f.failures, f.skips], [[], accepted ? [] : ["permission_refused"]]);
   });
 }
 

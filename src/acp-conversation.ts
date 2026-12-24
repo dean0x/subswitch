@@ -73,7 +73,7 @@ interface StartContext<E extends string> {
   readonly permissionTools: () => ReadonlySet<string> | undefined;
   readonly onUpdate: (update: ObjectValue) => void;
   readonly onFailure: (error: E | AcpConversationError, detail?: string, retryAfterSeconds?: number) => void;
-  readonly onPermissionRejected: (toolCallId?: string, reason?: "late_tool_call") => void;
+  readonly onPermissionRejected: (toolCallId?: string, reason?: "late_tool_call", ownTool?: boolean) => void;
   readonly onStop?: (source: AcpStopSource) => void;
   readonly onSkip?: (source: AcpSkipSource) => void;
 }
@@ -142,6 +142,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly hasToolIdentity?: (update: ObjectValue) => boolean;
   readonly partialCalls?: AcpPartialCalls;
   readonly classifyReport?: AcpProfile["classifyReport"];
+  readonly namesOwnTool?: AcpProfile["namesOwnTool"];
   /** The text before the first prompt of a process. It names the tools that work. */
   readonly toolGuide?: (bridge: string, tools: ReadonlySet<string>) => string;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
@@ -310,6 +311,8 @@ export const createAcpConversations = <E extends string, H = never>(
     finishedCalls?: Map<string, ReportedCall>;
     /** Calls that the relay ignored. They get no permission. */
     skippedCalls?: Map<string, { readonly parts: ObjectValue }>;
+    /** Refused calls of the agent's own tools. A later report with this ID and no name is for the same tool. */
+    ownCalls?: Map<string, ObjectValue>;
     skips: number;
     stopSource?: AcpStopSource;
   }
@@ -318,7 +321,7 @@ export const createAcpConversations = <E extends string, H = never>(
     | { readonly type: "request"; readonly body: AcpRequest; readonly reply: Reply;
         readonly tail: readonly AcpHistoryMessage[]; readonly key: AcpHistoryKey; readonly base: AcpHistoryKey }
     | { readonly type: "disconnect" | "window" | "idle_deadline" | "cancel_deadline" | "shutdown" }
-    | { readonly type: "permission_rejected"; readonly id: string | undefined; readonly reason: "late_tool_call" | undefined }
+    | { readonly type: "permission_rejected"; readonly id: string | undefined; readonly reason: "late_tool_call" | undefined; readonly ownTool: boolean }
     | { readonly type: "call"; readonly turn: Turn; readonly call: AcpBridgeCall }
     | { readonly type: "lost"; readonly turn: Turn; readonly call: AcpBridgeCall; readonly expired: boolean }
     | { readonly type: "update"; readonly update: ObjectValue }
@@ -576,10 +579,21 @@ export const createAcpConversations = <E extends string, H = never>(
     /** End the turn if the agent ran the call or can still run it. If not, ignore the report and go on. */
     const reject = (source: AcpStopSource): void => {
       const kind = policy.classifyReport?.(update, parts, bridge) ?? "agent";
-      if (kind === "agent") violate(slot, source, id, update);
-      else skipCall(slot, turn, known === undefined && (update.status === "failed" || update.status === "cancelled") ? "call_refused" : source, id, parts);
+      if (kind === "agent") { violate(slot, source, id, update); return; }
+      if (id !== undefined && policy.namesOwnTool?.(parts, bridge) === true) {
+        const own = slot.ownCalls ??= new Map();
+        if (own.size >= SKIPPED_CALLS) { stop(slot, "too_many_tool_calls"); return; }
+        own.set(id, parts);
+      }
+      skipCall(slot, turn, known === undefined && (update.status === "failed" || update.status === "cancelled") ? "call_refused" : source, id, parts);
     };
     if (id === undefined) { reject("call_id"); return; }
+    const own = slot.ownCalls?.get(id);
+    if (own !== undefined) {
+      if (policy.classifyReport?.(update, own, bridge) === "refused") skipCall(slot, turn, "call_refused", id, own);
+      else violate(slot, "call_form", id, update);
+      return;
+    }
     const freeTool = policy.freeCalls?.identify(parts, bridge);
     const free = freeTool !== undefined;
     const tool = freeTool ?? policy.bridgeTool(parts, bridge);
@@ -923,8 +937,10 @@ export const createAcpConversations = <E extends string, H = never>(
       case "cancel_deadline": if (slot.state.type === "closing" && slot.state.reason === "cancel") stop(slot); break;
       case "permission_rejected":
         if (policy.classifyReport !== undefined) {
-          const parts = event.id === undefined ? undefined : turn?.pendingReports?.get(event.id)?.parts;
-          skipCall(slot, turn, event.reason === undefined ? "permission_refused" : "call_late", toolCallId(event.id), parts ?? {});
+          const id = toolCallId(event.id), parts = id === undefined ? undefined : turn?.pendingReports?.get(id)?.parts;
+          // A block that works stops this tool before a permission request.
+          if (event.ownTool || (id !== undefined && slot.ownCalls?.has(id) === true)) { violate(slot, "permission_refused", id); break; }
+          skipCall(slot, turn, event.reason === undefined ? "permission_refused" : "call_late", id, parts ?? {});
         } else if (event.reason === undefined) violate(slot, "permission_refused", event.id);
         else stop(slot, event.reason);
         break;
@@ -971,7 +987,7 @@ export const createAcpConversations = <E extends string, H = never>(
         onFailure: (error, detail, retryAfterSeconds) => { dispatch(slot, { type: "failure", error, detail, retryAfterSeconds }); },
         onStop: (source) => { slot.stopSource ??= source; },
         onSkip: (source) => { noteSkip(slot, source); },
-        onPermissionRejected: (id, reason) => { dispatch(slot, { type: "permission_rejected", id, reason }); } };
+        onPermissionRejected: (id, reason, ownTool = false) => { dispatch(slot, { type: "permission_rejected", id, reason, ownTool }); } };
       const result = await deps.start(context);
       if (!result.ok) { dispatch(slot, { type: "failure", error: result.error, detail: result.detail }); return; }
       if (slot.state.type !== "starting") { await result.value.stop(); return; }

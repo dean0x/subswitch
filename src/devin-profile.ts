@@ -77,7 +77,8 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
   return true;
 };
 
-// A failed call can give an error text. A changed file or a terminal is a sign that a tool ran.
+const isEmpty = (value: unknown): boolean => value == null || (typeof value === "object" && Object.keys(value).length === 0);
+// A failed call can give an error text. An input, a place, a changed file or a terminal is a sign that a tool ran.
 const onlyErrorText = (value: unknown): boolean => value == null || (Array.isArray(value) && value.length <= MAX_ERROR_PARTS && (value as readonly unknown[]).every(item => {
     const part = object(item), text = object(part?.content);
     return part?.type === "content" && text?.type === "text" && typeof text.text === "string";
@@ -85,15 +86,17 @@ const onlyErrorText = (value: unknown): boolean => value == null || (Array.isArr
 // The start hook lets only these names through. Our bridge is the only server of the session.
 const isClientName = (name: unknown, bridge: string): boolean =>
   acceptedNames.has(name) || (typeof name === "string" && name.startsWith(`mcp__${bridge}__`));
+const namesOf = (parts: ObjectValue): readonly unknown[] => [parts.name, inferenceName(parts)].filter(name => name != null);
 const isClientCall = (parts: ObjectValue, bridge: string): boolean => {
-  const names = [parts.name, inferenceName(parts)].filter(name => name != null), server = object(parts.rawInput)?.server_name;
+  const names = namesOf(parts), server = object(parts.rawInput)?.server_name;
   return names.length > 0 && names.every(name => isClientName(name, bridge))
     && (server === undefined || server === bridge || !names.some(name => acceptedNames.has(name)));
 };
+const namesOwnTool = (parts: ObjectValue, bridge: string): boolean => namesOf(parts).length > 0 && !isClientCall(parts, bridge);
 const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string): AcpReportClass => {
   if (isClientCall(parts, bridge)) return "client";
   const failed = update.status === "failed" || update.status === "cancelled";
-  return failed && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
+  return failed && isEmpty(update.rawInput) && isEmpty(update.locations) && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
 };
 
 // Devin knows its own tool names, and the text of the client uses the short names. A wrong name costs one failed call.
@@ -169,12 +172,14 @@ const client = {
   selectModel: false,
   bridgeTool,
   classifyReport,
+  namesOwnTool,
   admitPermission: (tool, id, tools) => admits(tool, id, tools()),
   partialCalls,
   maxTurnBytes: 256 * 1024 * 1024,
   neverSelect: new Set(["switch_bypass"]),
   pickAllow: candidates => candidates.length === 1 ? candidates[0] : undefined,
-  clientMethod: method => method === "elicitation/create" ? "decline" : "continue",
+  // The relay offers no terminal and no files. A request for one comes from a tool of Devin that already runs.
+  clientMethod: method => method === "elicitation/create" ? "decline" : /^(?:terminal|fs)\//u.test(method) ? "stop" : "continue",
   transportEnd: "process_exited",
   peerError: error => {
     const failure = devinPeerError(error);
@@ -228,6 +233,7 @@ const conversation = {
   hasToolIdentity,
   partialCalls,
   classifyReport,
+  namesOwnTool,
   toolGuide,
 } satisfies Policy;
 
