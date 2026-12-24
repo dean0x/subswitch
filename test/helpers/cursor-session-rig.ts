@@ -4,7 +4,7 @@ import { createAcpConversations, type AcpConversationDeps, type AcpConversationL
 import type { AcpToolUse } from "../../src/acp-history.js";
 import type { AcpUsage } from "../../src/acp-usage.js";
 import type { ObjectValue } from "../../src/plain-object.js";
-import { ok } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { startCursorSession, type CursorCarry, type CursorSessionError, type CursorSessionOptions } from "../../src/cursor-session.js";
 import { MODEL } from "./cursor-host-child.js";
 import { createFakeHost, settle } from "./cursor-fake-host.js";
@@ -100,9 +100,10 @@ export const contextOf = (names: readonly string[] = ["Read"], carry?: CursorCar
   const failures: string[] = [];
   const held: Held[] = [];
   const lost: Held[] = [];
+  const refusal: { code?: "conversation_busy" } = {};
   const turn: Turn = {
     tools: names.map((name) => ({ name, inputSchema: { type: "object" } })), callWindow: () => "open",
-    hold: (call) => { held.push(call); return ok(undefined); }, lost: (call) => { lost.push(call); }, fail: () => {},
+    hold: (call) => { held.push(call); return refusal.code === undefined ? ok(undefined) : err(refusal.code); }, lost: (call) => { lost.push(call); }, fail: () => {},
   };
   const context: Context = {
     ...(carry === undefined ? {} : { carry }),
@@ -110,7 +111,7 @@ export const contextOf = (names: readonly string[] = ["Read"], carry?: CursorCar
     retainUntil: () => {}, currentTurn: () => turn, admitPermission: () => true, permissionTools: () => undefined,
     onUpdate: (update) => { updates.push(update); }, onFailure: (error) => { failures.push(error); }, onPermissionRejected: () => {},
   };
-  return { context, startup, updates, failures, held, lost };
+  return { context, startup, updates, failures, held, lost, refusal };
 };
 
 export const sessionRig = async (options: Partial<CursorSessionOptions> = {}, fake = createFakeHost()) => {

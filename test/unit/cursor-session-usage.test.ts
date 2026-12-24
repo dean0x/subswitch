@@ -38,6 +38,15 @@ for (const place of ["step", "total"] as const) {
   });
 }
 
+it("gives an estimate when one of two counts is negative and the sum is not", () => {
+  const { usage } = started();
+  usage.counted(1, counts(100, 10));
+  usage.counted(2, counts(40, 10, 40, 1));
+  usage.endRun(true);
+  const { inputTokens, source } = usage.final(NONE);
+  assert.deepEqual([inputTokens, source], [99, "estimate"]);
+});
+
 it("adds the counts of all model steps, and uses a total in place of the sum", () => {
   for (const total of [undefined, counts(500, 50, 100, 10)]) {
     const { usage } = started();

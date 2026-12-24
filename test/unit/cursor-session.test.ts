@@ -96,13 +96,13 @@ it("releases waiting calls one step at a time, the lowest step first", async () 
 it("cancels a run at a client close, records its counts and uses the chat again", async () => {
   const rig = engineRig();
   const first = await rig.submit([user("start")]);
-  await rig.emit({ kind: "text_delta", text: "Partial" });
+  await rig.emit({ kind: "text_delta", text: "Partial" }, { kind: "hidden_usage", bytes: 40 });
   first.abort.abort();
   await settle();
   assert.deepEqual(rig.records, [{ model: "grok", inputTokens: 55, outputTokens: 10, cacheReadTokens: 40, cacheWriteTokens: 5,
     source: "acp", outcome: "cancelled" }]);
   const next = await rig.submit([user("start"), assistant("Partial"), user("again")]);
-  assert.deepEqual([next.submitted, next.errors], ["ok", []]);
+  assert.deepEqual([next.submitted, next.errors, next.counts[0]?.outputTokens], ["ok", [], 0]);
   assert.deepEqual([rig.kinds("create"), rig.kinds("send"), rig.kinds("cancel"), rig.kinds("close")], [1, 2, 1, 0]);
   assert.equal(rig.child().last("send").prompt, "again");
   await rig.emit({ kind: "text_delta", text: "Yes" }, END);

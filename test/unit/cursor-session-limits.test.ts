@@ -83,11 +83,13 @@ it("sends a result of 1 MiB and ends the run at one more byte", async () => {
 it("takes only the first answer of an open call", async () => {
   const rig = await sessionRig();
   await rig.run();
+  const idle = rig.pending();
   await rig.emit(toolCall(1, 1));
   const [call] = rig.held;
   assert.equal(call?.isOpen(), true);
   assert.deepEqual([call?.answer(text("one")), call?.isOpen(), call?.answer(text("two"))], [true, false, false]);
   await settle();
+  assert.equal(rig.pending(), idle);
   assert.equal(rig.child().kinds().filter((kind) => kind === "answer").length, 1);
 });
 
@@ -122,8 +124,72 @@ for (const end of ["cancel", "stop", "revoke", "run end", "limit"] as const) {
     assert.equal(rig.child().kinds().includes("answer"), false);
     assert.equal(rig.lost.length, end === "limit" ? 1 : 0);
     if (end === "limit") assert.equal(rig.lost[0], rig.held[0]);
+    const cancels = rig.child().kinds().filter((kind) => kind === "cancel").length;
+    assert.equal(cancels, end === "run end" || end === "revoke" ? 0 : 1);
+    if (end === "revoke") await rig.emit(toolCall(4, 1));
+    assert.equal(rig.held.length, 2);
   });
 }
+
+it("gives the calls of the next step to the engine only after the last answer", async () => {
+  const rig = await sessionRig();
+  await rig.run();
+  await rig.emit(toolCall(1, 1), toolCall(2, 1), toolCall(3, 2));
+  rig.held[0]?.answer(text("one"));
+  assert.equal(rig.held.length, 2);
+  rig.held[1]?.answer(text("two"));
+  assert.equal(rig.held.length, 3);
+});
+
+it("ends the run at a call of a lower step than the open one", async () => {
+  const rig = await sessionRig();
+  await rig.run();
+  await rig.emit(count(1, 10, 1), count(2, 10, 1), toolCall(1, 3), toolCall(2, 2));
+  assert.deepEqual([rig.held.length, rig.failures], [1, ["late_tool_call"]]);
+});
+
+it("ends the run with the code of the engine when the engine refuses a call", async () => {
+  const rig = await sessionRig();
+  const run = await rig.run();
+  await rig.emit(toolCall(1, 1), toolCall(2, 2), toolCall(3, 2));
+  rig.refusal.code = "conversation_busy";
+  rig.held[0]?.answer(text("one"));
+  await settle();
+  assert.deepEqual([rig.held.length, rig.failures, run.end], [2, ["conversation_busy"], "conversation_busy"]);
+});
+
+it("uses only the counts of a run after its cancel", async () => {
+  const rig = await sessionRig({}, createFakeHost({ mute: ["cancel"] }));
+  const run = await rig.run();
+  rig.session.cancel();
+  await rig.emit({ kind: "text_delta", text: "late" }, { kind: "hidden_usage", bytes: 9 }, toolCall(1, 1), count(1, 10, 1));
+  assert.deepEqual([rig.updates.length, rig.held.length, rig.failures, run.end], [0, 0, [], undefined]);
+  await rig.emit({ kind: "run_end", outcome: "cancelled" });
+  assert.equal(run.end, "cancelled");
+  assert.equal(rig.session.usage?.final({ inputTokens: 0, outputTokens: 0, source: "estimate" }).outputTokens, 1);
+});
+
+it("ends the stop only after the counts of the run are here", async () => {
+  const rig = await sessionRig({}, createFakeHost({ mute: ["cancel"] }));
+  await rig.run();
+  let stopped = false;
+  void rig.session.stop().then(() => { stopped = true; });
+  await settle();
+  rig.child().reply(rig.child().last("cancel"), { kind: "ack" });
+  await settle();
+  assert.deepEqual([rig.child().kinds().at(-1), stopped], ["close", false]);
+  await rig.emit({ kind: "run_end", outcome: "cancelled", counts: { input: 10, output: 3, cacheRead: 0, cacheWrite: 0 } });
+  assert.equal(stopped, true);
+  assert.deepEqual(rig.session.usage?.final({ inputTokens: 0, outputTokens: 0, source: "estimate" }),
+    { inputTokens: 10, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, source: "acp" });
+});
+
+it("gives run_failed for a cancelled run that nobody cancelled", async () => {
+  const rig = await sessionRig();
+  const run = await rig.run();
+  await rig.emit({ kind: "run_end", outcome: "cancelled" });
+  assert.equal(run.end, "run_failed");
+});
 
 it("holds 32 calls of one step and ends the run at 33", async () => {
   const rig = await sessionRig();
@@ -178,6 +244,9 @@ it("refuses a second prompt while the last run did not end, and each prompt afte
   const rig = await sessionRig();
   await rig.run();
   assert.equal(await rig.prompt(), "chat_busy");
+  rig.session.cancel();
+  await settle();
+  assert.equal(rig.child().kinds().at(-1), "cancel");
   await rig.session.stop();
   assert.equal(await rig.prompt(), "chat_ended");
   assert.equal(rig.child().kinds().filter((kind) => kind === "cancel").length, 1);
@@ -205,19 +274,23 @@ const dataHost = () => {
 it("takes 64 MiB in one reply, ends the run at one more event, and starts at zero for each reply", async () => {
   const { host, calls, emit } = dataHost();
   const rig = await sessionRig({ host });
-  await rig.run();
   const block = "x".repeat(CURSOR_CHANNEL_LIMITS.promptBytes);
-  for (let i = 0; i < 15; i++) await emit({ kind: "text_delta", text: block });
-  // The tool input is {"a":"..."}, and the hidden event costs 256 bytes.
-  await emit({ kind: "text_delta", text: block.slice(0, 3 * MIB) });
-  await emit({ kind: "text_delta", text: block.slice(0, MIB - 256 - 2) });
-  await emit({ kind: "hidden_usage", bytes: 1 });
-  await emit(toolCall(1, 1));
-  assert.deepEqual([rig.failures, calls], [[], []]);
+  /** Exactly 64 MiB: text, a hidden event of 256 bytes and a tool input of 2 bytes. */
+  const fill = async (step: number): Promise<void> => {
+    for (let i = 0; i < 15; i++) await emit({ kind: "text_delta", text: block });
+    await emit({ kind: "text_delta", text: block.slice(0, 4 * MIB - 256 - 2) });
+    await emit({ kind: "hidden_usage", bytes: 1 });
+    await emit(toolCall(step, step));
+  };
+  await rig.run();
+  await fill(1);
+  await emit({ kind: "run_end", outcome: "completed" });
+  await rig.run();
+  await fill(1);
   await rig.session.checkControls(["Read"]);
-  for (let i = 0; i < 16; i++) await emit({ kind: "text_delta", text: block });
+  await fill(2);
   assert.deepEqual([rig.failures, calls], [[], []]);
-  await emit({ kind: "hidden_usage", bytes: 1 });
+  await emit({ kind: "text_delta", text: "x" });
   assert.deepEqual([rig.failures, calls], [["run_limit_reached"], ["cancel"]]);
 });
 
@@ -228,7 +301,10 @@ it("handles a host client that rejects an answer and a cancel", async () => {
   await emit(toolCall(1, 1));
   assert.equal(rig.held[0]?.answer(text("one")), true);
   await settle();
-  assert.deepEqual([rig.failures, calls], [["run_failed"], ["cancel"]]);
+  rig.session.cancel();
+  await emit({ kind: "run_end", outcome: "cancelled" });
+  await rig.session.stop();
+  assert.deepEqual([rig.failures, calls], [["run_failed"], ["cancel", "close"]]);
 });
 
 it("reads the events without a pause while a call is held", async () => {
