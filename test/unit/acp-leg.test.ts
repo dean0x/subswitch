@@ -105,7 +105,7 @@ const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveG
     },
     createConversations: (value) => {
       deps = value;
-      return { submit: (_model, _body, reply) => submit?.(reply) ?? ok(undefined), close: async () => {
+      return { submit: (_model, _body, reply) => submit?.(reply) ?? ok(undefined), endHeldBy: () => {}, close: async () => {
         trace.push("close conversations");
         await closeSession?.();
       } };
@@ -296,7 +296,7 @@ it("uses an injected session start to render a reply and closes its conversation
       });
       return ok(undefined);
     },
-    close: async () => { trace.push("close"); },
+    endHeldBy: () => {}, close: async () => { trace.push("close"); },
   }) }, {
     pingIntervalMs: 10, logger: { log: () => {} },
     start: async ({ model }) => { trace.push(model); return { ...err("sample_failure"), detail: "Fixed start refusal." }; },

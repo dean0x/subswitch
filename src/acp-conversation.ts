@@ -1076,7 +1076,16 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     if (replaced !== undefined) slot.turn?.keys.add(priorKey.value);
     return ok(undefined);
   };
-  return { submit, close: async (): Promise<void> => {
+  /** End the held run that this body answers. A route calls it for a request that it refuses before the submit. */
+  const endHeldBy = (input: unknown): void => {
+    const envelope = readAcpEnvelope(input);
+    if (!envelope.ok) return;
+    for (const id of splitAcpRequest(envelope.value.messages, policy.toolIdPrefix).resultIds) {
+      const slot = liveIds.get(id);
+      if (slot?.state.type === "held") stop(slot);
+    }
+  };
+  return { submit, endHeldBy, close: async (): Promise<void> => {
     closed = true;
     for (const slot of slots) dispatch(slot, { type: "shutdown" });
     await Promise.all([...slots].map(({ cleanup }) => cleanup));

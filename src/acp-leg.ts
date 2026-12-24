@@ -51,6 +51,7 @@ export interface AcpReplyLegProfile<E extends string, H, C extends AcpCarry = ne
   readonly messageIdPrefix: string;
   readonly createConversations: (deps: AcpConversationDeps<E, H, C>) => {
     readonly submit: (model: string, body: unknown, reply: AcpConversationReply<E>) => AcpSubmitResult<E>;
+    readonly endHeldBy: (body: unknown) => void;
     readonly close: () => Promise<void>;
   };
   /** By default a repeat uses the first row and its fixed text. */
@@ -342,7 +343,7 @@ ProviderHandler & { close(): Promise<void> } => {
 
 export const createAcpReplyLeg = <E extends string, H, C extends AcpCarry = never>(
   profile: AcpReplyLegProfile<E, H, C>, { pingIntervalMs, logger, onError, ...deps }: ReplyLegOptions<E, H, C>,
-): ProviderHandler & { close(): Promise<void> } => {
+): ProviderHandler & { endHeldBy(body: unknown): void; close(): Promise<void> } => {
   const { errors, repeatFailure, createConversations } = profile;
   const report = (error: E | AcpConversationError): void => {
     logger.log("warn", errors[error].event);
@@ -364,6 +365,7 @@ export const createAcpReplyLeg = <E extends string, H, C extends AcpCarry = neve
       return undefined;
     },
     handleCountTokens: (_req, res, raw) => { respondJson(res, 200, JSON.stringify({ input_tokens: estimateUsage(raw.length).inputTokens })); },
+    endHeldBy: conversations.endHeldBy,
     close: conversations.close,
   };
 };

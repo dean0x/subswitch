@@ -3,7 +3,7 @@ import { it } from "node:test";
 import { createAcpConversations, type AcpConversationDeps, type AcpConversationLimits,
   type AcpConversationPolicy, type AcpConversationReply, type AcpSession } from "../../src/acp-conversation.js";
 import type { AcpToolUse } from "../../src/acp-history.js";
-import type { ObjectValue } from "../../src/plain-object.js";
+import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 
@@ -124,7 +124,7 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
     return { calls, counts, errors, ends, text, abort,
       submitted: manager.submit(model, { model, max_tokens: 100, messages, tools: [tool], ...fields }, reply) };
   };
-  return { submit, advance, getPeer, peers, reports, usage };
+  return { submit, endHeldBy: manager.endHeldBy, advance, getPeer, peers, reports, usage };
 };
 
 const begin = async (h: ReturnType<typeof rig>, fields: ObjectValue = {}, text = "start") => {
@@ -134,8 +134,8 @@ const begin = async (h: ReturnType<typeof rig>, fields: ObjectValue = {}, text =
   await tick();
   return { history, reply, peer: h.getPeer(h.peers.length - 1) };
 };
-const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
-  const start = await begin(h);
+const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void, prompt?: string) => {
+  const start = await begin(h, {}, prompt);
   before?.(start.peer);
   assert.ok(start.peer.call().ok);
   h.advance(10);
@@ -685,3 +685,33 @@ for (const kind of ["reported", "held"] as const) {
     assert.deepEqual(next.errors, []);
   });
 }
+
+it("ends only the held run that owns a result of the refused body, one time, and frees its slot", async () => {
+  const h = rig({ usageSource: "session" });
+  const first = await held(h);
+  const second = await held(h, undefined, "other");
+  const body = { model: "sample", max_tokens: 100, tools: [tool], messages: [...first.history, user([result(first.id)])] };
+  h.endHeldBy(body);
+  h.endHeldBy(body);
+  await tick();
+  assert.deepEqual([first.peer.operations, second.peer.operations], [["cancel", "stop"], []]);
+  assert.deepEqual([h.usage.map((sample) => object(sample)?.outcome), h.reports], [["cancelled"], []]);
+  // Both slots were full. The next request starts at once and evicts nothing.
+  await begin(h, {}, "next");
+  assert.deepEqual([h.peers.length, second.peer.operations], [3, []]);
+});
+
+it("ends no held run for a body with no live result of it", async () => {
+  const h = rig();
+  const { history, id, peer: p } = await held(h);
+  const answered = [...history, user([result(id)])];
+  const bodies = [undefined, null, [], "text", 1, {}, { messages: null }, { messages: [null] },
+    { model: "sample", max_tokens: 100, messages: [...answered, assistant("later"), user("text")] },
+    { model: "sample", max_tokens: 100, messages: [...history, user("text")] },
+    { model: "sample", max_tokens: 100, messages: [...history, user([result(`${toolIdPrefix}${"f".repeat(32)}`)])] }];
+  for (const body of bodies) assert.doesNotThrow(() => h.endHeldBy(body));
+  assert.deepEqual(p.operations, []);
+  assert.ok(h.submit(answered).submitted.ok);
+  h.endHeldBy({ model: "sample", max_tokens: 100, messages: answered });
+  assert.deepEqual(p.operations, []);
+});
