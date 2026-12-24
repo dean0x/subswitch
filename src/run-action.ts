@@ -6,10 +6,18 @@ import { KEY_PROVIDER_IDS, PROVIDER_KEY_SPECS } from "./api-key-specs.js";
 import { readActionControl } from "./routing/action-control.js";
 import { RoutingError } from "./routing/routing-types.js";
 
-const providerKeyEnvNames = new Set(KEY_PROVIDER_IDS.map(id => PROVIDER_KEY_SPECS[id].envName.toUpperCase()));
+/** The sign-in names of the Cursor SDK, and the same names for Grok Build. The key table has no row for them. */
+const CURSOR_KEY_ENV_NAMES = [
+  "CURSOR_API_KEY", "CURSOR_API_KEY_FILE", "CURSOR_SERVICE_ACCOUNT_KEY", "CURSOR_AUTH_TOKEN", "CURSOR_AUTH_TOKEN_FILE",
+  "GROK_BUILD_API_KEY", "GROK_BUILD_API_KEY_FILE", "GROK_BUILD_SERVICE_ACCOUNT_KEY", "GROK_BUILD_AUTH_TOKEN", "GROK_BUILD_AUTH_TOKEN_FILE",
+] as const;
 
-/** Copy the parent env for the native child. Omit all forms of each provider key name. */
-export function childEnvWithoutTogetherKey(
+const providerKeyEnvNames: ReadonlySet<string> = new Set([
+  ...KEY_PROVIDER_IDS.map(id => PROVIDER_KEY_SPECS[id].envName.toUpperCase()), ...CURSOR_KEY_ENV_NAMES,
+]);
+
+/** Copy the parent env for the native child. Omit all forms of each provider key name. The relay keeps its own env. */
+export function childEnvWithoutProviderKeys(
   parent: Readonly<NodeJS.ProcessEnv>,
 ): NodeJS.ProcessEnv {
   const env = { ...parent };
@@ -113,7 +121,7 @@ export async function runAction(
       return 130;
     }
     const base = `http://127.0.0.1:${port}${action.ingressPrefix}`;
-    const env = childEnvWithoutTogetherKey(process.env);
+    const env = childEnvWithoutProviderKeys(process.env);
     env["ANTHROPIC_BASE_URL"] = base;
     const group = process.platform !== "win32";
     const child = spawn(native[0], native.slice(1), {

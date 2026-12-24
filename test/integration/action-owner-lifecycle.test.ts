@@ -2,6 +2,9 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { loadConfig } from "../../src/config.js";
 import { runAction } from "../../src/run-action.js";
@@ -9,6 +12,7 @@ import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { ActionIngress } from "../../src/routing/action-ingress.js";
 import { ActionStore } from "../../src/routing/action-store.js";
 import type { RoutingClock } from "../../src/routing/clock.js";
+import { liveCursorHostDeps } from "../../src/server.js";
 
 function clockFixture() {
   let now = 0;
@@ -104,6 +108,35 @@ describe("native action child boundary", () => {
     );
     assert.equal(status, 0, "the child must not inherit the key");
     assert.equal(process.env[TOGETHER_API_KEY_ENV], "FAKE-TOGETHER-KEY-action-owner");
+  });
+
+  it("omits the Cursor key names from the child, and the relay in the same process keeps the key (TP-11)", async (t) => {
+    const folder = await mkdtemp(join(tmpdir(), "subswitch-child-env-"));
+    t.after(() => rm(folder, { recursive: true, force: true }));
+    const program = join(folder, "check.mjs");
+    // Exit 73 for a key name in the child, and 74 for a lost near name. Print no name and no value.
+    await writeFile(program, [
+      "const names = Object.keys(process.env);",
+      "const key = /^(?:CURSOR|GROK_BUILD)_(?:API_KEY(?:_FILE)?|SERVICE_ACCOUNT_KEY|AUTH_TOKEN(?:_FILE)?)$/i;",
+      'process.exitCode = names.some((name) => key.test(name)) ? 73 : names.includes("CURSOR_TRACE_ID") ? 0 : 74;',
+    ].join("\n"));
+    const loaded = loadConfig({ configPath: "/synthetic/own-relay.json", env: {},
+      readFile: () => JSON.stringify({ anthropic: { baseUrl: "http://127.0.0.1:9" } }) });
+    assert.ok(loaded.ok);
+    const parentEnv = process.env;
+    t.after(() => { process.env = parentEnv; });
+    const key = "fixture-cursor-key-of-the-relay";
+    const env = { CURSOR_API_KEY: key, Cursor_Auth_Token: "fixture", GROK_BUILD_API_KEY: "fixture", CURSOR_TRACE_ID: "fixture" };
+    process.env = { ...env };
+
+    // No relay answers, so this process starts its own relay.
+    const status = await runAction(loaded.value.config, "claude-code", [process.execPath, program], "synthetic",
+      { readControl: async () => undefined });
+
+    assert.equal(status, 0);
+    assert.deepEqual(process.env, env);
+    const live = liveCursorHostDeps({ scope: "commands", sweep: () => false, modelCatalog: "[]" });
+    assert.deepEqual(live.auth(), { ok: true, value: { source: "env", key } });
   });
 
   it("records the wrapper process as the action owner", async () => {

@@ -9,7 +9,7 @@ import {
 import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
 import { loadConfig } from "../../src/config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
-import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
+import { childEnvWithoutProviderKeys } from "../../src/run-action.js";
 import * as server from "../../src/server.js";
 
 const spec = {
@@ -93,7 +93,7 @@ it("leaves unrelated vars in the child env and drops varied case forms of every 
       variants.add(lower.slice(0, index) + letter + lower.slice(index + 1));
     }
     for (const name of variants) {
-      assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, [name]: fixture }), parent, name);
+      assert.deepEqual(childEnvWithoutProviderKeys({ ...parent, [name]: fixture }), parent, name);
     }
   }
 });

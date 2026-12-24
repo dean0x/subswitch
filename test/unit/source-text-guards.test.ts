@@ -130,7 +130,7 @@ describe("source-text guards", () => {
       "  for (const name of Object.keys(env)) {",
       "    if (providerKeyEnvNames.has(name.toUpperCase())) Reflect.deleteProperty(env, name);",
       "  }",
-      "    const env = childEnvWithoutTogetherKey(process.env);",
+      "    const env = childEnvWithoutProviderKeys(process.env);",
       '    const home = process.env["HOME"] ?? process.env.HOME;',
       '    env["ANTHROPIC_BASE_URL"] = base;',
     ].join("\n");
