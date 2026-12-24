@@ -100,20 +100,18 @@ const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string)
   return update.status === "failed" && isEmpty(update.rawInput) && isEmpty(update.locations) && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
 };
 
-// Devin knows its own tool names, and the text of the client uses the short names. A wrong name costs one failed call.
-const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => {
-  const names = [...tools].map(tool => `mcp__${bridge}__${tool}`);
-  return [
-    "Tools of this session:",
-    ...(names.length === 0 ? ["No tool is available. Reply with text only."] : [
-      "Only the tools in this list work. Call each tool directly, by its full name:",
-      ...names,
-      `The text below uses the short names. For example, "${[...tools][0]}" means "${names[0]}".`,
-      "If you do not know the input of a tool, call mcp_list_tools first.",
-    ]),
-    "Your own tools for files, search, shell, web, tasks and subagents are off in this session. Do not call them.",
-  ].join("\n");
-};
+// In live runs, Devin did not know the direct names, and it refused each `mcp_call_tool` call that had no server name. A wrong call costs one step.
+const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => [
+  "Tools of this session:",
+  ...(tools.size === 0 ? ["No tool is available. Reply with text only."] : [
+    "Only the tools in this list work:",
+    ...tools,
+    `Call each tool with ${wrapperName}. Each call must have server_name "${bridge}" and tool_name, for example "${[...tools][0]}".`,
+    "If you send more than one call in a reply, each call must have both fields.",
+    `If you do not know the input of a tool, call ${listTools} first.`,
+  ]),
+  "Your own tools for files, search, shell, web, tasks and subagents are off in this session. Do not call them.",
+].join("\n");
 
 const freeCall = (call: ObjectValue, bridge: string): string | undefined => {
   const name = inferenceName(call);
