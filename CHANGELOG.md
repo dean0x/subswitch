@@ -83,8 +83,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The Together route uses a short text for a picture in a tool result or a user picture with an invalid source.
   More than 1,500 replaced pictures in one request cause HTTP 400.
   If the model does not support pictures, a user picture still causes HTTP 400.
-- If an OpenAI target of a configured routing group fails in the middle of a reply, Claude Code gets all text that came before the failure.
-  Before, some of that text could get lost. The group could then send the request to the next target.
+- If an OpenAI target of a configured routing group reports a failure in the middle of a reply, Claude Code gets all text that came before the report.
+  Before, some of that text could get lost. The group could then send the request to the next target. If the connection breaks instead, some text can still get lost.
 - The Codex route no longer follows a redirect answer.
 - The Codex sign-in renewal goes only to the sign-in address.
 
