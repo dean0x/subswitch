@@ -328,7 +328,7 @@ export interface SetupConfigFs extends Pick<InitFsDeps, "readFile"> {
 
 // Check one directory at a time before the next lookup can follow a link.
 // In a root-owned sticky folder, another user cannot replace our child folder.
-const checkSetupParents = (path: string, create: boolean): boolean => {
+export const checkSetupParents = (path: string, create: boolean): boolean => {
   const parent = dirname(path);
   const { root } = parse(parent);
   if (root === "" || path.length > 4096) return false;

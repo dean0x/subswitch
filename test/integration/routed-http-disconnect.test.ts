@@ -30,12 +30,11 @@ async function close(server: Server | undefined) {
 function proxyDeps(upstream: string) {
   const result = loadConfig({ env: {}, configPath: "/synthetic/config.json", readFile: () => JSON.stringify({
     configVersion: 2,
-    codexIngress: { enabled: true },
     accessProfiles: { fixture: {
       provider: "codex", product: "chatgpt-codex", billing: "subscription", account: "synthetic",
       credential: nativeCredential("codex", "disconnect-fixture"),
     } },
-    routes: { work: { clients: ["codex", "claude-code"], primary: { profile: "fixture", model, effort: "high" } } },
+    routes: { work: { clients: ["claude-code"], primary: { profile: "fixture", model, effort: "high" } } },
   }) });
   assert.ok(result.ok, result.ok ? undefined : result.error.message);
   const deps = buildTestDeps(result.value.config, noopLogger, {
@@ -67,9 +66,8 @@ async function readOpening(reader: ReadableStreamDefaultReader<Uint8Array>) {
   assert.fail("no complete opening event in the first eight reads");
 }
 
-// src/routing/http-ingress.ts:60-63 and src/codex-gateway.ts:305 — a routed HTTP close aborts dispatch.
+// src/routing/http-ingress.ts:60-63 — a routed HTTP close aborts dispatch.
 for (const { client, path, opening, input } of [
-  { client: "codex", path: "/codex/v1/responses", opening: "response.created", input: { input: "synthetic" } },
   { client: "claude-code", path: "/v1/messages", opening: "message_start", input: {
     max_tokens: 64, messages: [{ role: "user", content: "synthetic" }],
   } },

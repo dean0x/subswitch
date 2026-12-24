@@ -3,7 +3,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { ClaudeCache } from "../../src/claude-cache.js";
-import { ReverseState } from "../../src/claude-state.js";
 import { noopLogger } from "../../src/logger.js";
 import { adaptRequest } from "../../src/routing/request-adapter.js";
 import { decodePortableHistory } from "../../src/routing/portable-history.js";
@@ -21,9 +20,8 @@ const profile: AccessProfile = {
 function adapt(body: Item, priorOwner?: string, stage = new ClaudeCache()) {
   return adaptRequest({
     profile, target: { profile: "fixture", model: "claude-sonnet-5", effort: "high" },
-    body, ingress: "messages", protocol: "messages",
-    transcript: decodePortableHistory(body, "messages"), stage,
-    state: new ReverseState(undefined, undefined, stage),
+    body, protocol: "messages",
+    transcript: decodePortableHistory(body), stage,
     owner: "owner", conversation: "conversation", sessionId: "session", priorOwner,
   }).outbound;
 }
@@ -39,7 +37,7 @@ test("keeps a later system entry in place with or without a leading entry", () =
   assert.deepEqual(outbound.messages, before.messages);
   assert.equal(outbound.system, before.system);
   assert.deepEqual(body, before);
-  const transcript = decodePortableHistory(body, "messages");
+  const transcript = decodePortableHistory(body);
   assert.deepEqual(transcript.entries.map(entry => entry.role), ["user", "system"]);
   assert.equal(transcript.instructions, before.system);
 
@@ -162,7 +160,7 @@ test("refuses a change of owner for recorded thinking and keeps history for the 
 
 async function serialized(error: RoutingError, committed = false) {
   const server = createServer((req, res) => {
-    if (!committed) writeRoutingError(res, "messages", error, noopLogger, systemClock);
+    if (!committed) writeRoutingError(res, error, noopLogger, systemClock);
     else void writeRoutedHttp({
       context: () => undefined,
       async *events() { yield { type: "message_start", message: {} }; throw error; },

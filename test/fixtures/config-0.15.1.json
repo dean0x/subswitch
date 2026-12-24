@@ -1,0 +1,26 @@
+{
+  "port": 4141,
+  "logLevel": "info",
+  "codexIngress": {
+    "enabled": true,
+    "subscriptionBaseUrl": "https://chatgpt.com/backend-api/codex",
+    "apiBaseUrl": "https://api.openai.com/v1",
+    "connectTimeoutMs": 10000,
+    "maxUpstreamSockets": 256,
+    "allowInsecureBaseUrl": false,
+    "claude": {
+      "enabled": true,
+      "baseUrl": "https://api.anthropic.com",
+      "oauthTokenUrl": "https://platform.claude.com/v1/oauth/token",
+      "configDir": "~/fixture-config",
+      "authFile": "~/fixture-config/auth.json",
+      "aliases": { "fixture-model": "claude-sonnet-5" },
+      "allowInsecureBaseUrl": false,
+      "requestTimeoutMs": 600000,
+      "streamIdleTimeoutMs": 300000,
+      "maxSseEventBytes": 4194304,
+      "maxAggregateBytes": 67108864,
+      "reasoningCache": { "maxEntries": 4096, "maxBytes": 67108864 }
+    }
+  }
+}

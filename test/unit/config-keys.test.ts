@@ -18,6 +18,30 @@ it("refuses protected provider blocks as whole project keys", () => {
   }
 });
 
+it("refuses every retired project address and sign-in key even when empty", () => {
+  for (const key of ["subscriptionBaseUrl", "apiBaseUrl", "allowInsecureBaseUrl", "claude.baseUrl",
+    "claude.oauthTokenUrl", "claude.authFile", "claude.configDir", "claude.allowInsecureBaseUrl"]) {
+    for (const value of [null, "", {}]) {
+      const parts = key.split(".");
+      const codexIngress = parts.reduceRight<unknown>((entry, part) => ({ [part]: entry }), value);
+      const result = loadConfig({ cwd: "/project", env: {}, globalConfigPath: false,
+        readFile: () => JSON.stringify({ codexIngress }) });
+      assert.ok(!result.ok, `A project must not set codexIngress.${key}`);
+      assert.match(result.error.message, /^codexIngress\..+ not allowed in project configuration/);
+      assert.ok(result.error.message.startsWith(`codexIngress.${key} not allowed`));
+    }
+  }
+});
+
+it("does not accept malformed project blocks or unknown retired project keys", () => {
+  for (const codexIngress of [null, 42, "ignored", [], { extra: true }, { claude: [] }]) {
+    const result = loadConfig({ cwd: "/project", env: {}, globalConfigPath: false,
+      readFile: () => JSON.stringify({ codexIngress }) });
+    assert.ok(!result.ok);
+    assert.match(result.error.message, /^invalid codexIngress block in project configuration/);
+  }
+});
+
 // Use * for record entries and [] for array items. Neither is a literal config key.
 const keysOf = (schema: z.core.$ZodType, parent = "", depth = 0): string[] => {
   assert.ok(depth < 16, `Config schema exceeds the walk limit at ${parent}`);
@@ -62,27 +86,8 @@ it("TP-59 pins every fixed key in the on-disk config schema", () => {
     "authFallbacks",
     "authFallbacks.*.claudeModel",
     "codexIngress",
-    "codexIngress.allowInsecureBaseUrl",
-    "codexIngress.apiBaseUrl",
     "codexIngress.claude",
     "codexIngress.claude.aliases",
-    "codexIngress.claude.allowInsecureBaseUrl",
-    "codexIngress.claude.authFile",
-    "codexIngress.claude.baseUrl",
-    "codexIngress.claude.configDir",
-    "codexIngress.claude.enabled",
-    "codexIngress.claude.maxAggregateBytes",
-    "codexIngress.claude.maxSseEventBytes",
-    "codexIngress.claude.oauthTokenUrl",
-    "codexIngress.claude.reasoningCache",
-    "codexIngress.claude.reasoningCache.maxBytes",
-    "codexIngress.claude.reasoningCache.maxEntries",
-    "codexIngress.claude.requestTimeoutMs",
-    "codexIngress.claude.streamIdleTimeoutMs",
-    "codexIngress.connectTimeoutMs",
-    "codexIngress.enabled",
-    "codexIngress.maxUpstreamSockets",
-    "codexIngress.subscriptionBaseUrl",
     "configVersion",
     "hints",
     "hints.notEnabled",

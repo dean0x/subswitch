@@ -271,7 +271,7 @@ const launch = (probe: Probe, args: LiveArguments, folder: string, home: string,
 
 const configFile = async (scratch: string, port: number, authFile: string, invalid: boolean) => {
   const path = join(scratch, invalid ? "invalid.json" : "relay.json");
-  await writeFile(path, JSON.stringify({ port, anthropic: { baseUrl: LOCAL_ANTHROPIC }, codexIngress: { enabled: false },
+  await writeFile(path, JSON.stringify({ port, anthropic: { baseUrl: LOCAL_ANTHROPIC },
     limits: { maxBufferedBodyBytes: MAX_BODY }, providers: { codex: { authFile, baseUrl: CODEX_URL,
       requestTimeoutMs: TIMEOUT_MS, streamIdleTimeoutMs: TIMEOUT_MS } },
     modelRedirects: { [SOURCE]: { target: invalid ? "codex:missing-redirect-probe-model" : `codex:${TARGET}` } },

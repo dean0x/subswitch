@@ -24,7 +24,6 @@ import {
   LimitRecorder,
   readLimitObservations,
 } from "../../src/limit-recorder.js";
-import { LimitWebSocketObserver } from "../../src/limit-websocket-observer.js";
 import type { Logger } from "../../src/logger.js";
 const context: LimitContext = {
   provider: "codex",
@@ -162,33 +161,23 @@ describe("private limit observations", () => {
   });
 });
 describe("passive streaming observations", () => {
-  for (const transport of ["sse", "websocket"] as const) {
-    it(`captures bounded ${transport} errors across more than 4096 tiny chunks`, () => {
-      const { logger, records, warnings } = sink();
-      const payload = Buffer.from(JSON.stringify({
-        ...error,
-        error: { ...error.error, message: "private ü".repeat(600) },
-      }));
-      assert.ok(payload.length > 4096 && payload.length < 64 * 1024);
-      const header = Buffer.alloc(4);
-      header[0] = 129;
-      header[1] = 126;
-      header.writeUInt16BE(payload.length, 2);
-      const bytes = transport === "sse"
-        ? Buffer.concat([Buffer.from("event: error\ndata: "), payload, Buffer.from("\n\n")])
-        : Buffer.concat([header, payload]);
-      const scanner = transport === "sse"
-        ? new LimitSseObserver(logger, context)
-        : new LimitWebSocketObserver(logger, context);
-      for (let offset = 0; offset < bytes.length; offset++)
-        scanner.write(bytes.subarray(offset, offset + 1));
-      assert.equal(records.length, 1);
-      assert.equal(records[0]!.bodyState, "json");
-      assert.equal(records[0]!.status, 429);
-      assert.deepEqual(warnings, []);
-      assert.ok(!JSON.stringify(records).includes("private"));
-    });
-  }
+  it("captures bounded SSE errors across more than 4096 tiny chunks", () => {
+    const { logger, records, warnings } = sink();
+    const payload = Buffer.from(JSON.stringify({
+      ...error,
+      error: { ...error.error, message: "private ü".repeat(600) },
+    }));
+    assert.ok(payload.length > 4096 && payload.length < 64 * 1024);
+    const bytes = Buffer.concat([Buffer.from("event: error\ndata: "), payload, Buffer.from("\n\n")]);
+    const scanner = new LimitSseObserver(logger, context);
+    for (let offset = 0; offset < bytes.length; offset++)
+      scanner.write(bytes.subarray(offset, offset + 1));
+    assert.equal(records.length, 1);
+    assert.equal(records[0]!.bodyState, "json");
+    assert.equal(records[0]!.status, 429);
+    assert.deepEqual(warnings, []);
+    assert.ok(!JSON.stringify(records).includes("private"));
+  });
   it("handles every single-byte CRLF boundary and skips successful assistant/tool output", () => {
     const { logger, records } = sink(),
       scanner = new LimitSseObserver(logger, context);
@@ -271,62 +260,6 @@ describe("passive streaming observations", () => {
     assert.equal(records[0]!.bodyState, "json");
     assert.ok(!JSON.stringify(records[0]!.body).includes('"type"'));
     assert.ok(!JSON.stringify(records).includes("private"));
-  });
-  it("decodes fragmented native WebSocket text around ping frames without touching the tunnel", () => {
-    const { logger, records } = sink(),
-      scanner = new LimitWebSocketObserver(logger, context);
-    const frame = (text: string, opcode: number, final: boolean) => {
-      const bytes = Buffer.from(text);
-      assert.ok(bytes.length < 126);
-      return Buffer.concat([
-        Buffer.from([(final ? 128 : 0) | opcode, bytes.length]),
-        bytes,
-      ]);
-    };
-    const text = JSON.stringify({
-      type: "error",
-      status: 429,
-      error: { code: "usage_limit_reached" },
-    });
-    const bytes = Buffer.concat([
-      frame(text.slice(0, 25), 1, false),
-      frame("", 9, true),
-      frame(text.slice(25), 0, true),
-    ]);
-    for (const byte of bytes) scanner.write(Buffer.from([byte]));
-    assert.equal(records.length, 1);
-    assert.equal(records[0]!.transport, "websocket");
-    assert.equal(records[0]!.status, 429);
-  });
-  it("handles extended lengths, skips huge native frames, then captures the next error", () => {
-    const { logger, records } = sink(),
-      scanner = new LimitWebSocketObserver(logger, context);
-    const huge = Buffer.alloc(70000, 120),
-      header = Buffer.alloc(10);
-    header[0] = 129;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(huge.length), 2);
-    scanner.write(Buffer.concat([header, huge]));
-    const body = Buffer.from(
-      JSON.stringify({
-        type: "error",
-        status: 429,
-        error: { code: "rate_limit_error" },
-      }),
-    );
-    const small = Buffer.alloc(4);
-    small[0] = 129;
-    small[1] = 126;
-    small.writeUInt16BE(body.length, 2);
-    scanner.write(Buffer.concat([small, body]));
-    assert.equal(records.length, 1);
-  });
-  it("reports compressed native-frame coverage gaps without decoding or logging its payload", () => {
-    const { logger, records, warnings } = sink(),
-      scanner = new LimitWebSocketObserver(logger, context);
-    scanner.write(Buffer.from([193, 3, 1, 2, 3]));
-    assert.equal(records.length, 0);
-    assert.deepEqual(warnings, ["limit_observation_partial"]);
   });
 });
 describe("private bounded limit recorder", () => {

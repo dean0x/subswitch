@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ClaudeCache } from "../../src/claude-cache.js";
-import { ReverseState } from "../../src/claude-state.js";
 import { adaptRequest } from "../../src/routing/request-adapter.js";
 import { validatesNativeThinking } from "../../src/routing/destination-catalog.js";
 import { decodePortableHistory } from "../../src/routing/portable-history.js";
 import { foreignThinking, observeThinking, rememberThinking } from "../../src/routing/signed-thinking.js";
 import { StagedCache } from "../../src/routing/replay-cache.js";
 import { RoutingError, type AccessProfile, type Item, type WireProtocol } from "../../src/routing/routing-types.js";
+
+const emptySnapshot = { request: {}, input: [] };
 
 const profile: AccessProfile = {
   provider: "claude", product: "claude-code", billing: "subscription", account: "fabricated",
@@ -25,9 +26,9 @@ function adapt(options: {
   return adaptRequest({
     body, profile: options.profile ?? profile,
     target: { profile: "fabricated", model: "claude-sonnet-5", effort: "high" },
-    ingress: "messages", protocol: options.destination ?? "messages",
-    transcript: decodePortableHistory(body, "messages"),
-    stage: options.stage ?? new StagedCache(new ClaudeCache()), state: new ReverseState(),
+    protocol: options.destination ?? "messages",
+    transcript: decodePortableHistory(body),
+    stage: options.stage ?? new StagedCache(new ClaudeCache()),
     owner: "original-owner", conversation: options.conversation ?? "original-conversation",
     sessionId: "fabricated", allowNativeThinkingReplay: options.allow ?? true,
     ...(options.priorOwner ? { priorOwner: options.priorOwner } : {}),
@@ -115,8 +116,8 @@ describe("native thinking import boundary", () => {
   for (const bound of ["entries", "bytes"] as const) {
     it(`checks the complete import ${bound} budget before any shared write`, () => {
       const shared = new ClaudeCache({ maxEntries: bound === "entries" ? 2 : 2048,
-        maxBytes: bound === "bytes" ? 1024 : 32 * 1024 * 1024 });
-      shared.put("adapted", "prior", true);
+        maxBytes: bound === "bytes" ? 1046 : 32 * 1024 * 1024 });
+      shared.put("snapshot", "prior", emptySnapshot);
       const bytes = shared.byteSize;
       const stage = new StagedCache(shared);
       const blocks = Array.from({ length: 3 }, (_, index) => ({ ...thinking,
@@ -129,7 +130,7 @@ describe("native thinking import boundary", () => {
       stage.dispose();
       assert.equal(shared.size, 1);
       assert.equal(shared.byteSize, bytes);
-      assert.equal(shared.get("adapted", "prior"), true);
+      assert.equal(shared.get("snapshot", "prior"), emptySnapshot);
     });
   }
 

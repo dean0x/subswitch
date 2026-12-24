@@ -128,28 +128,10 @@ describe("bidirectional compatibility gates", () => {
     assert.equal(reportExitCode(stopped), 2);
   });
 
-  it("distinguishes ordinary namespace acceptance from native reserved-schema acceptance", async () => {
-    for (const message of [TASK, "fabricated-opaque-task"]) {
-      const fake = fakeFetch([completed(), completed(), completed([{
-        type: "function_call", namespace: "subswitch_collaboration", name: "spawn_agent",
-        arguments: JSON.stringify({ task_name: "probe", model: "claude-sonnet-5", message }),
-      }]), ...(message === TASK ? [completed()] : [])]);
-      const report = await runProbe({ ...base, contract: "namespace-control", fetchImpl: fake.fetchImpl });
-      assert.equal(reportExitCode(report), message === TASK ? 0 : 1);
-      assert.equal(fake.requests.length, message === TASK ? 4 : 3);
-      const renamed = structuredClone(fake.requests[1]!.body);
-      const input = renamed["input"] as { tools: ReturnType<typeof collaborationTools>[] }[];
-      const namespace = input[0]!.tools[0]!;
-      assert.equal(namespace.name, "subswitch_collaboration");
-      namespace.name = "collaboration";
-      for (const tool of namespace.tools) if (["spawn_agent", "send_message", "followup_task"].includes(tool.name)) {
-        assert.equal(tool.parameters.properties["message"]?.encrypted, false);
-        tool.parameters.properties["message"]!.encrypted = true;
-      }
-      assert.deepEqual(renamed, fake.requests[0]!.body);
-      assert.deepEqual(collaborationTools(false).name, "collaboration");
-      assert.ok(!JSON.stringify(report).includes("fabricated-opaque-task"));
-    }
+  it("rejects the removed probe contract in the CLI parser", () => {
+    const args = ["--provider", "openai", "--model", "fixture", "--contract"];
+    assert.throws(() => parseArgs([...args, "namespace-control"]), /invalid_arguments/);
+    assert.equal(parseArgs([...args, "native-history"]).contract, "native-history");
   });
 
   it("checks generated Sonnet task readability without schema rewriting or executing an agent", async () => {

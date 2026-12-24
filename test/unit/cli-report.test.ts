@@ -2,12 +2,49 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { z } from "zod";
 import { loadConfig, enumerateDestinations, providerConfigFor } from "../../src/config.js";
-import { cursorPolicy, formatProviderBanner, formatRedirectBanner, formatServeProviderBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "../../src/cli-report.js";
+import { codexConfigNotices, cursorPolicy, formatProviderBanner, formatRedirectBanner, formatServeProviderBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "../../src/cli-report.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
 import { GEMINI_TIERS } from "../../src/gemini-models.js";
 
 const config = loadConfig({ configPath: "/fixture/config.json", readFile: () => "{}", env: {} });
 assert.ok(config.ok);
+
+const aliasNotice = "codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.";
+const otherSettingsNotice = "The other codexIngress settings are not used any more.";
+const noticePath = "/fixture/config.json";
+const addressMarker = "earlier-address-marker";
+const subscriptionBaseUrl = `https://chatgpt.com/${addressMarker}`;
+const apiBaseUrl = `https://api.openai.com/${addressMarker}`;
+const aliases = { worker: "claude-sonnet-5", unused: "claude-opus-5" };
+
+for (const { name, ingress, usesAlias = true, expected } of [
+  { name: "alias only", ingress: {}, expected: [aliasNotice] },
+  { name: "alias and another ingress key", ingress: { enabled: false },
+    expected: [aliasNotice, `${otherSettingsNotice} You can remove them from ${noticePath}.`] },
+  { name: "alias and another Claude key", ingress: { claude: { enabled: false } },
+    expected: [aliasNotice, `${otherSettingsNotice} You can remove them from ${noticePath}.`] },
+  { name: "alias and one address", ingress: { apiBaseUrl }, expected: [aliasNotice,
+    `${otherSettingsNotice} They still have an earlier Codex address in codexIngress.apiBaseUrl. Remove them from ${noticePath} only when you do not need that address.`] },
+  { name: "alias and two addresses", ingress: { subscriptionBaseUrl, apiBaseUrl }, expected: [aliasNotice,
+    `${otherSettingsNotice} They still have earlier Codex addresses in codexIngress.subscriptionBaseUrl and codexIngress.apiBaseUrl. Remove them from ${noticePath} only when you do not need those addresses.`] },
+  { name: "no alias and two addresses", ingress: { subscriptionBaseUrl, apiBaseUrl }, usesAlias: false,
+    expected: [`codexIngress is not used any more. It still has earlier Codex addresses in codexIngress.subscriptionBaseUrl and codexIngress.apiBaseUrl. Remove it from ${noticePath} only when you do not need those addresses.`] },
+]) {
+  it(`reports retired config for ${name}`, () => {
+    const loaded = loadConfig({ configPath: noticePath, env: {}, globalConfigPath: false,
+      readFile: () => JSON.stringify({ configVersion: 2, codexIngress: { ...ingress, claude: { ...ingress.claude, aliases } },
+        accessProfiles: { team: { provider: "claude", product: "claude-code", billing: "subscription", account: "fixture",
+          credential: { kind: "native-oauth", authFile: "/fixture/absent.json" } } },
+        routes: { work: { clients: ["claude-code"], primary: { profile: "team",
+          model: usesAlias ? "worker" : "claude-sonnet-5", effort: "high" } } },
+      }),
+    });
+    assert.ok(loaded.ok);
+    const notices = codexConfigNotices(loaded.value);
+    assert.ok(notices.every(notice => !notice.includes(addressMarker)));
+    assert.deepEqual(notices, expected);
+  });
+}
 
 it("shows only the host for an active OAuth provider in the banner", () => {
   const credential = providerConfigFor(config.value.config, "codex");

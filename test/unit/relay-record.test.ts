@@ -499,6 +499,23 @@ it("verifies health with the removed provider state or without a state", async (
   }
 });
 
+it("verifies the legacy ingress health field and refuses unknown or malformed fields", async () => {
+  const record = { ...fixture(), version: "0.15.1", schemaVersion: 1, managedBy: "none" } as const;
+  const codexIngress = { schemaVersion: 1, enabled: true, mode: "model-routing", translationAvailable: true,
+    credentials: "client", transports: ["http", "websocket"], subscriptionAuth: "native-store", claudeModelCount: 8 };
+  const health = { name: "subswitch", version: record.version, handover: 1, pid: PID, nonce: NONCE, codexIngress };
+  const classify = (answer: unknown) => classifyRelay(PORT, { home: "/unused", record, isAlive: () => true,
+    requestHealth: async () => Response.json(answer) });
+  assert.deepEqual(await classify(health), { kind: "verified", record, version: record.version, capabilities: { handover: true } });
+  for (const answer of [
+    { ...health, codexIngress: { ...codexIngress, enabled: "true" } },
+    { ...health, codexIngress: { ...codexIngress, unknown: true } },
+    { ...health, unknown: true },
+  ]) {
+    assert.deepEqual(await classify(answer), { kind: "unverified", reason: "identity_mismatch", record });
+  }
+});
+
 it("classifies legacy, foreign, mismatched and verified health answers", async (t) => {
   const home = await testHome(t);
   let body: object = { name: "subswitch", version: "old", providers: [{ id: "anthropic", configured: true, modelCount: 0 }] };

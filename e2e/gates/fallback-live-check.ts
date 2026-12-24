@@ -407,7 +407,7 @@ async function exercise(args: LiveArguments, scratch: string, plan: CasePlan, fa
   if (new Set([injectorPort, relayPort, port, DEFAULT_PORT]).size !== 4) return stop("ports");
   const configPath = join(scratch, "relay.json");
   await writeFile(configPath, JSON.stringify({ port: relayPort, anthropic: { baseUrl: loopback(injectorPort) },
-    codexIngress: { enabled: false }, limits: { maxBufferedBodyBytes: MAX_BODY }, providers: { codex: { authFile, baseUrl: CODEX_BASE } },
+    limits: { maxBufferedBodyBytes: MAX_BODY }, providers: { codex: { authFile, baseUrl: CODEX_BASE } },
     modelRedirects: { [plan.source]: { primary: "anthropic", fallbacks: [{ target: FALLBACK }],
       ...(plan.claudeModel === undefined ? {} : { claudeModel: plan.claudeModel }),
       ...(plan.name === "triggers" ? { triggers: ["limit", "overload", "server_error"] } : {}),

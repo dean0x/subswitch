@@ -1,17 +1,10 @@
-# Bidirectional compatibility verification
+# Compatibility verification
 
-**Current implementation:** see [production parity acceptance](production-parity.md)
-and the [agreed scope](parity-scope.md). The notes below retain the earlier native
-contract investigations; the production gateway now passes the core live flow and
-is available through `init --client codex` / `init --client both`.
+Claude Code can route requests to OpenAI/Codex.
 
 ## Historical gate and prototype results
 
-The historical prototype passed the native v2 tool round trip and follow-ups
-before production routing was wired. See the [live reverse results](live-reverse.md)
-for WebSockets, HTTP fallback, native subscription authentication, and limitations.
-The existing Claude Code → OpenAI path and opt-in
-[raw Codex passthrough](../codex-passthrough.md) remain available.
+The reverse prototype passed native v2 tool round trips and follow-ups before production routing was in place.
 
 The later [Pi/Hermes source comparison and implementation inventory](provider-research.md)
 narrows the direct Claude 429 to a tested dependency on the native system identity
@@ -19,39 +12,7 @@ preamble. A reproducible reduction test is available with
 `node --import tsx e2e/gates/claude-system-control.ts`. Its exit 0 means the rejection
 was reproduced, not that reverse integration passed.
 
-## Isolated native checks
-
-From a source checkout with dependencies and Codex CLI 0.153.3 installed:
-
-```sh
-npm run probe:native-codex
-npm run probe:native-codex -- --v1
-npm run probe:native-codex -- --http
-npm run probe:native-codex -- --namespace-adapter
-```
-
-Each command starts the actual SubSwitch proxy and a fabricated upstream on separate
-OS-assigned loopback ports. It creates a temporary `CODEX_HOME`, working directory,
-Sonnet role, model catalog, and fabricated API credential. No real Codex credential
-is read and no model provider is contacted. Fixture metadata selects v1 or v2
-natively; no real session or feature setting is downgraded.
-
-Codex spawns a `claude-sonnet-5` child, executes a fixed `printf` through its native
-code tool, returns the tool result, and delivers the child answer to its parent.
-V2 also exercises `followup_task` and the second child reply. This tests client
-orchestration and raw transport, **not Claude inference or reverse translation**.
-Normal runs retain WebSockets, warmup, connection reuse, and `previous_response_id`.
-`--http` makes the fake upstream reject the upgrade to test native HTTP fallback;
-it does not disable WebSockets in client configuration. Native HTTP requests in this
-run were not compressed.
-
-The namespace-adapter variant tests the ordinary upstream namespace and restored
-native call names/markers, after an unchanged native control. Both pass on the
-installed Codex 0.153.4. The runner now derives the model-cache version from the
-installed client, avoiding stale test catalogs after native updates. This remains
-an experimental source-only adapter, not a reverse provider implementation.
-
-For the separate live native Claude control:
+## Native Claude Code checks
 
 ```sh
 npm run probe:native-claude
@@ -375,7 +336,6 @@ npm run probe:compat -- --provider openai --model gpt-6-astra
 npm run probe:compat -- --provider openai --model gpt-6-astra --contract native-history
 npm run probe:compat -- --provider openai --model gpt-6-astra --contract native-arguments
 npm run probe:compat -- --provider openai --model gpt-6-astra --contract schema-fields
-npm run probe:compat -- --provider openai --model gpt-6-astra --contract namespace-control
 npm run probe:compat -- --provider claude --model claude-sonnet-5
 ```
 
@@ -388,8 +348,7 @@ checks include the native positive control. Direct probes execute no agents or t
 all messages and histories are fabricated.
 
 `schema-fields` compares each annotation independently, false and omitted, after
-one positive control (at most seven requests). `namespace-control` tests an ordinary
-SubSwitch namespace, readable generated arguments, and replay (at most four requests).
+one positive control (at most seven requests).
 These diagnostics do not enable production rewrites. Auth, network, and availability
 failures stop each sequence without fallback.
 
@@ -419,18 +378,21 @@ diagnose subscription exhaustion.
 
 Environment: Node 22.22.3, Codex CLI 0.153.3, Claude Code 2.1.261, macOS.
 
+The fabricated native Codex v2 run passed child model routing, tool execution,
+parent delivery and follow-up, with 2 WebSocket connections and 8 continuations.
+The v1 run passed with the Sonnet role over WebSockets. The v2 HTTP fallback run
+passed child, tool and follow-up checks with 8 HTTP requests. With native Codex
+0.153.4, the experimental adapter passed child, tool, parent and follow-up checks
+over WebSockets and HTTP fallback, each after an unchanged control.
+
 | Check | Result |
 | --- | --- |
-| Native Codex v2, fabricated upstream | Pass: child model routing, native tool execution/result, parent delivery, follow-up; 2 WebSocket connections and 8 continuations |
-| Native Codex v1, fabricated upstream | Pass: configured Sonnet role, native tool execution/result, parent delivery over WebSockets |
-| Native Codex v2 HTTP fallback | Pass: child/tool/follow-up flow; 8 HTTP requests |
 | Native Claude Sonnet parent → Sonnet child → Read → parent | Pass through SubSwitch: 5 Messages requests, tool-result continuation and final value |
 | Existing Claude Code → OpenAI child → Read → parent | Pass live: 2 translated requests; also passed concurrently with the isolated Codex v2 runner |
 | OpenAI subscription, unchanged native v2 schema | HTTP 200, completed response |
 | Same request with three message encryption annotations set false | HTTP 400, reserved `collaboration.followup_task` schema rejected |
 | Each annotation separately false or omitted | All six requests return HTTP 400, naming the changed reserved function |
 | Ordinary `subswitch_collaboration` namespace | HTTP 200 for schema, exact readable Sonnet task generation, and replayed history |
-| Experimental namespace adapter, native Codex 0.153.4, fake upstream | Native v2 child, tool, parent, and follow-up pass over WebSockets and HTTP fallback, each after an unchanged control |
 | Corrected native plaintext history, unchanged schema | HTTP 200, completed response |
 | Unchanged schema explicitly spawning a Sonnet child | HTTP 200, requested child model selected; expected readable task absent, opaque 140-character task returned |
 | Direct Claude subscription forced tool request | HTTP 429, generic `rate_limit_error`, no `Retry-After`; continuation not reached |
@@ -466,24 +428,8 @@ retains the full native namespace. The [model fixture](../../test/fixtures/nativ
 contains public metadata and fabricated instructions. Labelling a fake Sonnet model
 with this fixture is not a claim about Claude's real capabilities or context limits.
 
-## Current parity boundary
-
-The production path is covered in [production acceptance](production-parity.md).
-The reserved-schema diagnostic remains a negative control; production uses the
-reversible namespace adapter. Native identity compatibility is documented and
-included in the user-approved parity scope.
-
-Durable restart/resume, translated compaction, setup undo, explicit API modes for
-translated inference, and broader content/tool extensions are shared follow-ups
-[#45–#48](https://github.com/dean0x/subswitch/issues/45). These are not release claims.
 The upstream report drafts remain unsent. Source-only runners and fixtures are
 excluded from the installed package.
-
-### Native runner entrypoints
-
-`npm run probe:native-reverse` runs the experimental reverse harness in `native-reverse.ts`.
-`npm run probe:native-production` runs `native-production.ts`, the production gateway
-acceptance runner. These are live, credential-using gates and are separate from `npm test`.
 
 ## Together live check (paid)
 

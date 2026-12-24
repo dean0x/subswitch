@@ -1,5 +1,4 @@
 import { vetCredentialUrl } from "./upstream-policy.js";
-import { ClaudeAuthManager, createClaudeCredentialStore } from "./claude-auth.js";
 import { openaiErrorBody, registerExactCredential } from "./errors.js";
 import { execFile, spawn, type SpawnOptions } from "node:child_process";
 import { addAbortListener } from "node:events";
@@ -74,7 +73,7 @@ import {
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
-import { CLAUDE_EVENTS, OPENAI_EVENTS, ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
+import { ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
@@ -104,12 +103,9 @@ import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } 
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
-import { codexIngressRoute } from "./codex-ingress.js";
-import { rejectCodexUpgrade, type CodexIngressEntry } from "./openai-passthrough.js";
-import { CodexGateway } from "./codex-gateway.js";
-import { hasNativeDecoders } from "./content-encoding.js";
+import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
+import type { CodexRepairResult } from "./codex-config-repair.js";
 import { claudeResolver } from "./claude-models.js";
-import { codexIngressHealth } from "./codex-health.js";
 import { SharedRouting } from "./routing/shared-routing.js";
 import { QuotaStore, type Readiness } from "./routing/quota-store.js";
 import { passthroughScope } from "./routing/quota-attempt.js";
@@ -124,9 +120,9 @@ interface ServerStaticDeps {
   readonly identity?: { readonly pid: number; readonly nonce: string };
   /** Do not acknowledge a relay until its startup files and signal handlers are ready. */
   readonly healthReady?: () => boolean;
+  readonly codexRepairResults?: () => readonly CodexRepairResult[];
   /** Privileged default leg — handles everything that is not POST /v1/messages*. */
   readonly forwardAnthropic: AnthropicForwarder;
-  readonly forwardOpenai: CodexIngressEntry | undefined;
   /** Record the TCP port before any request can start Cursor workspace recovery. */
   readonly recordBoundPort?: (ownedPort: number) => void;
 }
@@ -837,19 +833,6 @@ interface VetConfigOptions {
 }
 
 const vetCredentialHosts = (config: Config, logger: Logger, options: VetConfigOptions): Result<void, string> => {
-  // All credential-bearing URL checks share the same opt-in vocabulary and diagnostics.
-  for (const [key, expectedHost] of [["baseUrl", "api.anthropic.com"], ["oauthTokenUrl", "platform.claude.com"]] as const) {
-    const result = vetCredentialUrl({ url: config.codexIngress.claude[key], path: `codexIngress.claude.${key}`,
-      expectedHost, optInKey: "codexIngress.claude.allowInsecureBaseUrl", allowOverride: config.codexIngress.claude.allowInsecureBaseUrl,
-      logger, events: CLAUDE_EVENTS, refreshToken: key === "oauthTokenUrl" });
-    if (!result.ok) return result;
-  }
-  for (const [key, expectedHost] of [["subscriptionBaseUrl", "chatgpt.com"], ["apiBaseUrl", "api.openai.com"]] as const) {
-    const result = vetCredentialUrl({ url: config.codexIngress[key], path: `codexIngress.${key}`,
-      expectedHost, optInKey: "codexIngress.allowInsecureBaseUrl", allowOverride: config.codexIngress.allowInsecureBaseUrl,
-      logger, events: OPENAI_EVENTS });
-    if (!result.ok) return result;
-  }
   const configuredDestinations = enumerateDestinations(config);
   // The handlers use config. An injected report must not replace the checks for their URLs.
   const urlsToVet = options.providerDestinations === undefined ? configuredDestinations
@@ -900,8 +883,6 @@ const vetRedirects = (config: Config, resolveProvider: typeof providerConfigFor 
 /** Run the serve-time config checks without constructing handlers or stores. */
 export const vetConfig = (config: Config, logger: Logger, options: VetConfigOptions = {}):
   ReturnType<typeof ok<RedirectTable>> | ReturnType<typeof configRefusal> => {
-  if (config.codexIngress.enabled && config.codexIngress.claude.enabled && !hasNativeDecoders())
-    return configRefusal("schema", "Codex → Claude routing requires native zstd support. Use Node 22.15 or newer; forward routing remains available.");
   const hosts = vetCredentialHosts(config, logger, options);
   return hosts.ok ? vetRedirects(config, options.providerConfigFor) : configRefusal("host", hosts.error);
 };
@@ -1093,13 +1074,13 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   });
 }
 
-function restartSettings({ configVersion, accessProfiles, routes, logLevel, anthropic, codexIngress, providers, limits }: Config) {
+function restartSettings({ configVersion, accessProfiles, routes, logLevel, anthropic, providers, limits }: Config) {
   const { aliases: _aliases, ...codex } = providers.codex;
   return {
     ...(configVersion === undefined ? {} : { configVersion }),
     ...(accessProfiles === undefined ? {} : { accessProfiles }),
     ...(routes === undefined ? {} : { routes }),
-    logLevel, anthropic, codexIngress, codex, ollamaAddress: providers.ollama.address, pingIntervalMs: limits.pingIntervalMs,
+    logLevel, anthropic, codex, ollamaAddress: providers.ollama.address, pingIntervalMs: limits.pingIntervalMs,
   };
 }
 
@@ -1146,7 +1127,6 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
 function restartRequired(start: Config, candidate: Config, previousFile: Config, started: StartedSettings): boolean {
   return candidate.port !== previousFile.port ||
     !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
-    (start.codexIngress.enabled && candidate.limits.maxBufferedBodyBytes !== start.limits.maxBufferedBodyBytes) ||
     (providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined &&
       !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), started.cursor)) ||
     (providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined &&
@@ -1162,7 +1142,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   };
   const redirects = vetConfig(config, logger, vetOptions(config));
   if (!redirects.ok) return err(redirects.error);
-  const resolveClaude = claudeResolver(config.codexIngress.claude.aliases);
+  const resolveClaude = claudeResolver(config.claudeAliases);
   if (resolveClaude.rejectedAliases.length) return err(`Invalid Claude aliases: ${resolveClaude.rejectedAliases.join(", ")}`);
 
   const live = liveApiKeyReaderDeps(routingOptions.liveKeyEnv);
@@ -1238,10 +1218,6 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     logger,
     agyMcp,
     sharedRouting,
-    forwardOpenai: config.codexIngress.enabled ? new CodexGateway({ config, logger, parentAuth: codexAuth, resolveClaude, sharedRouting,
-      claudeAuth: new ClaudeAuthManager({ store: createClaudeCredentialStore(config.codexIngress.claude),
-        oauthTokenUrl: config.codexIngress.claude.oauthTokenUrl, logger }),
-    }) : undefined,
     forwardAnthropic,
     recordBoundPort: lifecycle.recordBoundPort,
     disableCursorSweep: lifecycle.disableSweep,
@@ -1305,7 +1281,7 @@ const PRIMARY_STATE: Readonly<Record<Readiness, PrimaryRedirectState>> = {
  * providers) is the single source of truth shared with models --json.  (ARCH-04)
  */
 const buildHealthBody = (
-  config: Config, destinations: readonly RoutingDestination[], keyEnvs: ServerDeps["keyEnvs"], identity: ServerDeps["identity"],
+  destinations: readonly RoutingDestination[], keyEnvs: ServerDeps["keyEnvs"], identity: ServerDeps["identity"],
   modelRedirects: RedirectTable, quota: QuotaStore | undefined, inFlight: number, ollama: ReturnType<HotDeps["ollamaHealth"]>,
 ): string =>
   JSON.stringify({
@@ -1313,7 +1289,6 @@ const buildHealthBody = (
     version: SUBSWITCH_VERSION,
     inFlight,
     handover: 1,
-    codexIngress: codexIngressHealth(config),
     ollama,
     modelRedirects: modelRedirects.rules.length > 0
       ? redirectSummary(modelRedirects, source => PRIMARY_STATE[quota?.readiness(passthroughScope(source)) ?? "unknown"])
@@ -1509,19 +1484,18 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
     void deps.shutdownProviders();
     agyMcp.close();
     deps.sharedRouting?.close();
-    deps.forwardOpenai?.close();
     deps.forwardAnthropic.close?.();
   }, (req, res) => {
     const startedAt = Date.now();
     deps.sharedRouting?.stripPrefix(req);
     const path = req.url ?? "/";
     const pathname = path.split("?")[0] ?? path;
-    const ingress = codexIngressRoute(path);
+    const isRemovedCodex = isRemovedCodexPath(path);
     const isAgyMcp = pathname === AGY_MCP_PATH;
     let logPath = pathname;
     if (isAgyMcp) logPath = AGY_MCP_PATH;
     else if (pathname.startsWith("/__subswitch/actions")) logPath = "/__subswitch/actions";
-    else if (ingress.kind !== "other") logPath = "/codex";
+    else if (isRemovedCodex) logPath = "/codex";
     let model: string | undefined;
     let entry: number | undefined;
     let redirect: string | undefined;
@@ -1590,8 +1564,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         // origin would never have received), rendered through the error chokepoint
         // (applies ADR-008).
         res.writeHead(403, synthesizedHeaders());
-        res.end(ingress.kind === "other" ? toAnthropicErrorBody("permission_error", gate.message) :
-          openaiErrorBody(gate.message, "subswitch_host_rejected"));
+        res.end(isRemovedCodex ? openaiErrorBody(gate.message, "subswitch_host_rejected") :
+          toAnthropicErrorBody("permission_error", gate.message));
         // The upload may still be in flight.  Same reasoning as the 413 below:
         // destroying the socket here makes the kernel send RST and the client may
         // discard the 403 it was just sent.
@@ -1600,6 +1574,13 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       }
 
       if (res.destroyed) return;
+      if (isRemovedCodex) {
+        route = "codex_removed";
+        res.writeHead(400, synthesizedHeaders());
+        res.end(codexRemovalBody(deps.codexRepairResults?.()));
+        drainRejectedUpload(req);
+        return;
+      }
       // This local bridge does not take a lease on a provider snapshot.
       if (isAgyMcp) {
         route = "agy_mcp";
@@ -1610,22 +1591,9 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       res.once("close", snapshot.acquireProviders());
       const { config } = snapshot;
 
-      // Reserve the whole Codex namespace before the Claude-facing fallback.
-      deps.sharedRouting?.admitHttp(req, res, ingress.kind === "codex" ? "codex" : "claude-code");
+      deps.sharedRouting?.admitHttp(req, res, "claude-code");
       if (pathname.startsWith("/__subswitch/actions") && deps.sharedRouting) {
         await deps.sharedRouting.control(req, res); route = "action_control"; return;
-      }
-      if (ingress.kind !== "other") {
-        route = ingress.kind === "codex" ? `codex_ingress:${ingress.mode}:passthrough` : "codex_ingress:unknown";
-        if (ingress.kind === "reserved" || !deps.forwardOpenai) {
-          res.writeHead(ingress.kind === "reserved" ? 404 : 503, synthesizedHeaders());
-          res.end(openaiErrorBody(ingress.kind === "reserved" ? "unknown Codex ingress path" :
-            "Codex passthrough is disabled; enable codexIngress.enabled to use this endpoint"));
-          drainRejectedUpload(req);
-          return;
-        }
-        deps.forwardOpenai.http(req, res, ingress.mode, ingress.path);
-        return;
       }
 
       // /__subswitch/* namespace: handled locally, never forwarded upstream.
@@ -1633,7 +1601,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
         if (req.method === "GET" && pathname === "/__subswitch/health") {
           if (deps.healthReady?.() === false) { res.destroy(); return; }
           res.writeHead(200, synthesizedHeaders());
-          res.end(buildHealthBody(config, snapshot.destinations, deps.keyEnvs, deps.identity,
+          res.end(buildHealthBody(snapshot.destinations, deps.keyEnvs, deps.identity,
             snapshot.modelRedirects, deps.sharedRouting?.quota, inFlight, snapshot.ollamaHealth()));
           return;
         }
@@ -1946,7 +1914,7 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
       if (!res.headersSent) {
         res.writeHead(cause instanceof RoutingError ? cause.status : 500, synthesizedHeaders());
         const message = cause instanceof RoutingError ? cause.code : "subswitch internal error — this is a proxy fault, not an upstream failure";
-        res.end(ingress.kind === "other" ? toAnthropicErrorBody("api_error", message) : openaiErrorBody(message));
+        res.end(toAnthropicErrorBody("api_error", message));
       } else if (!res.writableEnded) {
         res.destroy();
       }
@@ -1971,17 +1939,21 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
   // SubswitchServer above.
   applyInboundPolicy(server, logger);
 
-  server.on("upgrade", (req, socket, head) => {
+  server.on("upgrade", (req, socket) => {
     deps.sharedRouting?.stripPrefix(req);
     socket.on("error", () => socket.destroy());
     const gate = hostGateVerdict(req.headers);
-    const ingress = codexIngressRoute(req.url ?? "/");
-    const reject = (status: number, message: string) => rejectCodexUpgrade(req, socket, status, message,
-      ingress.kind === "other" ? text => toAnthropicErrorBody(status === 403 ? "permission_error" : "not_found_error", text) : openaiErrorBody);
-    if (gate.kind === "reject") { reject(403, gate.message); return; }
-    if (ingress.kind !== "codex") { reject(404, "unknown upgrade path"); return; }
-    if (!deps.forwardOpenai) { rejectCodexUpgrade(req, socket, 503, "Codex passthrough is disabled"); return; }
-    deps.forwardOpenai.upgrade(req, socket, head, ingress.mode, ingress.path);
+    const isRemovedCodex = isRemovedCodexPath(req.url ?? "/");
+    if (gate.kind === "reject") {
+      rejectCodexUpgrade(req, socket, 403, isRemovedCodex ? openaiErrorBody(gate.message) :
+        toAnthropicErrorBody("permission_error", gate.message));
+      return;
+    }
+    if (isRemovedCodex) {
+      rejectCodexUpgrade(req, socket, 426, codexRemovalBody(deps.codexRepairResults?.()));
+      return;
+    }
+    rejectCodexUpgrade(req, socket, 404, toAnthropicErrorBody("not_found_error", "unknown upgrade path"));
   });
   return server;
 };

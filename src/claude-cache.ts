@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import type { ObjectValue as Item } from "./plain-object.js";
-import type { ClaudeReplay } from "./claude-state.js";
 
 export interface Snapshot {
   request: Item;
@@ -8,14 +7,12 @@ export interface Snapshot {
 }
 export interface ClaudeCacheValues {
   snapshot: Snapshot;
-  replay: ClaudeReplay;
-  adapted: true;
 }
 type Values = ClaudeCacheValues;
 export type CacheWrite = { [K in keyof Values]: { kind: K; id: string; value: Values[K] } }[keyof Values];
 type Entry = { [K in keyof Values]: { kind: K; value: Values[K]; bytes: number } }[keyof Values];
 
-/** One strict byte/entry budget covers snapshots, thinking replay, and adaptation markers. */
+/** Bounded cache for routed replay snapshots. */
 export class ClaudeCache {
   private readonly entries = new Map<string, Entry>();
   private bytes = 0;

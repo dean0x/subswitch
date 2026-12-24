@@ -4,12 +4,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node 22.15+ or 24+](https://img.shields.io/badge/node-22.15%2B%20or%2024%2B-brightgreen.svg)](https://nodejs.org/)
 
-**Route native sub-agents between Claude Code and Codex, using your subscriptions.**
+**Route Claude Code requests to OpenAI models and other providers.**
 
-SubSwitch is a local protocol bridge. Claude Code can delegate a sub-agent to an
-OpenAI model; Codex can delegate a native sub-agent to a Claude model. Routing is
-selected by the requested model. The originating client keeps its agents, tools,
-permissions, and execution loop.
+Subswitch is a local proxy. It selects the provider by model name.
+Claude Code keeps its agents, tools, permissions and execution loop.
 
 ## Model-based routing
 
@@ -22,8 +20,7 @@ permissions, and execution loop.
 - **Claude Code → Together AI (paid):** Direct requests require a `providers.together` block.
   With this block, `together:<model-id>` names, registered Together IDs and registered family names go to Together Chat Completions.
   Together charges your balance for each request.
-  Claude Code is the only supported client for this route; the Codex client integration
-  does not route to Together. See [Together AI (paid API key)](#together-ai-paid-api-key).
+  See [Together AI (paid API key)](#together-ai-paid-api-key).
 - **Claude Code → Kimi Code:** A Kimi request uses your Kimi CLI sign-in.
   The global region does not need a config block. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
 - **Claude Code → Cursor CLI:** A Cursor request uses your Cursor CLI sign-in. No config block is required.
@@ -34,15 +31,10 @@ permissions, and execution loop.
   See [agy (per-turn route)](#agy-per-turn-route).
 - **Claude Code → Ollama:** Use an `ollama:` model name for [local models](#ollama-local-models).
   This route is on by default. A live check is still pending.
-- **Codex → Claude:** registered Claude models and aliases are translated to
-  Messages. OpenAI models continue to OpenAI. Reverse-enabled sessions adapt the
-  collaboration namespace so cross-provider task messages are readable.
 
 Default routing does not switch models or billing modes after a failure.
 Opt-in explicit routes can select another subscription profile before response commitment.
-Unknown models retain their originating provider's fallback behavior, except that an unregistered
-`claude-*` or `claude:*` name sent by Codex is refused rather than forwarded to OpenAI. Native
-settings and client binaries are not patched or downgraded.
+An unknown model with no other route goes to Anthropic. The relay does not patch client binaries.
 
 ```
 Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
@@ -53,15 +45,12 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► agy for agy: models (opt-in)
                          ├─► Ollama for ollama: models (local)
                          └─► Anthropic for other requests
-
-Codex ───────► SubSwitch ──► Anthropic for selected Claude models
-                         └─► OpenAI for other requests
 ```
 
 ## Model redirect
 
 Use `modelRedirects` to select the provider for an exact Claude Code model name.
-A rule can affect both the main session and subagents. It does not affect the Codex client.
+A rule can affect both the main session and subagents.
 A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.
 The Kimi and Together targets and longer sessions had no live check.
 
@@ -250,7 +239,7 @@ The relay logs kept the named source. The limit hop, pin and return to Anthropic
   Do not reuse a model ID, model family, provider alias, Claude ingress alias or explicit `routes` key.
   The config load fails on a collision, even if the rule is off. A registry upgrade can cause this failure by design.
 - A named match uses the rule, not an explicit route or alias. Explicit routes stay in the separate schema 3 contract.
-  The relay does not match the replacement model against another rule. Rules do not chain or apply to Codex client ingress.
+  The relay does not match the replacement model against another rule. Rules do not chain.
 - The relay replaces only the `model` value for Anthropic and adjusts `content-length` as needed. Logs keep the original name.
   Set `"enabled": false` to keep the model rewrite but stop all fallbacks for this name.
   `subswitch doctor` accepts this name in an agent file whether the rule is on or off.
@@ -312,7 +301,7 @@ After you sign in again, retry the request. The next request can use the new sig
 An HTTP 401 from a setup call or a token service does not qualify.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
-The switch does not apply to `count_tokens`, a primary-rule hop, or the Codex client ingress.
+The switch does not apply to `count_tokens` or a primary-rule hop.
 A duplicate key on the message path stops the switch. The client gets the normal provider reply.
 
 Any `thinking` or `redacted_thinking` block in the history stops the switch, even if a Claude model wrote it.
@@ -389,7 +378,7 @@ on Claude.
 ### CLI reference
 
 ```
-subswitch — local subscription-routing proxy for Claude Code and Codex
+subswitch — local subscription-routing proxy for Claude Code
 
 Usage: subswitch [command] [flags]
 
@@ -401,16 +390,16 @@ Commands:
   service uninstall   Remove the macOS login service
   doctor    Check config, sign-in, network reachability, and local Ollama status
             --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
-  init      Interactive setup — wires the selected client(s)
+  init      Interactive setup for Claude Code
   login zai [--accept-terms]
   login agy [--accept-terms]
             Turn on a provider and set up its sign-in
   models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
-            --schema-version 3 --client <client> --json   Common route discovery
+            --schema-version 3 --client claude-code --json   Common route discovery
             --schema-version 4 --json   Claude Code picker catalog
   limits    Show recorded upstream limit/error formats (--json, --port <n>)
-  run-action --client <client> [--conversation <id>] -- <native command>
+  run-action [--client claude-code] [--conversation <id>] -- <native command>
             Scope one native invocation, including its tools and children
 
 Flags (global):
@@ -445,9 +434,7 @@ Flags (init):
                              or "shared" (.claude/settings.json)
 
 Flags (init, doctor, models):
-      --client <client>     "claude-code", "codex", or "all"
-                            init/models default to claude-code; doctor defaults to all
-                            all selects supported clients; both is a compatibility alias
+      --client claude-code  Select Claude Code (default)
 
 Examples:
   subswitch serve                      # start proxy on port 4141
@@ -673,8 +660,8 @@ Live macOS checks for install, restart, uninstall and Keychain access are manual
 
 ### Recording real request limits
 
-`serve` automatically saves private, sanitized observations of upstream HTTP errors,
-SSE errors and native WebSocket errors. View the latest records with:
+`serve` automatically saves private, sanitized observations of upstream HTTP and SSE errors.
+View the latest records with:
 
 ```sh
 subswitch limits --json
@@ -695,9 +682,7 @@ fallback. Unknown formats remain unknown until their contract is verified.
 
 Body capture is capped at 64 KiB. Oversized, truncated or undecodable errors are
 marked explicitly. Compressed HTTP error bodies are decoded within that cap;
-compressed native SSE and raw compressed WebSocket messages are not inspected.
-A native WebSocket coverage gap produces `limit_observation_partial`. Recording
-covers traffic through the relay; direct native-client traffic is outside its view.
+the relay does not inspect compressed SSE. Recording covers only traffic through the relay.
 Programmatic servers can opt in by supplying a logger from `withLimitRecorder`.
 
 Automatic subscription re-entry applies to explicit routes on a subsequent eligible
@@ -745,10 +730,7 @@ npm run doctor     # same as `subswitch doctor`
 > A Together model name is a `together:<model-id>` name, or the id or
 > family name of a [registered Together model](#together-models).
 
-Claude Code is the only supported client for this route. The Codex client integration
-does not route to Together. This section describes the configured behavior; a live
-check against the Together API is not done yet (see
-[Together live check](#together-live-check)).
+The live check against the Together API is not complete. See [Together live check](#together-live-check).
 
 Set the model of a Claude Code subagent to `together:<model-id>`:
 
@@ -966,8 +948,7 @@ output of the [registered Together models](#together-models) stay UNCONFIRMED.
 > Add a user config block for mainland China or for a [model redirect](#model-redirect) to Kimi.
 > Set `providers.kimi.enabled: false` to turn Kimi off.
 
-Claude Code is the only supported client for this route. The Codex client integration
-does not route to Kimi. The Kimi route works on macOS and Linux. The automated tests use
+The Kimi route works on macOS and Linux. The automated tests use
 simulated Kimi servers. See [Kimi models](#kimi-models) for the live check results.
 
 1. Sign in with `kimi login` in your own Terminal. For the mainland China region, use
@@ -1122,7 +1103,7 @@ Use `subswitch doctor` to see the route status and terms notice. Restart the rel
 **Model names.** Use `zai:glm-5.4`, `zai:glm-5.3`, `zai:glm-5.3-flash`, `zai:glm`, or `zai:glm-flash` on a Claude Code subagent's `model:` line.
 Bare `glm-5.3` and `glm-5.3-flash` still select Together and use your Together balance if that route is on.
 This route uses the international endpoint only. It does not accept `[1m]` names or custom aliases.
-Do not use Z.ai as a redirect target, fallback target, or `authFallbacks` source. The Codex client cannot use this route.
+Do not use Z.ai as a redirect target, fallback target, or `authFallbacks` source.
 
 **Tools and system messages.** Claude Code loads some tools only when it needs them. Z.ai gets such a tool after a tool search finds it.
 A system message inside the conversation goes to Z.ai as a reminder in the user message before it.
@@ -1226,7 +1207,7 @@ An alias cannot target an `ollama:` model. Use a `modelRedirects` rule or the `m
 The route serves `POST /v1/messages` and `POST /v1/messages/count_tokens`.
 On other `POST` paths that start with `/v1/messages`, the relay refuses a top-level `ollama:` model name.
 The relay does not check a name on any other path, for example `/v1/complete`, or a name inside a batch body.
-Those requests go to Anthropic. A Codex client request goes to OpenAI, because the Codex client does not support `ollama:` models.
+Those requests go to Anthropic.
 
 Local-only routing applies to requests whose model the relay reads. The unread-model guard checks only the first 8 KiB
 of a Messages or token count body. It refuses an unread model if it finds a quoted `ollama:` name there.
@@ -1302,7 +1283,7 @@ See [Model redirect](#model-redirect) for the effects on existing rules.
 
 ## agy (per-turn route)
 
-The `agy:` route uses your own unmodified Antigravity CLI from Claude Code. It does not support the Codex client.
+The `agy:` route uses your own unmodified Antigravity CLI from Claude Code.
 The route is off by default. The live check with a real `agy` sign-in has not passed yet. Treat the route as experimental until that check passes.
 
 1. Sign in to `agy` with the Antigravity CLI.
@@ -1427,7 +1408,7 @@ Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the b
 > If a body exceeds `limits.maxBufferedBodyBytes` and `model` is not its first field,
 > SubSwitch streams the body to Anthropic unmodified.
 
-This route is for Claude Code, not the Codex client. Only macOS Cursor CLI sign-in has
+Only macOS Cursor CLI sign-in has
 live evidence. See the [Cursor live check](e2e/gates/README.md#cursor-live-check)
 for the scope of the check.
 
@@ -1621,147 +1602,22 @@ SubSwitch refuses the resolved binary path if any folder belongs to an account o
 than the relay user or root. It also refuses a group- or world-writable folder without
 the sticky bit. This limit does not affect the standard Cursor CLI install.
 
-## Codex → Claude
+## Removed Codex client
 
-Sign in normally with both clients, then enable the reverse path:
+Subswitch no longer gives Claude models to the Codex CLI. You can still use OpenAI models in Claude Code.
+At its next start, Subswitch removes its own line from your Codex config, and keeps a copy next to it: `config.toml.subswitch-backup-1` (up to `-5`). Then restart Codex.
+If Subswitch stops in the middle, a file `config.toml.subswitch-<random>.tmp` can stay in the same folder. You can delete it.
+Subswitch changes the file only if the line is exactly its own and has the port of this relay. To remove it yourself, delete `openai_base_url = "http://127.0.0.1:4141/codex/backend-api/codex"`, or the form that ends in `/codex/v1`.
+If a Codex agent file names a Claude model, such as `sonnet`, change it to an OpenAI model.
+An old `codexIngress` block still loads. Only `codexIngress.claude.aliases` still has an effect, on routes with a Claude target.
 
-```sh
-subswitch init --client codex
-subswitch serve
-subswitch doctor --client codex
-subswitch models --client codex
-```
+Keep the old block if it has an earlier Codex address that you still need. The repair can restore that address.
+If a route uses an alias from this block, write the full Claude model ID in the route before you remove the block.
+A route that lists only `codex` is not used. A route that lists both clients applies only to Claude Code.
 
-`init --client codex --dry-run` previews changes. Use `--yes` for non-interactive
-setup, or `--client all` to configure native Codex and the existing project-level
-Claude Code integration together. The default `init` behavior remains Claude Code.
-`all` selects every client supported by this build (currently Claude Code and Codex);
-`both` remains accepted as a compatibility alias. New clients require their own adapters.
-
-Codex setup changes only the user-level `openai_base_url` value, preserving other
-TOML settings and comments. It writes SubSwitch's user config to
-`$XDG_CONFIG_HOME/subswitch/config.json` (default `~/.config/subswitch/config.json`).
-Permitted project settings merge over this fallback; explicit `SUBSWITCH_CONFIG`
-remains authoritative. Profiles, routes, sign-in addresses, credential files and
-`allowInsecureBaseUrl` opt-ins require the user file or an explicit file.
-Start the proxy before launching Codex. Existing custom
-providers are not replaced. A custom upstream is preserved only when it is loopback or
-you have explicitly set `codexIngress.allowInsecureBaseUrl: true` in the SubSwitch user
-config or the `SUBSWITCH_CONFIG` file.
-Setup names an unapproved host and stops before writing files.
-
-Set the model in a native Codex role file, for example `~/.codex/claude-worker.toml`:
-
-```toml
-model = "sonnet"
-model_reasoning_effort = "medium"
-```
-
-Reference that file from native `~/.codex/config.toml` if the role is not already
-configured:
-
-```toml
-[agents.claude_worker]
-description = "Delegate a task to Claude"
-config_file = "claude-worker.toml"
-```
-
-Use `sonnet`, `opus`, `fable`, `haiku`, or a listed canonical Claude ID. Custom aliases live
-under `codexIngress.claude.aliases`. Canonical IDs retain precedence, and family
-aliases select the newest registered generation, as in the forward resolver.
-Custom targets outside the registry can route but do not gain invented native
-capability metadata; doctor flags them for review. Model registration does not override provider
-account availability. Native model discovery preserves OpenAI's catalog and adds
-Claude entries. API-authenticated native Codex traffic retains its API endpoint;
-translated Claude inference uses the configured subscription, with no billing fallback.
-
-| Canonical ID | Alias | Rejects effort `none` | Forced tool choice | Default effort |
-| --- | --- | --- | --- | --- |
-| `claude-sonnet-5-5` | `sonnet` | yes | no | `high` |
-| `claude-haiku-5-5` | `haiku` | no | yes | `medium` |
-| `claude-sonnet-5` | — | no | yes | `high` |
-| `claude-opus-5` | — | no | yes | `high` |
-| `claude-opus-5-5` | `opus` | yes | no | `medium` |
-| `claude-fable-5` | — | yes | yes | `high` |
-| `claude-fable-5-1` | — | yes | no | `high` |
-| `claude-fable-5-2` | `fable` | yes | no | `high` |
-
-`sonnet` resolves to Sonnet 5.5, `opus` to Opus 5.5, and `fable` to Fable 5.2.
-Use an exact ID, such as `claude-sonnet-5`, `claude-opus-5`, or `claude-fable-5-1`, to keep an earlier model.
-Sonnet 5.5 rejects disabled thinking;
-its upstream `between_tools` setting is not exposed as effort `none`, because it
-still permits thinking between tool calls. Native
-model discovery advertises each model's default effort, and outgoing `max_tokens` is
-capped at the model's output ceiling (128,000 tokens for every model listed). A request
-the model cannot honour is refused with a 400 before anything is sent to Claude:
-
-- `reasoning_effort_unsupported_by_model`: effort `none` on a model that always thinks.
-  The Codex picker offers only `low` through `max`, so this comes from a hand-written
-  `model_reasoning_effort = "none"`.
-- `tool_choice_unsupported_by_model`: `required` or a named tool on a model without
-  forced tool choice. Use `auto`.
-- `unregistered_claude_model`: a `claude-*` (or `claude:*`) name that no registered model
-  or alias routes. SubSwitch refuses it rather than forwarding it to OpenAI. To use a
-  Claude model before SubSwitch registers it, add an alias that targets it, for example
-  `"codexIngress": { "claude": { "aliases": { "sonnet-next": "claude-sonnet-future" } } }`
-  (replace the illustrative target with a real model ID available to your account).
-  The alias and the target ID then both route. An unregistered target has no capability
-  metadata, so SubSwitch neither caps its `max_tokens` nor applies the refusals above.
-
-The reverse path uses the existing Claude Keychain/file credential store and
-refreshes it when needed. `codexIngress.claude.configDir` selects a native Claude
-configuration directory; if omitted, `CLAUDE_CONFIG_DIR` and then the native default
-apply. `codexIngress.claude.authFile` explicitly selects a file-backed store.
-Set these two keys in the user config or in a file selected with `SUBSWITCH_CONFIG`.
-A project `subswitch.config.json` can not set them.
-Automatic prompt caching is enabled, with cached-token counts and a short hashed
-native thread identifier available in logs. If native Codex omits its bearer token on the local
-endpoint, SubSwitch uses its existing Codex credential manager only when the
-native account ID matches. Incoming credentials are never reused for Claude.
-
-Claude subscription requests include a native identity system preamble. This
-compatibility behavior is explicit; SubSwitch does not forge billing attestations,
-rewrite product names in user instructions, or run a second agent runtime. Provider
-credential-use policies still apply. See [security](SECURITY.md) and the
-[live verification notes](e2e/gates/production-parity.md).
-
-State is process-local in both directions. Durable restart/resume and translated
-compaction are tracked in [#45](https://github.com/dean0x/subswitch/issues/45), setup
-undo in [#46](https://github.com/dean0x/subswitch/issues/46), explicit API auth for
-both translating paths in [#47](https://github.com/dean0x/subswitch/issues/47), and
-broader content/tool support in [#48](https://github.com/dean0x/subswitch/issues/48).
-These are not included in the parity release. Missing reverse continuation state
-produces an explicit error; keep the proxy running during active translated sessions.
-
-A single-target explicit Claude route to `https://api.anthropic.com` can accept
-complete native Messages history from before proxy startup, after a restart, or after
-cache eviction. Signed blocks reach Anthropic unchanged for validation. An active
-cold import reserves its signatures until that attempt completes or releases them.
-Emitted signatures retain their provenance through a failed or cancelled response.
-SubSwitch records signature ownership only for first-party destinations that validate signatures.
-Other destinations get no ownership claim, so replay from another scope fails with 409.
-Claude subscription routes with custom endpoints retain exact same-scope continuation after a successful response.
-Cross-scope replay returns 409 without an upstream request.
-This does not restore translated continuation handles or import signed history into
-fallback routes.
-
-For Claude Code ingress on an explicit Messages route, SubSwitch appends each leading
-system entry to the top-level `system` field. A leading entry comes before the first
-user or assistant message. A later text-only `role: "system"` entry keeps its position,
-role and content in `messages[]`. This form is not live-verified.
-SubSwitch refuses a system entry with a non-text block before it sends the request.
-SubSwitch does not send `context_management` or the `thinking.display` values that need a beta header, for example `updates`.
-The values `summarized` and `omitted` go to the target. Without `context_management`, the target uses its own default for earlier thinking.
-The explicit Messages probe supports only [simulated dry runs](e2e/README.md#explicit-messages-route-probe).
-
-A custom endpoint can ignore the entry without an error. If it returns 400
-`invalid_request_error`, SubSwitch returns 400 `invalid_request_error` with
-`route_invalid_request` and does not try a fallback.
-
-The [2026-10-19 offline record](e2e/gates/native-thinking-continuity-offline-2026-10-19.json)
-describes source commit `a1e2471` only. Its hashes and results do not qualify the current
-HEAD. The run does not cover `test/integration/native-messages-aggregation.test.ts` or
-later replay changes.
+If your relay uses a port other than `4141`, use that port to identify the line.
+Until you restart Codex, requests to the old address get a local reply with restart instructions.
+Run `subswitch doctor` without `--json` to see a saved copy or a remaining line. The check does not change the file.
 
 ## Effort control
 
@@ -1811,18 +1667,14 @@ This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
 Move those keys to the user file, or select the file with `SUBSWITCH_CONFIG`.
 Use `configVersion: 2` for explicit profiles and routes.
-The [Wave 1 example](subswitch.wave1.example.json) shows their format.
+The [Wave 1 example](subswitch.wave1.example.json) shows their format. See [Explicit routes](#wave-1-explicit-routes).
 
 Sign-in addresses, credential files and the `allowInsecureBaseUrl` opt-ins also load
 only from the user configuration or an explicit file. These keys are
 `anthropic.baseUrl`, `providers.codex.baseUrl`, `providers.codex.oauthTokenUrl`,
-`providers.codex.authFile`, `codexIngress.subscriptionBaseUrl`,
-`codexIngress.apiBaseUrl`, `codexIngress.claude.baseUrl`,
-`codexIngress.claude.oauthTokenUrl`, `codexIngress.claude.authFile`,
-`codexIngress.claude.configDir`, and `allowInsecureBaseUrl` in `anthropic`,
-`providers.codex`, `codexIngress` and `codexIngress.claude`. A project file that sets
-one of these keys fails with an error that names the key. Set the key in the user file,
-or select the file with `SUBSWITCH_CONFIG`.
+`providers.codex.authFile`, and `allowInsecureBaseUrl` in `anthropic` and `providers.codex`.
+A project file that sets one of these or a retired sign-in key fails with an error that names the key.
+Set the key in the user file, or select the file with `SUBSWITCH_CONFIG`.
 The example file lists these keys, so do not copy all of it into a project file.
 
 A project alias with a new name applies to a model of any provider.
@@ -1853,6 +1705,45 @@ endpoint, `userAgent` back to the built-in value, and your configured provider r
 absent. A stripping schema can never tell you what it discarded, which is why the check has
 to run on the raw file first and why a refusal to start is the better failure.
 
+### Wave 1 explicit routes
+
+Version 2 access profiles, action-scoped failover, recovery behavior, configuration examples
+and current evidence gates are described in [the Wave 1 notes](e2e/gates/wave1.md).
+Explicit routes use Claude and Codex subscription sign-ins only.
+Each profile uses `native-oauth` and `billing: "subscription"`. Explicit routes do not support provider keys or paid fallback.
+Fallback between subscription profiles remains available. A Codex HTTP 429 with `usage_limit_reached` counts as a quota limit.
+See the [evidence manifest](e2e/gates/wave1-evidence.json) for past runs.
+
+A single-target explicit Claude route to `https://api.anthropic.com` can accept
+complete native Messages history from before proxy startup, after a restart, or after
+cache eviction. Signed blocks reach Anthropic unchanged for validation. An active
+cold import reserves its signatures until that attempt completes or releases them.
+Emitted signatures retain their provenance through a failed or cancelled response.
+SubSwitch records signature ownership only for first-party destinations that validate signatures.
+Other destinations get no ownership claim, so replay from another scope fails with 409.
+Claude subscription routes with custom endpoints retain exact same-scope continuation after a successful response.
+Cross-scope replay returns 409 without an upstream request.
+This does not restore translated continuation handles or import signed history into
+fallback routes.
+
+For Claude Code ingress on an explicit Messages route, SubSwitch appends each leading
+system entry to the top-level `system` field. A leading entry comes before the first
+user or assistant message. A later text-only `role: "system"` entry keeps its position,
+role and content in `messages[]`. This form is not live-verified.
+SubSwitch refuses a system entry with a non-text block before it sends the request.
+SubSwitch does not send `context_management` or the `thinking.display` values that need a beta header, for example `updates`.
+The values `summarized` and `omitted` go to the target. Without `context_management`, the target uses its own default for earlier thinking.
+The explicit Messages probe supports only [simulated dry runs](e2e/README.md#explicit-messages-route-probe).
+
+A custom endpoint can ignore the entry without an error. If it returns 400
+`invalid_request_error`, SubSwitch returns 400 `invalid_request_error` with
+`route_invalid_request` and does not try a fallback.
+
+The [2026-10-19 offline record](e2e/gates/native-thinking-continuity-offline-2026-10-19.json)
+describes source commit `a1e2471` only. Its hashes and results do not qualify the current
+HEAD. The run does not cover `test/integration/native-messages-aggregation.test.ts` or
+later replay changes.
+
 ### Routable set and aliases
 
 The **built-in model registry** includes nine active Codex IDs:
@@ -1881,8 +1772,8 @@ A configured alias of the same name wins over a bare family. Exact model IDs sta
 The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare Cursor family.
 These collisions do not invalidate alias declarations. A bare Cursor family does not change an existing alias route.
 
-The Codex rows other than `astra` and `terra`, and the Claude rows, match the
-[Codex catalog](https://learn.chatgpt.com/docs/models) and [Claude catalog](https://platform.claude.com/docs/en/models/overview) as of 2026-11-18.
+The Codex rows other than `astra` and `terra` match the
+[Codex catalog](https://learn.chatgpt.com/docs/models) as of 2026-11-18.
 
 | Client | Agent model | Default upstream model |
 | --- | --- | --- |
@@ -1892,10 +1783,6 @@ The Codex rows other than `astra` and `terra`, and the Claude rows, match the
 | Claude Code | `terra` | `gpt-6.1-terra` |
 | Claude Code | `kimi` | `k3.1-pro` |
 | Claude Code | `kimi-highspeed` | `k3.1-pro-highspeed` |
-| Codex (Claude routing enabled) | `sonnet` | `claude-sonnet-5-5` |
-| Codex (Claude routing enabled) | `opus` | `claude-opus-5-5` |
-| Codex (Claude routing enabled) | `fable` | `claude-fable-5-2` |
-| Codex (Claude routing enabled) | `haiku` | `claude-haiku-5-5` |
 
 Both `astra` and `codex:astra` select `gpt-6.3-astra` by default.
 OpenAI documents Codex CLI 0.177.1 or later for Astra 6.3.
@@ -1908,9 +1795,7 @@ The relay sent the linked tool result, and the model returned the exact final an
 This check applies to the relay. The Codex catalog lists Codex CLI 0.159.0 or later for Terra 6.1.
 Set `providers.codex.userAgent` to change the relay value.
 
-Run `subswitch models --client all` to see both catalogs and effective aliases,
-or add `--json` for machine-readable output. Older registered IDs such as
-`gpt-6-sol` and `claude-sonnet-5` remain available explicitly.
+Run `subswitch models` to see the catalog and aliases. Add `--json` for machine-readable output.
 
 If no [model redirect](#model-redirect) matches, an exact model ID takes precedence over an alias.
 A `providers.codex.aliases` entry cannot use a reserved Claude Code name as its key or target.
@@ -1952,11 +1837,9 @@ It does not replace the missing source with defaults.
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
-`anthropic`, `codexIngress`, `limits.pingIntervalMs`, `providers.ollama.address`, and all `providers.codex` keys except `aliases`.
+`anthropic`, `limits.pingIntervalMs`, `providers.ollama.address`, and all `providers.codex` keys except `aliases`.
 The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
 After `agy` first starts, changes to its binary path and limits also need a restart.
-If the Codex client ingress is on, a change to `limits.maxBufferedBodyBytes` logs `config_restart_required`.
-The new limit applies to Claude Code requests, but the Codex client ingress keeps its start limit.
 To apply start values with the same Subswitch version, [stop the relay](#stop-a-relay) and start it again.
 A handover keeps the old port. To change ports, stop the old relay and start a relay on the new port.
 
@@ -2057,25 +1940,6 @@ All keys and their defaults:
 | `providers.ollama.startTimeoutMs` | `30000` (30 s) | Time for Ollama to start and become ready. Integer from `1` to `120000`. |
 | `limits.maxBufferedBodyBytes` | `33554432` (32 MiB) | Maximum request body bytes the relay buffers. For a larger body, the relay can identify the model only if `model` is the first field. On a supported path, a `target` match or a selected translated route can give `413 request_too_large`. For a `primary` match, the relay streams the body to Anthropic. See [Server connection tuning](#server-connection-tuning) and the [Ollama guard limit](#ollama-local-models). |
 | `limits.pingIntervalMs` | `15000` (15 s) | Interval between SSE ping frames sent to clients during long Codex streams |
-| `codexIngress.enabled` | `false` | Enable the reserved native Codex ingress endpoints. |
-| `codexIngress.subscriptionBaseUrl` | `"https://chatgpt.com/backend-api/codex"` | Native Codex subscription upstream. |
-| `codexIngress.apiBaseUrl` | `"https://api.openai.com/v1"` | Native OpenAI API upstream; uses client-supplied credentials. |
-| `codexIngress.connectTimeoutMs` | `10000` | TCP connection establishment budget only; no TLS, HTTP-header, or WebSocket-handshake deadline. |
-| `codexIngress.maxUpstreamSockets` | `256` | Maximum sockets per raw HTTP upstream pool, plus a shared bound for native upstream WebSocket lifetimes. |
-| `codexIngress.allowInsecureBaseUrl` | `false` | **Security opt-in** — allow non-default OpenAI upstream hosts or ports only when trusted. Loopback is exempt. |
-| `codexIngress.claude.enabled` | `false` | Enable Claude model resolution, translation, discovery, and collaboration namespace adaptation. |
-| `codexIngress.claude.baseUrl` | `"https://api.anthropic.com"` | Claude Messages upstream. |
-| `codexIngress.claude.oauthTokenUrl` | `"https://platform.claude.com/v1/oauth/token"` | Claude subscription refresh endpoint. |
-| `codexIngress.claude.configDir` | `unset` | Native Claude config directory; otherwise uses `CLAUDE_CONFIG_DIR` or `~/.claude`. |
-| `codexIngress.claude.authFile` | `unset` | Explicit credential file; otherwise uses the native macOS Keychain or the config directory credential file. |
-| `codexIngress.claude.aliases` | `{}` | Custom aliases targeting `claude-*` IDs; cannot claim OpenAI names. Exact canonical IDs retain precedence. |
-| `codexIngress.claude.allowInsecureBaseUrl` | `false` | **Security opt-in** — allow trusted non-default Claude inference/refresh hosts or ports. Loopback is exempt. |
-| `codexIngress.claude.requestTimeoutMs` | `600000` | Wall-clock limit for each translated Claude request, including refresh and streaming. |
-| `codexIngress.claude.streamIdleTimeoutMs` | `300000` | Maximum upstream SSE idle interval; resets when data arrives. |
-| `codexIngress.claude.maxSseEventBytes` | `4194304` | Maximum bytes in one Claude SSE event. |
-| `codexIngress.claude.maxAggregateBytes` | `67108864` | Maximum accumulated Claude event bytes per response; excess returns a synthesized 502. |
-| `codexIngress.claude.reasoningCache.maxEntries` | `4096` | Shared LRU entry ceiling across continuation snapshots, thinking replay, and adapted-response markers. |
-| `codexIngress.claude.reasoningCache.maxBytes` | `67108864` | Shared serialized UTF-8 byte ceiling, including cache keys. Oversized entries are not cached; evicted continuation/replay state returns 409. |
 
 Set `hints.notEnabled` in the user config or a file selected with `SUBSWITCH_CONFIG`.
 The relay adds the hint after the sentence that says the provider is not turned on.
@@ -2092,10 +1956,8 @@ Use 1 to 200 characters on one line. Use `{id}` for the provider ID. Do not use 
 
 An older relay refuses a config file with the new `hints` key.
 
-> **Transport scope**: `anthropic.*` and `codexIngress.*` transport limits control their
-> raw HTTP pools. `codexIngress.maxUpstreamSockets` also bounds the total pending/active
-> upstream WebSocket connections until they close; waiting clients acquire a slot when
-> one closes. Translating provider requests use `fetch` and their own request/idle limits.
+> **Transport scope**: `anthropic.*` transport limits apply to the raw HTTP pool.
+> Translated requests use `fetch` and their own request and idle limits.
 
 > **Operator caveats for `connectTimeoutMs`**: (1) **No effect on pooled sockets.**
 > With `maxUpstreamSockets: 256` and keep-alive on, steady-state traffic reuses
@@ -2113,7 +1975,7 @@ An older relay refuses a config file with the new `hints` key.
 > and `limits.maxConcurrentRequests`. If your config contains either of these,
 > `subswitch` will refuse to start and print a message naming each offending key. Delete
 > them from your config to continue. See the
-> [0.3.0 changelog](CHANGELOG.md#030---2026-08-19) for details.
+> [0.3.0 changelog](CHANGELOG.md#030---2026-08-20) for details.
 
 > **Behavior when an upstream connects but never responds**: the Anthropic leg has no
 > relay-side timer on the response phase. If an upstream accepts the TCP connection and
@@ -2269,7 +2131,6 @@ subswitch models --json | jq .models[].id
 
 - `schemaVersion` is an integer. A change that breaks compatibility increases it.
   For the default or `--client claude-code` output, check `schemaVersion === 1` first.
-  The Codex and combined outputs use version 2 and the `client` field.
 - `modelRedirects` and `cursor` are new keys in schema 1. If either key is absent, the CLI is an older version.
   Check for each key before use. Do not treat a missing `modelRedirects` key as an empty list.
 - `configPath` is a local path. Do not publish it.
@@ -2286,7 +2147,7 @@ subswitch models --json | jq .models[].id
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
   The `agy` provider reports opt-in state, not sign-in or readiness.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
-  For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schemas 1 and 2 omit these providers.
+  For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
   `"config"` for aliases from the provider config.
 
@@ -2336,21 +2197,13 @@ Omit `triggers` to keep the default and support those releases.
 | `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
 | `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
 
-**Other JSON outputs**
+**Explicit route report (schema 3)**
 
-For `--client codex`, version 2 has this shape (model rows are abbreviated):
-
-```json
-{"kind":"models","schemaVersion":2,"client":"codex","subswitchVersion":"0.6.0","fallbackProvider":"codex","enabled":true,"models":[{"id":"claude-sonnet-5-5","provider":"claude","registered":true,"aliases":["sonnet"]}]}
-```
-
-For `--client all`, version 2 uses `client: "all"` and a `clients` object:
-`{"kind":"models","schemaVersion":2,"client":"all","clients":{"claude-code":<version-1 object>,"codex":<version-2 Codex object>}}`.
-Check both `schemaVersion` and `client`. Codex rows have `id`, `provider`, `registered`, and `aliases`.
-Codex model rows use `provider: "claude"`. Only `clients["claude-code"]` has `modelRedirects` and `cursor`.
-
-Use `subswitch models --json --schema-version 3 --client <client>` to discover explicit routes.
-Only schema 3 reports `routes`. Its provider IDs are `codex` and `claude`, not the schema 1 list.
+Use `subswitch models --json --schema-version 3 --client claude-code` to discover explicit routes.
+The report has `schemaVersion: 3` and `client: "claude-code"`.
+Its provider IDs are `codex` and `claude`. The `models` object lists the IDs for each provider.
+Each `profiles` entry reports `availability: "unknown"`. The `routes` array lists only Claude Code routes.
+The report does not check sign-in, quota or model access.
 
 **Claude Code picker catalog (schema 4)**
 
@@ -2360,7 +2213,7 @@ subswitch models --json --schema-version 4
 
 Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line.
 It uses the compiled catalog, local config, and the saved Ollama snapshot for the configured address.
-It does not read sign-in data, start a provider, or make network calls. Schemas 1 to 3 keep their formats.
+It does not read sign-in data, start a provider, or make network calls. Schema 1 keeps its format.
 
 - `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
   Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
@@ -2425,35 +2278,6 @@ Configured routing groups still refuse pictures.
   After a fallback, the error does not give the reason. If the conversation has a picture, the picture can be the cause.
 
 On 2026-12-23, a live check with `gpt-6.3-astra` and two requests passed for pictures in a user message and in an error tool result.
-
-## How the Claude reverse leg works
-
-- **Auth:** reads native Claude subscription storage and refreshes a rejected token once.
-  Requests include the Claude subscription identity preamble and beta headers. Native
-  OpenAI credentials never reach Claude; translated failures never switch billing modes.
-- **Routing:** HTTP and WebSocket requests use the same resolved Claude destination and
-  route decision. Unresolved models retain OpenAI handling, except unregistered
-  `claude-*`/`claude:*` names, which return `unregistered_claude_model`. Operator Codex credential
-  substitution is limited to exact `/responses`, `/responses/compact`, and `/models` paths
-  in subscription mode and requires a matching native account.
-- **Translation:** Responses input becomes Messages history. Text streams incrementally;
-  executable tool calls commit only after a valid terminal message. Response protocol
-  failures return 502; missing process-local continuation or thinking state returns 409
-  with guidance to start a new conversation. Missing relay-side Claude credentials return
-  503 with Claude-specific sign-in guidance, avoiding an unrelated native OpenAI login refresh.
-- **State:** snapshots, authenticated thinking replay, and collaboration adaptation markers
-  share one bounded process-local LRU. Interrupted streams retain an empty replay handle
-  so native cancellation notices and readable partial text can continue in the same
-  conversation. Unfinished thinking and tool calls are not replayed. Restart or eviction
-  makes that state unavailable.
-- **Collaboration:** when Claude routing is enabled, native collaboration definitions and
-  structured calls are adapted for the whole Codex session, including OpenAI turns. The
-  affected message arguments use the explicit plaintext tool contract. Existing opaque
-  histories and prompt text remain unchanged; encrypted arguments cannot become executable
-  plaintext calls. Disabling Claude routing disables this adaptation.
-- **Raw relay:** connection-specific headers, including headers named by `Connection`, are
-  stripped on both legs in both directions. Other provider headers and payload bytes survive.
-  The `/codex` namespace stays reserved when disabled and returns OpenAI-shaped errors.
 
 ## Logging
 
@@ -2538,13 +2362,10 @@ how the request was dispatched. Valid values:
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
-| `codex_ingress:subscription:passthrough` | Subscription-mode Codex ingress; the gateway may translate a resolved Claude request. |
-| `codex_ingress:api:passthrough` | API-mode Codex ingress; the gateway may translate a resolved Claude request. |
-| `codex_ingress:unknown` | Reserved `/codex` path not belonging to either supported endpoint base. |
+| `codex_removed` | The relay returns a local HTTP 400 for a request to the old Codex address. |
 | `internal_error` | Unhandled exception during request handling; relay returned a synthesized 500 |
 
-All Anthropic route labels start with `anthropic`. Use that prefix to filter for the Anthropic leg. Codex ingress
-uses the separate `codex_ingress` prefix; its ingress route label is not a destination-provider label.
+All Anthropic route labels start with `anthropic`. Use that prefix to filter for the Anthropic leg.
 When a redirect selects a provider, the relay uses that provider's usual `route` value.
 Check `redirect` to identify the match.
 
@@ -2732,9 +2553,9 @@ The one thing that page cannot change is the `Host` header, which names the doma
 the page was loaded from rather than the address it resolved to. So every request
 is checked before it is routed: the `Host` must name a loopback address
 (`localhost`, `::1`, or any `127.0.0.0/8` address in dotted-quad form), and an
-`Origin` header, when present, must be a loopback origin. Anything else is answered
-`403` with an Anthropic-shaped `permission_error` body, is never forwarded to an
-upstream, and never reaches provider credentials — `/__subswitch/*` included.
+`Origin` header, when present, must be a loopback origin. The relay returns HTTP 403 for other values.
+It uses an Anthropic error body, or an OpenAI error body for the old Codex address.
+The relay sends nothing upstream and does not use provider credentials. This rule also applies to `/__subswitch/*`.
 Clients that talk to the proxy directly (Claude Code, `curl`) send a loopback
 `Host` and no `Origin` at all, so they are unaffected, and a page served from
 another loopback port keeps working — the gate stops the cross-site case, not
@@ -2744,12 +2565,3 @@ process on the machine can send a Together request that spends your Together key
 ## License
 
 [MIT](LICENSE) © 2026 dean0x
-
-### Wave 1 explicit routes
-
-Version 2 access profiles, action-scoped failover, recovery behavior, configuration examples
-and current evidence gates are described in [the Wave 1 notes](e2e/gates/wave1.md).
-Explicit routes use Claude and Codex subscription sign-ins only.
-Each profile uses `native-oauth` and `billing: "subscription"`. Explicit routes do not support provider keys or paid fallback.
-Fallback between subscription profiles remains available. A Codex HTTP 429 with `usage_limit_reached` counts as a quota limit.
-See the [evidence manifest](e2e/gates/wave1-evidence.json) for past runs.

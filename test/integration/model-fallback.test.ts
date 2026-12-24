@@ -64,7 +64,6 @@ const fixture = async (t: TestContext, options: {
       codex: { baseUrl: codexUpstream.url, oauthTokenUrl: `${codexUpstream.url}/token`, authFile },
       together: { baseUrl: `${togetherUpstream.url}/v1` },
     },
-    codexIngress: { enabled: true, apiBaseUrl: `${codexUpstream.url}/v1`, subscriptionBaseUrl: `${codexUpstream.url}/backend-api/codex` },
     limits: { maxBufferedBodyBytes: options.window },
   }, {
     logger: {
@@ -353,7 +352,6 @@ it("never calls the Anthropic forwarder for a target-kind rule", async (t) => {
   const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false, readFile: () => JSON.stringify({
     modelRedirects: { [source]: { target: codex } },
     providers: { codex: { authFile: join(authDir, "missing-codex.json") } },
-    codexIngress: { claude: { authFile: join(authDir, "missing-claude.json") } },
     limits: { maxBufferedBodyBytes: 512 },
   }) });
   assert.ok(loaded.ok);
@@ -493,8 +491,8 @@ it("relays the one fallback's failure after a non-limit head", async (t) => {
   ], [429, true, 1, 1, 0]);
 });
 
-it("does not apply the rule on messages subpaths, disabled rules, or Codex ingress", async (t) => {
-  const rig = await fixture(t, { codexReply: (_req, res, body) => res.end(body) });
+it("does not apply the rule on messages subpaths, disabled rules, or the removed path", async (t) => {
+  const rig = await fixture(t);
   for (const path of ["/v1/messages/count_tokens", "/v1/messages/other"]) {
     const reply = await rig.post(requestBody(), path);
     assert.equal(reply.status, 429);
@@ -503,10 +501,12 @@ it("does not apply the rule on messages subpaths, disabled rules, or Codex ingre
     assert.equal(rig.anthropic.requests.at(-1)?.body.toString(), requestBody());
   }
   const codexReply = await rig.post(requestBody(), "/codex/v1/responses");
-  assert.equal(codexReply.status, 200);
-  assert.equal(codexReply.body.toString(), requestBody());
+  assert.equal(codexReply.status, 400);
+  assert.match(codexReply.body.toString(), /subswitch_codex_client_removed/);
   assert.equal(rig.logs.some(line => line.includes("path=/codex") && line.includes(" redirect=")), false);
-  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [2, 1, 0]);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [2, 0, 0]);
+  assert.equal((await rig.post()).status, 200);
+  assert.deepEqual([rig.anthropic.requests.length, rig.codexUpstream.requests.length, rig.togetherUpstream.requests.length], [3, 1, 0]);
   const off = await fixture(t, { redirects: { [source]: { ...modelRedirects[source], enabled: false } } });
   assert.equal((await off.post()).status, 429);
   assert.deepEqual([off.codexUpstream.requests.length, off.togetherUpstream.requests.length], [0, 0]);

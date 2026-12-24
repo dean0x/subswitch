@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { CLIENT_IDS, parseClientSelection, selectedClients, type ClientId, type ClientSelection as Client } from "./clients.js";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -8,7 +7,7 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
+import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
 import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
@@ -36,7 +35,9 @@ import { readOllamaSnapshot } from "./ollama-snapshot.js";
 import { subswitchStatePath } from "./routing/state-dir.js";
 import { resolveColorEnabled } from "./tty.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
-import { claudeModelRows } from "./claude-models.js";
+import { clientArgumentError } from "./codex-client-removed.js";
+import { codexRepairInput, prepare as prepareCodexRepair, readDoctorState, type CodexRepairResult } from "./codex-config-repair.js";
+import { redactCredentials } from "./errors.js";
 import { routingDiscovery } from "./routing/routing-discovery.js";
 import { runAction } from "./run-action.js";
 import { publishActionControl, removeOwnActionControl } from "./routing/action-control.js";
@@ -45,7 +46,7 @@ import { runLaunchctl, spawnHandoverChild, spawnRelay } from "./relay-exec.js";
 import { createRelayHandover, handoverNow, recoverHandover, stageHandoverPublication, startRelayDrain,
   takeOverRelay } from "./relay-handover.js";
 import { checkServiceParents, installedServiceConfigPath, installService, loadServiceConfig, uninstallService, type ServiceDeps } from "./relay-service.js";
-import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
+import { createRelayLogger, truncateLaunchdStderr, writeCodexRepairLineSync, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync, type RelayLogMode, type RelayStopFields } from "./relay-log.js";
 import { classifyRelay, createRelayNonce, ensureRelayFolder, publishRelayRecord, readHandoverRequest, readRelayRecord,
   readRelayRecordForOwner, readStopRequest, relayFolder, removeOwnRelayRecord, requestLoopbackHealth, STOP_REQUEST_MAX_AGE_MS } from "./relay-record.js";
 import { restartRelay } from "./relay-restart.js";
@@ -78,7 +79,7 @@ const fail = (message: string): void => {
 // ---------------------------------------------------------------------------
 
 const USAGE = `\
-subswitch — local subscription-routing proxy for Claude Code and Codex
+subswitch — local subscription-routing proxy for Claude Code
 
 Usage: subswitch [command] [flags]
 
@@ -90,15 +91,15 @@ Commands:
   service uninstall   Remove the macOS login service
   doctor    Check config, sign-in, network reachability, and local Ollama status
             --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
-  init      Interactive setup — wires the selected client(s)
+  init      Interactive setup for Claude Code
 ${loginUsage().map(line => `  ${line.slice("subswitch ".length)}`).join("\n")}
             Turn on a provider and set up its sign-in
   models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
-            --schema-version 3 --client <client> --json   Common route discovery
+            --schema-version 3 --client claude-code --json   Common route discovery
             --schema-version 4 --json   Claude Code picker catalog
   limits    Show recorded upstream limit/error formats (--json, --port <n>)
-  run-action --client <client> [--conversation <id>] -- <native command>
+  run-action [--client claude-code] [--conversation <id>] -- <native command>
             Scope one native invocation, including its tools and children
 
 Flags (global):
@@ -133,9 +134,7 @@ Flags (init):
                              or "shared" (.claude/settings.json)
 
 Flags (init, doctor, models):
-      --client <client>     "claude-code", "codex", or "all"
-                            init/models default to claude-code; doctor defaults to all
-                            all selects supported clients; both is a compatibility alias
+      --client claude-code  Select Claude Code (default)
 
 Examples:
   subswitch serve                      # start proxy on port ${DEFAULT_PORT}
@@ -166,12 +165,12 @@ type CliCommand =
   | { readonly kind: "stop" | "restart"; readonly port?: string; readonly label?: string }
   | { readonly kind: "service"; readonly action: "install"; readonly port?: string; readonly configPath?: string }
   | { readonly kind: "service"; readonly action: "uninstall" }
-  | { readonly kind: "doctor"; readonly client: Client; readonly json: boolean }
-  | { readonly kind: "models"; readonly json: boolean; readonly client: Client; readonly schemaVersion?: 3 | 4 }
+  | { readonly kind: "doctor"; readonly json: boolean }
+  | { readonly kind: "models"; readonly json: boolean; readonly schemaVersion?: 3 | 4 }
   | { readonly kind: "limits"; readonly json: boolean; readonly port?: string }
   | { readonly kind: "login"; readonly command: Parameters<typeof runLogin>[0] }
-  | { readonly kind: "run-action"; readonly client: ClientId; readonly native: string[]; readonly conversation?: string }
-  | { readonly kind: "init"; readonly yes: boolean; readonly dryRun: boolean; readonly flags: InitFlags; readonly client: Client };
+  | { readonly kind: "run-action"; readonly native: string[]; readonly conversation?: string }
+  | { readonly kind: "init"; readonly yes: boolean; readonly dryRun: boolean; readonly flags: InitFlags };
 
 // Flag sets per command — used for per-command validation (A3.19)
 const GLOBAL_FLAGS = new Set(["help", "version"]);
@@ -198,10 +197,12 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
   try {
     if (argv[0] === "run-action") {
       const boundary = argv.indexOf("--");
-      if (boundary < 0 || !argv[boundary + 1]) throw new Error("run-action requires -- <native command>");
-      const { values } = parseArgs({ args: argv.slice(1, boundary), options: { client: { type: "string" }, conversation: { type: "string" } }, strict: true });
-      if (values.client !== "codex" && values.client !== "claude-code") throw new Error("run-action requires --client codex or claude-code");
-      return { ok: true, value: { kind: "run-action", client: values.client, native: argv.slice(boundary + 1),
+      const { values } = parseArgs({ args: argv.slice(1, boundary < 0 ? argv.length : boundary),
+        options: { client: { type: "string", multiple: true }, conversation: { type: "string" } }, strict: true });
+      const clientError = clientArgumentError(values.client);
+      if (clientError) return { ok: false, error: { message: clientError } };
+      if (boundary < 0 || !argv[boundary + 1]) return { ok: false, error: { message: "run-action requires -- <native command>" } };
+      return { ok: true, value: { kind: "run-action", native: argv.slice(boundary + 1),
         ...(values.conversation ? { conversation: values.conversation } : {}) } };
     }
     const parseResult = parseArgs({
@@ -221,7 +222,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         "settings-target": { type: "string" },
         // models flags
         json:              { type: "boolean" },
-        client:            { type: "string" },
+        client:            { type: "string", multiple: true },
         "schema-version":  { type: "string" },
         by:                { type: "string" },
         config:            { type: "string" },
@@ -241,8 +242,10 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     if (command === "doctor" && values.json === true && values.client !== undefined) {
       return { ok: false, error: { message: "doctor --json does not accept --client" } };
     }
-    const client = parseClientSelection(values.client ?? (command === "doctor" ? "all" : "claude-code"));
-    if (!client) return { ok: false, error: { message: `client must be ${CLIENT_IDS.join(", ")}, or all` } };
+    if (command === "init" || command === "doctor" || command === "models") {
+      const clientError = clientArgumentError(values.client);
+      if (clientError) return { ok: false, error: { message: clientError } };
+    }
 
     const relayControl = command === "stop" || command === "restart";
     // Unknown command
@@ -318,7 +321,6 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
         ok: true,
         value: {
           kind: "init",
-          client,
           yes: values.yes === true,
           dryRun: values["dry-run"] === true,
           flags: {
@@ -346,7 +348,7 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     }
 
     if (command === "doctor") {
-      return { ok: true, value: { kind: "doctor", client, json: values.json === true } };
+      return { ok: true, value: { kind: "doctor", json: values.json === true } };
     }
     if (command === "limits")
       return { ok: true, value: { kind: "limits", json: values.json === true, ...(typeof values.port === "string" ? { port: values.port } : {}) } };
@@ -355,13 +357,13 @@ const parseCliArgs = (argv: string[]): { ok: true; value: CliCommand } | { ok: f
     const version = values["schema-version"];
     const json = values.json === true;
     if (version === "4") {
-      if (!json || client !== "claude-code")
+      if (!json)
         return { ok: false, error: { message: "schema-version 4 requires models --json --schema-version 4 with client claude-code" } };
-      return { ok: true, value: { kind: "models", json, client, schemaVersion: 4 } };
+      return { ok: true, value: { kind: "models", json, schemaVersion: 4 } };
     }
     if (version !== undefined && (version !== "3" || !json || values.client === undefined))
-      return { ok: false, error: { message: "schema-version requires models --schema-version 3 --client <client> --json" } };
-    return { ok: true, value: { kind: "models", json, client,
+      return { ok: false, error: { message: "schema-version requires models --schema-version 3 --client claude-code --json" } };
+    return { ok: true, value: { kind: "models", json,
       ...(version === "3" ? { schemaVersion: 3 as const } : {}) } };
   } catch (e) {
     // Translate parseArgs throw to Result err (A3.21)
@@ -398,6 +400,8 @@ function serveConfigSource(managedBy: "detach" | "launchd" | undefined): ConfigR
   const options = { allowProjectPort: managedBy === undefined, env: { ...process.env }, cwd: process.cwd() };
   return { paths: resolveConfigCandidates(options).paths, load: parse => parse(options) };
 }
+
+const repairUnavailable = [{ kind: "manual", lines: [], message: "Could not check the Codex configuration. Run subswitch doctor." }] as const;
 
 const serve = async (
   reload: PreparedConfigReload,
@@ -450,8 +454,11 @@ const serve = async (
   }
   const deps = depsResult.value;
   if (takeover) deps.disableCursorSweep();
+  const runRepair = await prepareCodexRepair(codexRepairInput(effectivePort)).catch(() => () => repairUnavailable);
+  let repairResults: readonly CodexRepairResult[] = [];
   let ready = false;
-  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready }, deps.watchConfig(reload));
+  const server = createProxyServer({ ...deps, identity: { pid, nonce }, healthReady: () => ready,
+    codexRepairResults: () => repairResults }, deps.watchConfig(reload));
   const clock = {
     now: handoverNow,
     after(ms: number, run: () => void) {
@@ -594,7 +601,15 @@ const serve = async (
   });
   if (stop !== undefined) return;
   deps.activateOllama(published.ok);
+  try { repairResults = runRepair(); }
+  catch { repairResults = repairUnavailable; }
   ready = true;
+
+  for (const result of repairResults) {
+    if (result.kind === "none") continue;
+    if (mode === "foreground") errOut(redactCredentials(`subswitch: ${result.message}`));
+    else writeCodexRepairLineSync(relayFolder(effectivePort, home), result);
+  }
 
   deps.logger.log("info", "config_loaded", {
     path: configPath,
@@ -610,10 +625,7 @@ const serve = async (
   const terms = serveTermsNotice(effectiveConfig);
   if (terms !== undefined) errOut(terms);
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
-  if (effectiveConfig.codexIngress.enabled) {
-    errOut(effectiveConfig.codexIngress.claude.enabled ? "  codex ingress  OpenAI passthrough + Claude model routing (HTTP/WebSocket)" :
-      "  codex ingress  native OpenAI passthrough (HTTP/WebSocket); Claude translation unavailable");
-  }
+  for (const notice of retiredConfigNotices(reload.initial)) errOut(`  ${notice}`);
   errOut(`  run \`subswitch doctor\` to verify setup\n`);
 
   if (recorder) errOut("  limit observations: " + recorder.directory + " (view with subswitch limits --json)\n");
@@ -646,7 +658,7 @@ const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> 
 const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
   cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
 
-const doctor = async (result: LoadConfigResult, client: Client): Promise<void> => {
+const doctor = async (result: LoadConfigResult): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
     process.stdout.isTTY === true,
@@ -655,9 +667,9 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
   // Doctor gets the Kimi store maker and the clock, not the fetch, so it can not renew a sign-in.
   const { openStore, now } = liveKimiStoreDeps();
   const keyReaders = liveApiKeyReaderDeps();
-  process.exitCode = client === "codex" ? 0 : await runDoctor(
+  process.exitCode = await runDoctor(
     result.config,
-    result.configPaths.length ? result.configPaths.join(" + ") : result.configPath,
+    result.configPaths.length ? result.configPaths.map(displayConfigPath).join(" + ") : displayConfigPath(result.configPath),
     result.fileFound,
     {
       write: out,
@@ -677,9 +689,20 @@ const doctor = async (result: LoadConfigResult, client: Client): Promise<void> =
     // A provider with a block or an active redirect target can cause a nonzero exit code.
     result.configuredProviders,
   );
-  if (client === "codex" || (client === "all" && result.config.codexIngress.claude.enabled)) {
-    const { runCodexDoctor } = await import("./codex-doctor.js");
-    process.exitCode = Math.max(Number(process.exitCode ?? 0), await runCodexDoctor(result.config, out, { color }));
+  for (const notice of retiredConfigNotices(result)) out(`  ${notice}`);
+  const state = await readDoctorState(codexRepairInput(result.config.port)).catch(() => undefined);
+  if (state === undefined) return;
+  const write = (text: string) => out(redactCredentials(`  Codex configuration: ${text}`));
+  if (state.invalidCodexHome) write("CODEX_HOME does not name an absolute folder without '..'.");
+  for (const entry of state.homes) {
+    switch (entry.kind) {
+      case "manual": write(entry.message); break;
+      case "other_port": write(`Line for another port in ${entry.file}: ${entry.line}`); break;
+      case "table": write(`Line in a table in ${entry.file}: ${entry.line}`); break;
+      case "copies": write(`Copy of the old file: ${entry.copies.join(", ")}`); break;
+      case "none": break;
+      default: entry satisfies never;
+    }
   }
 };
 
@@ -701,7 +724,7 @@ function readModelsSnapshot(config: Config, home = homedir()) {
  *
  * Never writes credentials, tokens, PII, or secrets. [compliance]
  */
-const modelsJson = (result: LoadConfigResult, client: Client): void => {
+const modelsJson = (result: LoadConfigResult): void => {
   const { config, configPath, fileFound } = result;
   const agyOn = providerState("agy", config.providers.agy).requestable;
   const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config))
@@ -725,16 +748,7 @@ const modelsJson = (result: LoadConfigResult, client: Client): void => {
     modelRedirects: modelRedirectRows(config),
     cursor: cursorPolicy(config),
   };
-
-  const reverse = { kind: "models", schemaVersion: 2, client: "codex", subswitchVersion: SUBSWITCH_VERSION,
-    fallbackProvider: "codex", enabled: config.codexIngress.enabled && config.codexIngress.claude.enabled,
-    models: claudeModelRows(config.codexIngress.claude.aliases) };
-  const catalogs = { "claude-code": payload, codex: reverse } satisfies Record<ClientId, object>;
-  if (client === "all") {
-    out(JSON.stringify({ kind: "models", schemaVersion: 2, client: "all", clients: catalogs }));
-    return;
-  }
-  out(JSON.stringify(catalogs[client]));
+  out(JSON.stringify(payload));
 };
 
 const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
@@ -771,13 +785,7 @@ const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promis
   return `${summary}; ${groups.length > 0 ? groups.join("; ") : "no eligible models listed"}`;
 };
 
-const models = async (config: Config, client: Client): Promise<void> => {
-  if (client === "all") { for (const id of selectedClients(client)) await models(config, id); return; }
-  if (client === "codex") {
-    out(`subswitch models — Codex → Claude (${config.codexIngress.enabled && config.codexIngress.claude.enabled ? "enabled" : "disabled"})`);
-    for (const row of claudeModelRows(config.codexIngress.claude.aliases)) out(`  ${row.id}${row.aliases.length ? `  ${row.aliases.join(", ")}` : ""}`);
-    return;
-  }
+const models = async (config: Config): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
     process.stdout.isTTY === true,
@@ -831,24 +839,6 @@ const runInit = async (command: Extract<CliCommand, { kind: "init" }>): Promise<
   const projectDir = process.cwd();
   const fsDeps = makeRealFsDeps();
   const env = process.env as Record<string, string | undefined>;
-
-  if (command.client !== "claude-code") {
-    const decision = resolveInitDispatch(process.stdin.isTTY === true, process.stdout.isTTY === true, "CI" in env, command.yes);
-    if (!command.dryRun && decision === "refuse") { fail("no interactive terminal detected. Re-run with --yes, or preview with --dry-run."); return; }
-    let port = command.flags.port;
-    if (!command.dryRun && decision === "interactive") {
-      const prompts = await makeClackPrompts(); prompts.intro("SubSwitch setup");
-      const selected = await prompts.text({ message: "Proxy port", initialValue: port ?? String(DEFAULT_PORT), validate: value => PortSchema.safeParse(value).success ? undefined : "Use a port between 1 and 65535" });
-      if (prompts.isCancel(selected)) { prompts.cancel("Setup cancelled"); process.exitCode = 1; return; }
-      port = String(selected);
-    }
-    const { runCodexInit } = await import("./codex-init.js");
-    const result = await runCodexInit({ client: command.client, dryRun: command.dryRun,
-      ...(port === undefined ? {} : { port }), ...(command.flags.settingsTarget === undefined ? {} : { settingsTarget: command.flags.settingsTarget }),
-    }, fsDeps, env, projectDir, out);
-    if (!result.ok) fail(result.error.message);
-    return;
-  }
 
   // --dry-run: always use non-interactive planning path; no TTY check required
   // because it writes nothing — the fail-closed contract only protects writes. [F34]
@@ -1010,7 +1000,7 @@ const main = async (): Promise<void> => {
         fail(configResult.error.message);
         return;
       }
-      await doctor(configResult.value, command.client);
+      await doctor(configResult.value);
       return;
     }
 
@@ -1022,16 +1012,16 @@ const main = async (): Promise<void> => {
       }
       // JSON branch returns before resolveColorEnabled — FORCE_COLOR cannot bleed into JSON. [7b]
       if (command.json) {
-        if (command.schemaVersion === 3) { out(JSON.stringify(routingDiscovery(configResult.value.config, command.client))); return; }
+        if (command.schemaVersion === 3) { out(JSON.stringify(routingDiscovery(configResult.value.config))); return; }
         if (command.schemaVersion === 4) {
           const { config } = configResult.value;
           out(JSON.stringify(buildPickerCatalog(config, readModelsSnapshot(config)?.snapshot)));
           return;
         }
-        modelsJson(configResult.value, command.client);
+        modelsJson(configResult.value);
         return;
       }
-      await models(configResult.value.config, command.client);
+      await models(configResult.value.config);
       return;
     }
     case "limits": {
@@ -1052,7 +1042,7 @@ const main = async (): Promise<void> => {
     }
     case "run-action": {
       const loaded = loadConfig({ allowProjectPort: false }); if (!loaded.ok) { fail(loaded.error.message); return; }
-      process.exitCode = await runAction(loaded.value.config, command.client, command.native, command.conversation);
+      process.exitCode = await runAction(loaded.value.config, "claude-code", command.native, command.conversation);
       return;
     }
 

@@ -150,9 +150,6 @@ if (doctorJson !== undefined) {
     };
   }
   if (doctorJson === "linux") Object.defineProperty(process, "platform", { value: "linux" });
-  if (doctorJson === "no-zstd") {
-    Object.defineProperty(createRequire(import.meta.url)("node:zlib"), "zstdDecompress", { value: undefined });
-  }
   const net: typeof import("node:net") = createRequire(import.meta.url)("node:net");
   const denyNetwork = (call: string): never => {
     appendFileSync(log, `network ${call}\n`);

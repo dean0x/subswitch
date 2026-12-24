@@ -5,14 +5,11 @@ import {
 } from "./destination-catalog.js";
 import { MODEL_REGISTRY } from "../models.js";
 import { CLAUDE_MODELS } from "../claude-models.js";
-import type { OriginatingClient } from "./routing-types.js";
 import { routeChain } from "./routing-config.js";
 
 /** No credential reads, authentication refresh, quota lookup or inference. */
-export function routingDiscovery(
-  config: Config,
-  client: OriginatingClient | "all",
-) {
+export function routingDiscovery(config: Config) {
+  const client = "claude-code";
   return {
     kind: "models",
     schemaVersion: 3,
@@ -35,7 +32,7 @@ export function routingDiscovery(
       availability: "unknown",
     })),
     routes: Object.entries(config.routes ?? {})
-      .filter(([, r]) => client === "all" || r.clients.includes(client))
+      .filter(([, r]) => r.clients.includes(client))
       .map(([id, r]) => ({
         id,
         clients: r.clients,

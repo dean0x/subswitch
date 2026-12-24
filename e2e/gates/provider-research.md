@@ -1,9 +1,7 @@
-# Claude subscription implementations and remaining reverse work
+# Claude subscription research
 
-Follow-up: the [2026-09-07 live reverse prototype](live-reverse.md) now passes real
-Codex/OpenAI/Claude tool round trips and same-child follow-ups. The findings below
-record the preceding research stage; the linked report carries current acceptance
-results and remaining production work.
+On 2026-09-07, the live reverse prototype passed Codex/OpenAI/Claude tool round trips and same-child follow-ups.
+This file records the preceding research.
 
 Investigated on 2026-09-06. Public source was downloaded at the revisions below
 for inspection, without installing the projects or running their authentication
@@ -104,20 +102,6 @@ An explicitly selected API credential could validate protocol translation withou
 this subscription requirement. A native Claude runtime is another architecture,
 with additional execution/session ownership questions. Neither has been selected
 as a replacement for the requested pure bridge.
-
-## What remains to finish Codex → Claude
-
-Authentication is one gate; substantial reverse implementation remains.
-
-| Area | Current state and required work |
-| --- | --- |
-| Authentication | Claude credentials and API mode exist in development probes. Add production provider-specific auth/config, credential refresh/rotation handling, and credential isolation once the selected contract passes real tool continuation. |
-| Routing and discovery | The production registry still contains only `codex`; Claude names are reserved for forward-path passthrough. Add ingress-aware Claude resolution/capabilities and augment native discovery without changing ordinary Claude-facing routing. |
-| Request/tool translation | Add Responses/Responses-lite → Messages, embedded/namespaced/freeform tools, images/tool results, instruction ordering, tool choice, reasoning settings, and explicit unsupported-feature errors. Codex must keep tool execution. |
-| Responses and transport | Add Messages → Responses streaming/non-streaming output, stable call/event identities and errors. Current HTTP/WebSocket ingress is raw passthrough; per-request model dispatch, compressed inspection and translated continuations remain. |
-| Collaboration | Promote the experimental namespace adapter into the reverse-enabled path with consistent request, response, replay, and transport mappings; validate with live OpenAI parent and Claude child. |
-| Durable state | Preserve thinking/signatures, restart/resume and fork history, bounded `previous_response_id` state, and compaction. Missing opaque state must fail explicitly. |
-| Setup and release | Add native Codex setup/undo, global configuration layering, agent discovery and directional diagnostics. Verify v1/v2, tools, parent delivery, follow-ups, restart, compaction, both explicitly chosen auth modes, concurrent forward traffic, build, packaging and performance. |
 
 The research adds diagnostics and evidence only. It does not enable production
 reverse routing, change native configuration, or establish release support.

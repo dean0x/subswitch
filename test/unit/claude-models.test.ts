@@ -5,8 +5,6 @@ import {
   isOpenaiModelName,
   buildOpenaiModelNamePredicate,
   claudeResolver,
-  augmentCodexModels,
-  isClaudeModelName,
   CLAUDE_MODELS,
 } from "../../src/claude-models.js";
 import { MODEL_REGISTRY, type ModelEntry } from "../../src/models.js";
@@ -114,14 +112,14 @@ describe("validClaudeAlias", () => {
  * not from CLAUDE_MODELS, so a wrong or drifted field turns this red.
  */
 const EXPECTED_CAPABILITIES = {
-  "claude-sonnet-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false, defaultEffort: "high" },
-  "claude-haiku-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true, defaultEffort: "medium" },
-  "claude-sonnet-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true, defaultEffort: "high" },
-  "claude-opus-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true, defaultEffort: "high" },
-  "claude-opus-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false, defaultEffort: "medium" },
-  "claude-fable-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: true, defaultEffort: "high" },
-  "claude-fable-5-1": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false, defaultEffort: "high" },
-  "claude-fable-5-2": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false, defaultEffort: "high" },
+  "claude-sonnet-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
+  "claude-haiku-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true },
+  "claude-sonnet-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true },
+  "claude-opus-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true },
+  "claude-opus-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
+  "claude-fable-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: true },
+  "claude-fable-5-1": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
+  "claude-fable-5-2": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
 } as const;
 
 describe("CLAUDE_MODELS", () => {
@@ -137,7 +135,6 @@ describe("CLAUDE_MODELS", () => {
           maxOutputTokens: model.maxOutputTokens,
           thinkingAlwaysOn: model.thinkingAlwaysOn,
           forcedToolChoice: model.forcedToolChoice,
-          defaultEffort: model.defaultEffort,
         },
         expected,
         `capabilities of ${model.id}`,
@@ -180,75 +177,5 @@ describe("claudeResolver", () => {
     assert.equal(resolve("sonnet"), "claude-sonnet-5");
     assert.equal(resolve("claude:sonnet"), "claude-sonnet-5");
     assert.equal(resolve("claude-sonnet-5-5"), "claude-sonnet-5-5");
-  });
-});
-
-describe("isClaudeModelName", () => {
-  it("claims the claude- and claude: namespaces case-insensitively and nothing else", () => {
-    for (const name of ["claude-sonnet-5-5", "CLAUDE-OPUS-9", "Claude-x", "claude:anything"])
-      assert.equal(isClaudeModelName(name), true, `'${name}' is in the Claude namespace`);
-    for (const name of ["", "claude", "claudette", "sonnet", "gpt-6-sol", "my-claude-sonnet"])
-      assert.equal(isClaudeModelName(name), false, `'${name}' is not in the Claude namespace`);
-  });
-});
-
-describe("augmentCodexModels", () => {
-  const template = { slug: "gpt-6-sol", tool_mode: "code_mode_only", default_reasoning_level: "low" };
-  const slugs = (aliases: Record<string, string> = {}) =>
-    new Map(
-      (augmentCodexModels({ models: [template] }, aliases)["models"] as Record<string, unknown>[]).map((row) => [
-        row["slug"],
-        row,
-      ]),
-    );
-
-  it("advertises claude-opus-5-5 and its opus alias", () => {
-    const rows = slugs();
-    assert.ok(rows.has("claude-opus-5-5"));
-    assert.equal(rows.get("opus")?.["description"], "Claude via SubSwitch (claude-opus-5-5)");
-    assert.ok(rows.has("claude-opus-5"), "Opus 5 keeps its exact-id row");
-  });
-
-  it("advertises Fable 5.2 and the advanced fable alias with its catalog limits", () => {
-    const rows = slugs();
-    for (const slug of ["claude-fable-5-2", "fable"]) {
-      assert.equal(rows.get(slug)?.["description"], "Claude via SubSwitch (claude-fable-5-2)");
-      assert.equal(rows.get(slug)?.["context_window"], 1_000_000);
-      assert.equal(rows.get(slug)?.["default_reasoning_level"], "high");
-    }
-    assert.ok(rows.has("claude-fable-5-1"));
-  });
-
-  it("advertises each model's own default reasoning level", () => {
-    const rows = slugs();
-    for (const [slug, level] of [
-      ["claude-opus-5-5", "medium"],
-      ["opus", "medium"],
-      ["claude-opus-5", "high"],
-      ["claude-sonnet-5", "high"],
-      ["claude-sonnet-5-5", "high"],
-      ["sonnet", "high"],
-      ["claude-haiku-5-5", "medium"],
-      ["haiku", "medium"],
-      ["claude-fable-5", "high"],
-      ["claude-fable-5-1", "high"],
-      ["fable", "high"],
-    ] as const)
-      assert.equal(rows.get(slug)?.["default_reasoning_level"], level, `default level of ${slug}`);
-  });
-
-  it("offers low through max, never none, on every Claude row", () => {
-    for (const [slug, row] of slugs()) {
-      if (slug === "gpt-6-sol") continue;
-      assert.deepEqual(
-        (row["supported_reasoning_levels"] as { effort: string }[]).map((level) => level.effort),
-        ["low", "medium", "high", "xhigh", "max"],
-        `levels of ${slug}`,
-      );
-    }
-  });
-
-  it("carries a custom alias of a registered model with that model's defaults", () => {
-    assert.equal(slugs({ deep: "claude-opus-5-5" }).get("deep")?.["default_reasoning_level"], "medium");
   });
 });

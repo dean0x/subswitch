@@ -86,12 +86,8 @@
         "messages-sse"
       ],
       "evidenceClass": "live-observed",
-      "reports": [
-        "native-codex-live-ws-2026-10-11.json",
-        "native-codex-live-http-2026-10-11.json"
-      ],
       "triggerClass": "HTTP gate injects synthetic WebSocket 426; WS gate has no injected failure",
-      "observationNote": "HTTP report is a prior successful observation. The latest review HTTP run failed its same-child follow-up; see native-codex-http-review-failure-2026-10-11.json. Current WebSocket review run passed."
+      "observationNote": "HTTP report is a prior successful observation. The latest review HTTP run failed its same-child follow-up. Current WebSocket review run passed."
     },
     {
       "assertion": "GPT-6 Sol supports Responses and the configured high effort",
@@ -129,7 +125,7 @@
         "https://github.com/dean0x/subswitch"
       ],
       "date": "2026-10-11",
-      "sourceVersion": "Codex CLI0.162.1; individual reports retain their harness SHA256; current native-codex.ts SHA256 a95296e139df11e27528d8291d51dbe5141f97ab7ea8ac4dfd4eca960e945c5e",
+      "sourceVersion": "Codex CLI0.162.1; individual reports retain their harness SHA256; control harness SHA256 a95296e139df11e27528d8291d51dbe5141f97ab7ea8ac4dfd4eca960e945c5e",
       "product": "native-codex-control",
       "region": "loopback",
       "credentialKind": "fabricated-api-key",
@@ -140,12 +136,6 @@
       "evidenceClass": "native-observed",
       "upstreamClass": "synthetic",
       "providerCompatibilityVerified": false,
-      "reports": [
-        "native-codex-ws-explicit-synthetic-2026-10-11.json",
-        "native-codex-http-explicit-synthetic-2026-10-11.json",
-        "native-codex-ws-scoped-synthetic-2026-10-11.json",
-        "native-codex-http-scoped-synthetic-2026-10-11.json"
-      ],
       "transportLimitation": {
         "triggerClass": "synthetic upstream 426 before inference",
         "lazyUpgradeRejections": 14,
@@ -167,7 +157,7 @@
         "https://github.com/dean0x/subswitch"
       ],
       "date": "2026-10-11",
-      "sourceVersion": "Codex CLI0.162.1; native-production.ts SHA256 e839c88c5c415809183129cd97f7bd875598bbc6424510d97917e8c0da8e8db2",
+      "sourceVersion": "Codex CLI0.162.1; production harness SHA256 e839c88c5c415809183129cd97f7bd875598bbc6424510d97917e8c0da8e8db2",
       "product": [
         "chatgpt-codex",
         "claude-code"
@@ -179,14 +169,9 @@
         "messages-sse"
       ],
       "evidenceClass": "live-observed",
-      "report": "native-codex-http-review-failure-2026-10-11.json",
       "passed": false,
       "triggerClass": "synthetic upstream426 before real provider inference",
       "result": "three review runs fail same-child follow-up; safely translated native history for this instruction-bearing update remains unsupported",
-      "diagnosticReports": [
-        "native-codex-http-review-observed-failure-2026-10-11.json",
-        "native-codex-http-review-source-observed-failure-2026-10-11.json"
-      ],
       "observedBoundary": {
         "role": "developer",
         "index": 12,
@@ -205,7 +190,7 @@
       "sourceSha256": {
         "src/limit-observation.ts": "dbf14713a0ab37ac60a317dbed66e4a44ea2654adc6d0fb3f0dd9a16320ed8d2",
         "src/limit-http-observer.ts": "16edfdc1e6c9d6a0dbfb8bbb1f8de947fffdba07615862857d58921df72459a9",
-        "src/limit-websocket-observer.ts": "88a455f166f164603e22150bb2d9e83ae0ac5e250cc34075cbdaa1ae783c63b2",
+        "native WebSocket limit observer": "88a455f166f164603e22150bb2d9e83ae0ac5e250cc34075cbdaa1ae783c63b2",
         "src/limit-recorder.ts": "71de09ce294c82fab5a1d12fc8a6008e43d87bb3ca77d4b197eb02ea88b0a4d8"
       },
       "product": [
@@ -344,16 +329,12 @@
           "test/unit/wave1-quota-review.test.ts",
           "test/integration/wave1-action-review.test.ts",
           "test/integration/wave1-continuation-review.test.ts",
-          "test/integration/wave1-ws-review.test.ts",
           "test/integration/wave1-native-lifecycle-review.test.ts",
-          "test/unit/action-store-review.test.ts",
-          "test/unit/native-history-observer.test.ts"
+          "test/unit/action-store-review.test.ts"
         ],
         "fixtureClass": "synthetic; native and live-provider observations recorded separately",
         "refusalTranslation": "Late Claude refusal maps to a relay-synthesized Responses incomplete/content_filter terminal; this is not vendor semantic equivalence.",
         "diagnosticObserver": {
-          "source": "e2e/gates/native-history-observer.ts",
-          "test": "test/unit/native-history-observer.test.ts",
           "rawAndDecodedBodyCapBytes": 4194304,
           "requestCap": 32,
           "itemCap": 512,

@@ -1,5 +1,4 @@
 import { createSseParser } from "../../src/codex-response.js";
-import { namespaceRequest } from "./namespace-adapter.js";
 import { claudeToolRequest, openaiSchemaRequest, openaiArgumentsRequest, openaiMarkerRequest, openaiNativeArgumentsRequest, openaiSchemaFieldRequest, TASK } from "./contracts.js";
 
 export type GateProvider = "openai" | "claude";
@@ -33,7 +32,7 @@ export interface ProbeOptions {
   readonly headers: Readonly<Record<string, string>>;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
-  readonly contract?: "native-history" | "native-arguments" | "schema-fields" | "namespace-control";
+  readonly contract?: "native-history" | "native-arguments" | "schema-fields";
 }
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -212,29 +211,6 @@ async function probeClaude(options: ProbeOptions): Promise<GateResult[]> {
 async function probeOpenai(options: ProbeOptions): Promise<GateResult[]> {
   const control = await call(options, "openai_native_schema_control", openaiSchemaRequest(options.model, false));
   if (!control.body) return [control.result];
-  if (options.contract === "namespace-control") {
-    // A diagnostic control, not production namespace rewriting. This distinguishes
-    // general schema support from the backend's reserved collaboration contract.
-    const request = openaiSchemaRequest(options.model);
-    request.input[0]!.tools![0]!.name = "subswitch_collaboration";
-    const schema = await call(options, "openai_ordinary_namespace_schema", request);
-    if (!schema.body) return [control.result, schema.result];
-    request.input[1] = { type: "message", role: "user", content: [{ type: "input_text", text:
-      `Call subswitch_collaboration.spawn_agent once with task_name probe, model claude-sonnet-5, fork_turns none, and message exactly ${JSON.stringify(TASK)}.` }] };
-    const generated = await call(options, "openai_ordinary_namespace_arguments", request);
-    if (!generated.body) return [control.result, schema.result, generated.result];
-    const calls = (generated.body["output"] as unknown[]).map(object).filter((item) => item?.["type"] === "function_call");
-    let plaintext = false;
-    try {
-      const tool = calls[0];
-      const args = object(JSON.parse(String(tool?.["arguments"])));
-      plaintext = calls.length === 1 && tool?.["namespace"] === "subswitch_collaboration" && tool["name"] === "spawn_agent" &&
-        args?.["message"] === TASK && args["model"] === "claude-sonnet-5";
-    } catch { /* Never relabel or decrypt opaque payloads. */ }
-    if (!plaintext) return [control.result, schema.result, failedContract(generated.result, "plaintext_arguments_not_observed")];
-    const history = await call(options, "openai_ordinary_namespace_history", namespaceRequest(openaiMarkerRequest(options.model, false)));
-    return [control.result, schema.result, generated.result, history.result];
-  }
   if (options.contract === "schema-fields") {
     const results = [control.result];
     for (const name of ["spawn_agent", "send_message", "followup_task"] as const) {

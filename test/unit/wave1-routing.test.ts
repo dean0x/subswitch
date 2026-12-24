@@ -44,8 +44,11 @@ const api: AccessProfile = {
   account: "two",
   credential: nativeCredential("codex", "synthetic-api"),
 };
+const messagesBody = {
+  model: "work", max_tokens: 128, messages: [{ role: "user", content: "synthetic" }],
+};
 const policy: RoutePolicy = {
-  clients: ["codex", "claude-code"],
+  clients: ["claude-code"],
   primary: { profile: "code", model: "gpt-6-sol", effort: "high" },
   fallbacks: [{ profile: "api", model: "gpt-6-sol", effort: "high" }],
   affinity: "native-or-explicit",
@@ -72,11 +75,12 @@ const result = (id: string, output: Item[] = []) => [
     type: "response.created",
     response: { id, status: "in_progress", output: [] },
   },
-  ...output.map((item) => ({
-    type: "response.output_item.done",
-    item,
-    output_index: 0,
-  })),
+  ...output.flatMap((item, index) => [
+    { type: "response.output_item.added", item, output_index: index },
+    ...(item.type === "message" ? [{ type: "response.output_text.delta",
+      output_index: index, delta: (item.content as Item[])[0]?.text }] : []),
+    { type: "response.output_item.done", item, output_index: index },
+  ]),
   { type: "response.completed", response: { id, status: "completed", output } },
 ];
 const text = (value: string): Item => ({
@@ -96,7 +100,6 @@ const full = (
         configVersion: 2,
         accessProfiles,
         routes,
-        codexIngress: { enabled: true },
       }),
   });
   if (!loaded.ok) throw new Error(loaded.error.message);
@@ -214,7 +217,7 @@ describe("Wave 1 configuration and failures (synthetic)", () => {
   });
 });
 describe("commitment, cancellation and ownership (synthetic)", () => {
-  it("falls back on a recognized first-event error without exposing the abandoned response ID", async () => {
+  it("falls back on a recognized first-event error and exposes only the selected reply", async () => {
     let attempts = 0;
     const router = new SharedRouting(
       full(),
@@ -228,24 +231,27 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
               error: {
                 status: 429,
                 code: "insufficient_quota",
+                message: "abandoned",
               },
             },
           ]);
-        return response(result("foreign-upstream-id", [text("ready")]));
+        return response(result("fallback", [text("ready")]));
       });
-    const a = router.actions.create("codex", "thread");
+    const a = router.actions.create("claude-code", "thread");
     const events = await collect(
       router.events(
-        { model: "work", stream: true },
-        "codex",
+        { ...messagesBody, stream: true },
+        "claude-code",
         "work",
         new AbortController().signal,
-        router.actions.context(a.id, "codex"),
+        router.actions.context(a.id, "claude-code"),
       ),
     );
     assert.equal(attempts, 2);
-    assert.equal(events.filter((e) => e.type === "response.created").length, 1);
-    assert.doesNotMatch(JSON.stringify(events), /foreign-upstream-id/);
+    assert.equal(events.filter((e) => e.type === "message_start").length, 1);
+    assert.deepEqual(events.filter(e => e.type === "message_start").map(e => (e.message as Item).id), ["fallback"]);
+    assert.doesNotMatch(JSON.stringify(events), /abandoned/);
+
     router.close();
   });
   it("holds a non-streaming attempt through completion and may replace its pre-output quota failure", async () => {
@@ -271,18 +277,18 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
           ]);
         return response(result("fallback", [text("ready")]));
       });
-    const a = router.actions.create("codex", "thread");
+    const a = router.actions.create("claude-code", "thread");
     const events = await collect(
       router.events(
-        { model: "work", stream: false },
-        "codex",
+        { ...messagesBody, stream: false },
+        "claude-code",
         "work",
         new AbortController().signal,
-        router.actions.context(a.id, "codex"),
+        router.actions.context(a.id, "claude-code"),
       ),
     );
     assert.equal(attempts, 2);
-    assert.equal(events.filter((e) => e.type === "response.created").length, 1);
+    assert.equal(events.filter((e) => e.type === "message_start").length, 1);
     assert.doesNotMatch(JSON.stringify(events), /abandoned/);
     router.close();
   });
@@ -308,15 +314,15 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
       if (status === 401)
         t.mock.method(router.attempts.auth, "refresh", () =>
           Promise.reject(new RoutingError("profile_auth_unavailable", 503)));
-      const a = router.actions.create("codex", "thread");
+      const a = router.actions.create("claude-code", "thread");
       await assert.rejects(
         collect(
           router.events(
-            { model: "work" },
-            "codex",
+            messagesBody,
+            "claude-code",
             "work",
             new AbortController().signal,
-            router.actions.context(a.id, "codex"),
+            router.actions.context(a.id, "claude-code"),
           ),
         ),
         (error: unknown) => status === 401
@@ -358,14 +364,14 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
           ),
         );
       });
-    const action = router.actions.create("codex", "thread");
+    const action = router.actions.create("claude-code", "thread");
     const pending = collect(
       router.events(
-        { model: "work" },
-        "codex",
+        messagesBody,
+        "claude-code",
         "work",
         new AbortController().signal,
-        router.actions.context(action.id, "codex"),
+        router.actions.context(action.id, "claude-code"),
       ),
     );
     await fetchStarted;
@@ -388,15 +394,15 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
         controller.abort();
         throw new Error("synthetic_disconnect");
       });
-    const a = router.actions.create("codex", "thread");
+    const a = router.actions.create("claude-code", "thread");
     await assert.rejects(
       collect(
         router.events(
-          { model: "work" },
-          "codex",
+          messagesBody,
+          "claude-code",
           "work",
           controller.signal,
-          router.actions.context(a.id, "codex"),
+          router.actions.context(a.id, "claude-code"),
         ),
       ),
       (error: unknown) =>
@@ -423,10 +429,10 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
       now = 62000;
       assert.equal(router.quota.readiness(scope), "eligible-for-retry");
       const events = router.events(
-        { model: "work", stream: true }, "codex", "work",
+        { ...messagesBody, stream: true }, "claude-code", "work",
         new AbortController().signal,
       );
-      assert.equal((await events.next()).value?.["type"], "response.created");
+      assert.equal((await events.next()).value?.["type"], "message_start");
       assert.equal(router.quota.readiness(scope), "probing");
       await events.return(undefined);
       assert.equal(router.quota.readiness(scope), "eligible-for-retry");
@@ -464,11 +470,11 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
         }
         return response(result("synthetic", [text("fallback")]));
       });
-    const action = router.actions.create("codex", "thread");
-    const context = router.actions.context(action.id, "codex");
+    const action = router.actions.create("claude-code", "thread");
+    const context = router.actions.context(action.id, "claude-code");
     const run = (signal: AbortSignal) => collect(
       router.events(
-        { model: "work", stream: true }, "codex", "work", signal, context,
+        { ...messagesBody, stream: true }, "claude-code", "work", signal, context,
       ),
     );
     const pending: Promise<Item[]>[] = [];
@@ -516,16 +522,16 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
             headers: { "content-type": "text/event-stream" },
           });
         });
-      const a = router.actions.create("codex", "thread");
+      const a = router.actions.create("claude-code", "thread");
       let events = 0;
       await assert.rejects(
         (async () => {
           for await (const _ of router.events(
-            { model: "work" },
-            "codex",
+            messagesBody,
+            "claude-code",
             "work",
             new AbortController().signal,
-            router.actions.context(a.id, "codex"),
+            router.actions.context(a.id, "claude-code"),
           ))
             events++;
         })(),
@@ -557,16 +563,16 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
         new Response(stream, {
           headers: { "content-type": "text/event-stream" },
         }));
-    const a = router.actions.create("codex", "thread"),
+    const a = router.actions.create("claude-code", "thread"),
       iterator = router.events(
-        { model: "work", stream: true },
-        "codex",
+        { ...messagesBody, stream: true },
+        "claude-code",
         "work",
         new AbortController().signal,
-        router.actions.context(a.id, "codex"),
+        router.actions.context(a.id, "claude-code"),
       );
     const first = await iterator.next();
-    assert.equal(first.value?.type, "response.created");
+    assert.equal(first.value?.type, "message_start");
     source.enqueue(
       encoder.encode(
         'data: {"type":"response.completed","response":{"id":"same","status":"completed","output":[]}}\n\n',
@@ -595,7 +601,8 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
             type: "response.created",
             response: { id: "same", status: "in_progress", output: [] },
           },
-          { type: "response.output_item.done", item: tool },
+          { type: "response.output_item.added", item: tool, output_index: 0 },
+          { type: "response.output_item.done", item: tool, output_index: 0 },
           {
             type: "response.incomplete",
             response: {
@@ -606,16 +613,16 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
             },
           },
         ]));
-    const a = router.actions.create("codex", "thread"),
+    const a = router.actions.create("claude-code", "thread"),
       seen: Item[] = [];
     await assert.rejects(
       (async () => {
         for await (const e of router.events(
-          { model: "work", stream: true },
-          "codex",
+          { ...messagesBody, stream: true },
+          "claude-code",
           "work",
           new AbortController().signal,
-          router.actions.context(a.id, "codex"),
+          router.actions.context(a.id, "claude-code"),
         ))
           seen.push(e);
       })(),
@@ -625,7 +632,7 @@ describe("commitment, cancellation and ownership (synthetic)", () => {
         error.status === 502,
     );
     assert.equal(
-      seen.filter((e) => e.type === "response.output_item.done").length,
+      seen.filter((e) => e.type === "content_block_stop").length,
       0,
     );
     router.close();
@@ -715,15 +722,15 @@ describe("metadata and action admission (synthetic)", () => {
   });
   it("closes admission while existing requests settle and cancels only its own action", () => {
     const store = new ActionStore(),
-      first = store.create("codex", "thread"),
-      second = store.create("codex", "thread");
+      first = store.create("claude-code", "thread"),
+      second = store.create("claude-code", "thread");
     const a = new AbortController(),
       b = new AbortController();
-    const finishA = store.admit(store.context(first.id, "codex"), a),
-      finishB = store.admit(store.context(second.id, "codex"), b);
+    const finishA = store.admit(store.context(first.id, "claude-code"), a),
+      finishB = store.admit(store.context(second.id, "claude-code"), b);
     store.complete(first.id);
     assert.throws(
-      () => store.context(first.id, "codex"),
+      () => store.context(first.id, "claude-code"),
       /action_admission_closed/,
     );
     store.cancel(second.id);
@@ -731,7 +738,7 @@ describe("metadata and action admission (synthetic)", () => {
     assert.equal(a.signal.aborted, false);
     finishA();
     finishB();
-    assert.throws(() => store.context(first.id, "codex"), /action_state_lost/);
+    assert.throws(() => store.context(first.id, "claude-code"), /action_state_lost/);
   });
 });
 describe("quota recovery and action affinity (synthetic)", () => {
@@ -779,11 +786,11 @@ describe("quota recovery and action affinity (synthetic)", () => {
           access_token: token, account_id: "synthetic", refresh_token: "",
         },
       }), { mode: 0o600 });
-      const action = router.actions.create("codex", "thread");
-      const context = router.actions.context(action.id, "codex");
+      const action = router.actions.create("claude-code", "thread");
+      const context = router.actions.context(action.id, "claude-code");
       const run = (activeContext = context) => collect(
         router.events(
-          { model: "work", stream: true }, "codex", "work",
+          { ...messagesBody, stream: true }, "claude-code", "work",
           new AbortController().signal, activeContext,
         ),
       );
@@ -791,12 +798,12 @@ describe("quota recovery and action affinity (synthetic)", () => {
       assert.equal(router.actions.affinity(context, "work").chainIndex, 1);
       await rm(authFile);
       const resumed = await run();
-      assert.equal(resumed.at(-1)?.type, "response.completed");
+      assert.equal(resumed.at(-1)?.type, "message_stop");
       assert.equal(calls.length, 3);
       assert.ok(calls.slice(1).every(account => account === "synthetic-api"));
-      const unpinned = router.actions.create("codex", "thread");
+      const unpinned = router.actions.create("claude-code", "thread");
       await assert.rejects(
-        run(router.actions.context(unpinned.id, "codex")),
+        run(router.actions.context(unpinned.id, "claude-code")),
         /profile_credentials_missing/,
       );
       assert.equal(calls.length, 3);
@@ -845,11 +852,11 @@ describe("quota recovery and action affinity (synthetic)", () => {
       },
     );
     try {
-      const action = router.actions.create("codex", "thread");
-      const context = router.actions.context(action.id, "codex");
+      const action = router.actions.create("claude-code", "thread");
+      const context = router.actions.context(action.id, "claude-code");
       const run = (activeContext = context) => collect(
         router.events(
-          { model: "work", stream: true }, "codex", "work",
+          { ...messagesBody, stream: true }, "claude-code", "work",
           new AbortController().signal, activeContext,
         ),
       );
@@ -858,8 +865,8 @@ describe("quota recovery and action affinity (synthetic)", () => {
       await rm(pinned.authFile);
       await assert.rejects(run(), /profile_credentials_missing/);
       assert.deepEqual(calls, ["Bearer synthetic-code", "Bearer synthetic-pinned"]);
-      const next = router.actions.create("codex", "thread");
-      await run(router.actions.context(next.id, "codex"));
+      const next = router.actions.create("claude-code", "thread");
+      await run(router.actions.context(next.id, "claude-code"));
       assert.equal(calls.at(-1), "Bearer synthetic-last");
     } finally {
       router.close();
@@ -977,40 +984,36 @@ describe("quota recovery and action affinity (synthetic)", () => {
       noopLogger,
       { now: () => now, monotonic: () => now, random: () => 0.5 },
       fetchImpl);
-    const a = router.actions.create("codex", "thread");
-    const ac = router.actions.context(a.id, "codex");
+    const a = router.actions.create("claude-code", "thread");
+    const ac = router.actions.context(a.id, "claude-code");
     const initial = {
       model: "work",
       stream: true,
-      input: [{ role: "user", content: "Read once." }],
+      max_tokens: 128,
+      tools: [{ name: "read", input_schema: { type: "object", properties: {} } }],
+      messages: [{ role: "user", content: "Read once." }],
     };
     const aEvents = await collect(
-      router.events(initial, "codex", "work", new AbortController().signal, ac),
+      router.events(initial, "claude-code", "work", new AbortController().signal, ac),
     );
-    const aResponse = aEvents.at(-1)?.response as Item;
-    assert.match(String(aResponse.id), /^resp_subswitch_route_/);
+    const call = aEvents.find(event => event.type === "content_block_start")?.content_block;
+    assert.deepEqual(call, { type: "tool_use", id: "read-once", name: "read", input: {} });
     assert.equal(router.actions.affinity(ac, "work").chainIndex, 1);
     now += 61000;
-    const b = router.actions.create("codex", "thread");
-    const bc = router.actions.context(b.id, "codex");
+    const b = router.actions.create("claude-code", "thread");
+    const bc = router.actions.context(b.id, "claude-code");
     await collect(
-      router.events(initial, "codex", "work", new AbortController().signal, bc),
+      router.events(initial, "claude-code", "work", new AbortController().signal, bc),
     );
     const resumed = await collect(
       router.events(
         {
-          model: "work",
-          stream: true,
-          previous_response_id: aResponse.id,
-          input: [
-            {
-              type: "function_call_output",
-              call_id: "read-once",
-              output: "unpredictable-read-result",
-            },
-          ],
+          ...initial,
+          messages: [...initial.messages, { role: "assistant", content: [call] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "read-once",
+              content: "unpredictable-read-result" }] }],
         },
-        "codex",
+        "claude-code",
         "work",
         new AbortController().signal,
         ac,
@@ -1020,50 +1023,24 @@ describe("quota recovery and action affinity (synthetic)", () => {
     assert.equal(calls[2]!.account, "synthetic-code");
     assert.equal(calls[3]!.account, "synthetic-api");
     assert.equal(calls[3]!.body.previous_response_id, undefined);
-    assert.equal(
-      (calls[3]!.body.input as Item[]).filter((i) => i.type === "function_call")
-        .length,
-      1,
-    );
-    assert.equal(
-      ((resumed.at(-1)?.response as Item).output as Item[])[0]?.type,
-      "message",
-    );
+    const input = calls[3]!.body.input as Item[];
+    assert.deepEqual(input.filter(item => item.type === "function_call" || item.type === "function_call_output"), [
+      { type: "function_call", call_id: "read-once", name: "read", arguments: "{}" },
+      { type: "function_call_output", call_id: "read-once", output: "unpredictable-read-result" },
+    ]);
+    const delta = resumed.find(event => event.type === "content_block_delta")?.delta;
+    assert.deepEqual(delta, { type: "text_delta", text: "fallback-A-completed" });
     router.close();
   });
-  it("requires action identity, while warmup consumes no credential or quota", async () => {
-    let calls = 0;
-    const router = new SharedRouting(
-      full(),
-      noopLogger,
-      undefined,
-      async () => {
-        calls++;
-        throw new Error();
-      });
-    const warmup = await collect(
-      router.events(
-        { model: "work", generate: false },
-        "codex",
-        "work",
-        new AbortController().signal,
-      ),
-    );
-    assert.equal(warmup.length, 2);
-    assert.equal(calls, 0);
-    await assert.rejects(
-      collect(
-        router.events(
-          { model: "work" },
-          "codex",
-          "work",
-          new AbortController().signal,
-        ),
-      ),
-      /profile_credentials_missing|action_identity_required/,
-    );
-    router.close();
+  it("requires action identity before a route with fallback can start", async t => {
+    const fetchImpl = t.mock.fn<typeof fetch>(() => assert.fail("unexpected dispatch"));
+    const router = new SharedRouting(full(), noopLogger, undefined, fetchImpl);
+    t.after(() => router.close());
+    await assert.rejects(collect(router.events(messagesBody, "claude-code", "work", new AbortController().signal)),
+      { code: "action_identity_required", status: 409 });
+    assert.equal(fetchImpl.mock.callCount(), 0);
   });
+
   it("stops on a committed quota failure and never starts another attempt", async () => {
     let attempts = 0;
     const router = new SharedRouting(
@@ -1086,19 +1063,48 @@ describe("quota recovery and action affinity (synthetic)", () => {
           },
         ]);
       });
-    const a = router.actions.create("codex", "thread");
+    const a = router.actions.create("claude-code", "thread");
     await assert.rejects(
       collect(
         router.events(
-          { model: "work", stream: true },
-          "codex",
+          { ...messagesBody, stream: true },
+          "claude-code",
           "work",
           new AbortController().signal,
-          router.actions.context(a.id, "codex"),
+          router.actions.context(a.id, "claude-code"),
         ),
       ),
       /quota/,
     );
+    assert.equal(attempts, 1);
+    router.close();
+  });
+  it("delivers text that arrives together with the failure, then stops", async () => {
+    let attempts = 0;
+    const router = new SharedRouting(full(), noopLogger, undefined, async () => {
+      attempts++;
+      return response([
+        { type: "response.created", response: { id: "x", status: "in_progress", output: [] } },
+        { type: "response.output_item.added", item: text(""), output_index: 0 },
+        { type: "response.output_text.delta", output_index: 0, delta: "first " },
+        { type: "response.output_text.delta", output_index: 0, delta: "second" },
+        { type: "error", error: { status: 429, code: "insufficient_quota" } },
+      ]);
+    });
+    const a = router.actions.create("claude-code", "thread");
+    const seen: Item[] = [];
+    await assert.rejects(
+      (async () => {
+        for await (const event of router.events(
+          { ...messagesBody, stream: true }, "claude-code", "work",
+          new AbortController().signal, router.actions.context(a.id, "claude-code"),
+        )) seen.push(event);
+      })(),
+      /quota/,
+    );
+    assert.deepEqual(seen.map(event => event.type),
+      ["message_start", "content_block_start", "content_block_delta", "content_block_delta"]);
+    assert.deepEqual(seen.slice(2).map(event => (event.delta as Item).text), ["first ", "second"]);
     assert.equal(attempts, 1);
     router.close();
   });

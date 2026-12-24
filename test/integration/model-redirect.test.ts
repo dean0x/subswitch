@@ -62,7 +62,6 @@ const fixture = async (t: TestContext, options: {
       together: { baseUrl: `${together.url}/v1` },
       ...(options.ollamaOff ? { ollama: { enabled: false } } : {}),
     },
-    codexIngress: { enabled: true, apiBaseUrl: `${codex.url}/v1`, subscriptionBaseUrl: `${codex.url}/backend-api/codex` },
     limits: { maxBufferedBodyBytes: options.window },
   }, {
     logger: options.logger ?? createConsoleLogger("info", line => logs.push(line)),
@@ -100,7 +99,6 @@ it("shows the redirect rule in the serve banner", async (t) => {
     config: {
       anthropic: { baseUrl: "http://127.0.0.1:9" },
       providers: { codex: { baseUrl: "http://127.0.0.1:9/backend-api/codex" } },
-      codexIngress: { enabled: false },
       modelRedirects: redirects,
     },
     env: { NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
@@ -251,19 +249,22 @@ for (const enabled of [true, false]) {
   });
 }
 
-it("leaves Codex ingress bytes and logs unchanged for a redirect source", async (t) => {
+it("refuses the old path without dispatching a redirect", async (t) => {
   const { post, anthropic, codex, logs } = await fixture(t);
   const data = `{ "model": "${SOURCE}", "input": "untouched" }`;
   const response = await post(data, "/codex/v1/responses");
-  assert.equal(response.status, 200);
-  assert.equal(await response.text(), data);
-  assert.deepEqual(codex.requests.map(call => call.url), ["/v1/responses"]);
-  assert.equal(codex.requests[0]?.body.toString(), data);
+  assert.equal(response.status, 400);
+  assert.match(await response.text(), /subswitch_codex_client_removed/);
+  assert.equal(codex.connectionCount, 0);
   assert.equal(anthropic.requests.length, 0);
   const complete = logs.filter(line => line.includes("event=request_complete"));
   assert.equal(complete.length, 1);
-  assert.ok(complete[0]?.includes("route=codex_ingress:api:passthrough "));
+  assert.ok(complete[0]?.includes("route=codex_removed "));
   assert.ok(!complete[0]?.includes(" redirect="));
+  const control = await post();
+  assert.equal(control.status, 200);
+  await control.text();
+  assert.equal(codex.requests.length, 1);
 });
 
 it("sends a metered redirect with the target key and no client credentials", async (t) => {

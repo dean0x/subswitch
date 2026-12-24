@@ -189,16 +189,6 @@ const HealthWithoutRedirectsSchema = z.strictObject({
     keySource: z.literal("env").nullable().optional(),
     state: z.enum(["removed", "on", "off"]).optional(),
   })).optional(),
-  codexIngress: z.strictObject({
-    schemaVersion: z.literal(1),
-    enabled: z.boolean(),
-    mode: z.enum(["model-routing", "passthrough"]),
-    translationAvailable: z.boolean(),
-    credentials: z.literal("client"),
-    transports: z.array(z.enum(["http", "websocket"])),
-    subscriptionAuth: z.literal("native-store").optional(),
-    claudeModelCount: z.number().int().nonnegative().optional(),
-  }).optional(),
 }).refine(({ pid, nonce }) => (pid === undefined) === (nonce === undefined));
 
 it("reports the accepted Ollama gate and only the selected snapshot without a network call", async t => {
@@ -277,6 +267,14 @@ it("adds the relay pid and nonce without changing the other health bytes", async
   const body = await plain.text();
   assert.doesNotMatch(body, /"(?:pid|nonce)":/);
   assert.equal(await identified.text(), `${body.slice(0, -1)},"pid":${identity.pid},"nonce":"${identity.nonce}"}`);
+});
+
+it("omits the old ingress field even with an enabled legacy setting", async t => {
+  const relay = await startSubswitch({ codexIngress: { enabled: true }, providers: { ollama: { enabled: false } } });
+  t.after(relay.close);
+  const response = await fetch(`${relay.url}/__subswitch/health`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(response.status, 200);
+  HealthWithoutRedirectsSchema.parse(await response.json());
 });
 
 it("reports handover and inFlight without a redirect summary when no rules exist", async (t) => {

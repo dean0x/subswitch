@@ -169,7 +169,6 @@ const LIVE_FACTORY_DEFINITION =
 /** The files that may load node:child_process, each with its reason. */
 const CHILD_PROCESS_FILES: ReadonlyMap<string, string> = new Map([
   ["server.ts", "the live deps factories build the program runners"],
-  ["claude-auth.ts", "the Claude client-ingress store runs the macOS Keychain tool"],
   ["run-action.ts", "run-action starts the client command that the user names"],
   ["relay-exec.ts", "starts the detached relay and runs launchctl"],
 ]);
@@ -193,18 +192,18 @@ const liveFactoryViolations = (file: string, source: string): string[] => {
 // ---------------------------------------------------------------------------
 // G3 — only the CLI-child helper and this guard can name the CLI entry file in test/
 //
-// SOURCE-TEXT GUARD: this check matches literal file names. It does not detect
-// computed file names or starts through the package bin.
+// SOURCE-TEXT GUARD: this check matches literal command and entry file names.
+// It does not detect commands or file names that a test computes.
 // ---------------------------------------------------------------------------
 
 const TEST_DIR = join(SRC_DIR, "../test");
 const CLI_CHILD_HELPER = "helpers/cli-child.ts";
 const CLI_ENTRY_NAMED_BY: ReadonlySet<string> = new Set([CLI_CHILD_HELPER, "unit/source-text-guards.test.ts"]);
-const CLI_ENTRY_FILE = /\bcli\.[cm]?[jt]s\b/;
+const CLI_ENTRY_FILE = /\bcli\.[cm]?[jt]s\b|\bnode_modules\/\.bin\/subswitch\b/;
 
 describe("source-text guards: CLI child processes", () => {
   it("G3: only the helper and this guard name the CLI entry file in test/", () => {
-    const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: TEST_DIR });
+    const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,sh}", { cwd: TEST_DIR });
     assert.ok([...CLI_ENTRY_NAMED_BY, "integration/cli.test.ts"].every((file) => files.includes(file)),
       "The test file list must include the helper, the guard and the CLI tests");
     assert.match(readFileSync(join(TEST_DIR, CLI_CHILD_HELPER), "utf8"), CLI_ENTRY_FILE);
@@ -224,6 +223,7 @@ describe("source-text guards: CLI child processes", () => {
       'resolve("src/cli.js")',
       'join(root, "src",\n  "cli.ts")',
       'join(srcDir, "cli.ts")',
+      'node_modules/.bin/subswitch serve',
     ];
     assert.deepEqual(paths.filter((text) => !CLI_ENTRY_FILE.test(text)), [], "The pattern must catch each CLI path");
     assert.doesNotMatch('import { cliChildCommand } from "../helpers/cli-child.js";', CLI_ENTRY_FILE);
@@ -336,7 +336,7 @@ it("TP-32: reserves construction of fake Z.ai deps for tests", () => {
   const srcFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
   const e2eDir = join(SRC_DIR, "../e2e");
   const e2eFiles = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: e2eDir });
-  assert.ok(srcFiles.includes("server.ts") && e2eFiles.includes("gates/native-reverse.ts"));
+  assert.ok(srcFiles.includes("server.ts") && e2eFiles.includes("gates/zai-live-check.ts"));
   const fakeLiteral = /["'`]fake["'`]/;
   for (const file of srcFiles) {
     if (file !== "server.ts") assert.doesNotMatch(readSrc(file), fakeLiteral, `src/${file}`);
@@ -937,17 +937,38 @@ const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROP
 const CLIENT_VARIABLE_SET = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)["'`]?\]?\s*(?::|=(?!=))/;
 const readRepo = (name: string): string => readFileSync(join(REPO_DIR, name), "utf8");
 
-it("the package smoke script isolates both serve calls and checks normal exit", () => {
+it("only the report and run-action gates name the CLI entry outside the test helpers", () => {
+  const e2e = join(REPO_DIR, "e2e");
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: e2e });
+  const uses = files.flatMap(file => Array.from(readFileSync(join(e2e, file), "utf8").matchAll(new RegExp(CLI_ENTRY_FILE.source, "g")), () => file));
+  assert.deepEqual(uses.sort(), ["gates/kimi-live-check.ts", "gates/ollama-live-check.ts"]);
+});
+
+it("the smoke script is the only shell script that starts the packaged relay", () => {
+  const files = globSync("{test,e2e,scripts}/**/*.sh", { cwd: REPO_DIR });
+  assert.ok(files.includes("scripts/smoke-tarball.sh"));
+  for (const file of files) {
+    if (file === "scripts/smoke-tarball.sh") continue;
+    assert.doesNotMatch(readRepo(file), /(?:^|[\s/])subswitch\s+(?:serve|restart|service)\b/m, file);
+    assert.doesNotMatch(readRepo(file), CLI_ENTRY_FILE, file);
+  }
+});
+
+it("the package smoke script isolates each serve and checks repair and normal exit", () => {
   const script = readRepo("scripts/smoke-tarball.sh");
   const serves = script.replaceAll("\\\n", "").split("\n")
     .filter((line) => line.endsWith("node_modules/.bin/subswitch serve &"));
   assert.equal(serves.length, 2);
   for (const line of serves) {
-    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}(?:\/[^" ]+)?" /);
+    assert.match(line, /(?:^| )CODEX_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
     assert.match(line, /(?:^| )XDG_CACHE_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+    assert.match(line, /(?:^| )SUBSWITCH_CONFIG="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
   }
   assert.match(script, /^set -euo pipefail$/m);
-  assert.match(script, /^kill "\$\{SERVE_PID\}"\nwait "\$\{SERVE_PID\}"$/m);
+  assert.match(script, /local pid="\$\{SERVE_PID\}"[\s\S]*?kill "\$\{pid\}"[\s\S]*?wait "\$\{pid\}"/);
+  assert.match(script, /umask 077[\s\S]*?openai_base_url[\s\S]*?native-codex\/config\.toml/);
+  assert.match(script, /wait_for_health\n[\s\S]*?subswitch-backup-1[\s\S]*?readFileSync\(copy,[\s\S]*?\/codex\/v1\/responses[\s\S]*?subswitch_codex_client_removed[\s\S]*?\nstop_serve/);
 });
 
 const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
