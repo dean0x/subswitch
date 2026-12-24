@@ -13,6 +13,8 @@ export const HOST_KEY = "fixture-key-0123456789";
 export const MODEL = { id: "grok-4.7", params: [{ id: "fast", value: "false" }] };
 export const READ_TOOL = { name: "read", description: "Read a file", inputSchema: { type: "object" } };
 const WAIT_MS = 2_000;
+/** The host stops itself 2.5 s after a reason to stop. */
+const EXIT_MS = 4_000;
 
 type Kind = CursorHostToParent["kind"];
 type Message<K extends Kind> = Extract<CursorHostToParent, { kind: K }>;
@@ -71,9 +73,16 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
     reader.push(chunk, (message) => { messages.push(message); });
     wake();
   });
-  const exit = new Promise<number | null>((resolve) => {
+  const closed = new Promise<number | null>((resolve) => {
     child.once("close", (code) => { exited = true; wake(); resolve(code); });
   });
+
+  /** Wait for the end of the host. A host that goes on gives a short text. */
+  const waitForExit = async (): Promise<number | null | "still running"> => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<"still running">((resolve) => { timer = setTimeout(() => resolve("still running"), EXIT_MS); });
+    return Promise.race([closed, late]).finally(() => clearTimeout(timer));
+  };
 
   /** Wait for the first message that fits. A wrong end of the wait gives a short text. */
   const find = async (label: string, fits: (message: CursorHostToParent) => boolean): Promise<CursorHostToParent> => {
@@ -102,8 +111,14 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
     return message.operationId;
   };
   const send = (command: HostCommand): number => write({ generation: 1, operationId: ++operationId, ...command });
-  const wait = async <K extends Kind>(operation: number, ...kinds: readonly K[]): Promise<Message<K>> =>
-    await find(kinds.join(" or "), (message) => message.operationId === operation && kinds.some((kind) => kind === message.kind)) as Message<K>;
+  /** Wait for an answer to an operation. A fault that the test does not expect ends the wait. */
+  const wait = async <K extends Kind>(operation: number, ...kinds: readonly K[]): Promise<Message<K>> => {
+    const isWanted = (message: CursorHostToParent): message is Message<K> => kinds.some((kind) => kind === message.kind);
+    const label = kinds.join(" or ");
+    const found = await find(label, (message) => message.operationId === operation && (isWanted(message) || message.kind.endsWith("_fault")));
+    if (!isWanted(found)) throw new Error(`The host sent ${"code" in found ? found.code : found.kind} in place of ${label}`);
+    return found;
+  };
   if (options.silent !== true) {
     write({ generation: 1, operationId: ++operationId, kind: "hello", store: folders.store,
       roots: [...options.roots ?? install.roots], auth: options.auth ?? { source: "env", key: HOST_KEY } });
@@ -116,8 +131,8 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
 
   let chats = 0;
   return {
-    folders, exit, channel, messages, send, wait,
-    pid: child.pid,
+    folders, channel, messages, send, wait,
+    get exit() { return waitForExit(); },
     kill: (signal: NodeJS.Signals) => child.kill(signal),
     output: () => output,
     raw: () => raw,

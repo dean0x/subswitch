@@ -36,7 +36,12 @@ const tryPrograms = async () => {
     child.once("exit", () => resolve(new Error("started")));
   });
   const callback = (start) => new Promise((resolve) => { start((error) => resolve(error)); });
-  const promise = (start) => start().then(() => undefined, (error) => error);
+  // Node gives the child on this promise.
+  const promise = (start) => {
+    const started = start();
+    if (started.child === undefined) return new Error("no child");
+    return started.then(() => undefined, (error) => error);
+  };
   const sync = (start) => { try { return start()?.error; } catch (error) { return error; } };
   const direct = () => {
     const child = new cp.ChildProcess();

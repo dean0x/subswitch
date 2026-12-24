@@ -4,7 +4,7 @@ import { CURSOR_CHANNEL_LIMITS } from "../../src/cursor-host-protocol.js";
 import { createRunOutput, type CursorRunEvent } from "../../src/cursor-sdk-output.js";
 import { startCursorRun, type SdkAgent } from "../../src/cursor-sdk-run.js";
 import {
-  CHANNEL_COUNTS, modelCallCompleted, SDK_AGENT, SDK_CALL, SDK_USAGE, textDelta, toolEvent,
+  CHANNEL_COUNTS, modelCallCompleted, SDK_AGENT, SDK_CALL, SDK_USAGE, summaryStarted, textDelta, toolEvent, toolMessage,
 } from "../fixtures/cursor-sdk-events.js";
 import { READ_TOOL } from "../helpers/cursor-host-child.js";
 
@@ -23,7 +23,7 @@ interface SendOptions {
 }
 
 /** A run of the SDK in this process. The test controls each step. */
-const setup = async (sdk: { readonly cancel?: () => Promise<void>; readonly send?: () => Promise<unknown> } = {}) => {
+const setup = async (sdk: { readonly cancel?: () => Promise<void>; readonly send?: () => Promise<unknown>; readonly lastMessage?: object } = {}) => {
   const events: CursorRunEvent[] = [];
   let options: SendOptions | undefined;
   let finish = (_result: unknown): void => {};
@@ -35,7 +35,11 @@ const setup = async (sdk: { readonly cancel?: () => Promise<void>; readonly send
     send: async (_prompt, given) => {
       options = given as SendOptions;
       return sdk.send?.() ?? {
-        wait: () => waited, async *stream() { await waited; },
+        wait: () => waited, async *stream() {
+          await waited;
+          await settle();
+          if (sdk.lastMessage !== undefined) yield sdk.lastMessage;
+        },
         cancel: () => { cancels++; return sdk.cancel?.() ?? Promise.resolve(finish({ status: "cancelled", usage: SDK_USAGE })); },
       };
     },
@@ -138,10 +142,15 @@ it("ends the run if the SDK aborts a held call, and leaves no listener", async (
 });
 
 it("reports a cancel that the SDK does not confirm in 5 s", async () => {
-  const { run, lost, last } = await setup({ cancel: () => new Promise(() => {}) });
+  const { run, lost, last, execute, update } = await setup({ cancel: () => new Promise(() => {}) });
+  let settled = false;
+  void execute()?.then(() => { settled = true; });
+  update(toolEvent("read"));
   let confirmed = false;
   void run.stop().then(() => { confirmed = true; });
   await settle();
+  // The held call does not wait for the cancel.
+  assert.equal(settled, true);
   await tick(4_999);
   assert.deepEqual([confirmed, lost()], [false, 0]);
   await tick(1);
@@ -153,12 +162,20 @@ it("waits at most 5 s for the counts of a cancelled run", async () => {
   const { run, lost, events, update } = await setup({ cancel: async () => {} });
   await run.stop();
   update(textDelta("late"));
+  update(summaryStarted);
   update(modelCallCompleted());
   await tick(4_999);
   assert.deepEqual(events, [{ kind: "usage", modelStep: 1, counts: CHANNEL_COUNTS }]);
   await tick(1);
   assert.deepEqual(events.at(-1), { kind: "run_end", outcome: "cancelled" });
   assert.equal(lost(), 0);
+});
+
+it("reads the last stream message before it ends a run", async () => {
+  const { run, finish, last } = await setup({ lastMessage: toolMessage("shell") });
+  finish({ status: "finished", usage: SDK_USAGE });
+  await run.ended;
+  assert.deepEqual(last(), { kind: "run_fault", code: "foreign_tool", counts: CHANNEL_COUNTS });
 });
 
 it("bounds a send that never gives a run", async () => {

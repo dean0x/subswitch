@@ -95,7 +95,7 @@ export const startCursorRun = (deps: CursorRunDeps, prompt: string, maxOutputTok
   });
 
   const accept = (update: SdkUpdate | undefined): void => {
-    if (over || fault !== undefined) return;
+    if (over) return;
     if (update === undefined) return refuse("run_failed");
     // Counts can come after a cancel. Nothing else of that run is of use.
     if (stopping && update.kind !== "usage") return;
