@@ -15,6 +15,7 @@ import { err, ok, type Result } from "./result.js";
 import { withReferenceText, type OfferedList } from "./tool-search.js";
 
 const CANCEL_GRACE_MS = 5000;
+const EVICTION_WAIT_MS = 5000;
 /** The longest wait for the parallel calls that the agent reported before the first one reached the bridge. */
 const REPORTED_CALL_WAIT_MS = 2000;
 const RECENT_IDS = 4096;
@@ -108,6 +109,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly usageScope: "prompt" | "record_only";
   readonly reuseAfterCancel: boolean;
   readonly limitScope: "prompt" | "reply";
+  readonly fullSlots: "refuse" | "release_oldest_held";
   readonly repeat: "non_stream" | "any";
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
@@ -243,7 +245,7 @@ export const createAcpConversations = <E extends string, H = never>(
     | { readonly type: "collecting"; readonly reply: Reply; readonly until: number }
     | { readonly type: "preparing" | "releasing"; readonly reply: Reply }
     | { readonly type: "answering"; readonly reply: Reply; readonly key: AcpHistoryKey; readonly entries: readonly Entry[] }
-    | { readonly type: "held"; readonly key: AcpHistoryKey }
+    | { readonly type: "held"; readonly key: AcpHistoryKey; readonly since: number }
     | { readonly type: "idle"; readonly key: AcpHistoryKey; readonly since: number;
         readonly cancelled?: { readonly count: number; readonly assistant: AcpHistoryKey } }
     | { readonly type: "closing"; readonly reason: "cancel" | "stop" }
@@ -579,7 +581,7 @@ export const createAcpConversations = <E extends string, H = never>(
       const key = assistantKey(turn, uses);
       if (!key.ok) { stop(slot, "acp_protocol"); return; }
       for (const entry of entries) entry.sent = true;
-      phase(slot, { type: "held", key: key.value });
+      phase(slot, { type: "held", key: key.value, since: now() });
       stopSilence(turn);
       if (policy.limitScope === "reply") stopDeadline(turn);
       clearReply(slot);
@@ -674,6 +676,36 @@ export const createAcpConversations = <E extends string, H = never>(
     const answers = checkResults(slot, slot.turn, body, tail);
     return answers.ok ? ok(undefined) : answers;
   };
+  const oldest = (current: Iterable<Slot>, kind: "held" | "idle"): Slot | undefined => {
+    let candidate: Slot | undefined;
+    let since = Infinity;
+    for (const slot of current) {
+      if (slot.state.type !== kind || slot.state.since >= since) continue;
+      candidate = slot;
+      since = slot.state.since;
+    }
+    return candidate;
+  };
+  const waitForEviction = (slot: Slot, evict: Slot, ready: () => void): void => {
+    slot.eviction = evict;
+    const state = slot.state;
+    const finish = (): void => {
+      if (slot.state !== state || slot.eviction !== evict || evict.state.type !== "dead") return;
+      delete slot.eviction;
+      slot.timer?.();
+      delete slot.timer;
+      ready();
+    };
+    slot.timer = schedule(EVICTION_WAIT_MS, () => {
+      if (slot.state === state) stop(slot, "eviction_pending");
+    });
+    stop(evict);
+    void evict.cleanup?.then(() => {
+      if (slot.state !== state) return;
+      if (evict.retained === undefined) finish();
+      else void evict.retained.then(finish, () => {});
+    });
+  };
   const admit = (slot: Slot, event: Extract<Event, { type: "request" }>): TurnOutcome => {
     const { body, reply, tail, key, base } = event;
     const state = slot.state;
@@ -681,7 +713,11 @@ export const createAcpConversations = <E extends string, H = never>(
     if (slot.tools.digest !== body.toolDigest) return refuse(slot, "tool_list_changed");
     if (slot.systemDigest !== body.systemDigest) return refuse(slot, "system_text_changed");
     if (state.type === "idle") {
-      if ([...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
+      let evict: Slot | undefined;
+      if ([...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts) {
+        if (policy.fullSlots === "release_oldest_held") evict = oldest(slots, "held");
+        if (evict === undefined) return err("busy");
+      }
       const text = userText(tail);
       if (text === undefined) return err("invalid_request");
       if (Buffer.byteLength(text) > limits.maxPromptBytes) return err("prompt_too_large");
@@ -690,8 +726,14 @@ export const createAcpConversations = <E extends string, H = never>(
       // last user message. Its prefix can even be empty. Lock only the matched history.
       turn.keys.add(state.key);
       if (state.cancelled !== undefined) turn.keys.add(state.cancelled.assistant);
-      prompt(slot, turn, reply, text);
-      listen(slot, reply);
+      if (evict === undefined) {
+        prompt(slot, turn, reply, text);
+        listen(slot, reply);
+      } else {
+        phase(slot, { type: "preparing", reply });
+        waitForEviction(slot, evict, () => { prompt(slot, turn, reply, text); });
+        listen(slot, reply);
+      }
       return ok(undefined);
     }
     const turn = slot.turn;
@@ -785,10 +827,8 @@ export const createAcpConversations = <E extends string, H = never>(
   };
 
   const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot): void => {
-    if (evict !== undefined) slot.eviction = evict;
     slots.add(slot);
     const turn = makeTurn(slot, body, key);
-    if (evict !== undefined) stop(evict, undefined, false);
     const launch = async (): Promise<void> => {
       if (slot.state.type !== "starting") return;
       const context: StartContext<E> = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
@@ -807,17 +847,29 @@ export const createAcpConversations = <E extends string, H = never>(
     const run = (): void => {
       slot.launch = Promise.resolve().then(launch).catch(() => { stop(slot, "start_failed"); });
     };
-    slot.timer = schedule(limits.startTimeoutMs, () => {
-      stop(slot, slot.eviction === undefined ? "start_timeout" : "eviction_pending");
-    });
-    listen(slot, reply);
-    if (evict === undefined) run();
-    else void evict.cleanup?.then(() => {
-      if (slot.state.type !== "starting") return;
-      if (evict.state.type !== "dead") { stop(slot, "eviction_pending"); return; }
-      delete slot.eviction;
-      run();
-    });
+    const armStart = (): void => {
+      slot.timer = schedule(limits.startTimeoutMs, () => {
+        stop(slot, slot.eviction === undefined ? "start_timeout" : "eviction_pending");
+      });
+    };
+    if (evict !== undefined && policy.fullSlots === "release_oldest_held") {
+      waitForEviction(slot, evict, () => { armStart(); run(); });
+      listen(slot, reply);
+    } else {
+      if (evict !== undefined) {
+        slot.eviction = evict;
+        stop(evict, undefined, false);
+      }
+      armStart();
+      listen(slot, reply);
+      if (evict === undefined) run();
+      else void evict.cleanup?.then(() => {
+        if (slot.state.type !== "starting") return;
+        if (evict.state.type !== "dead") { stop(slot, "eviction_pending"); return; }
+        delete slot.eviction;
+        run();
+      });
+    }
     deps.onStart?.();
   };
 
@@ -916,17 +968,26 @@ export const createAcpConversations = <E extends string, H = never>(
     const current = [...slots].filter((slot) => slot !== replaced);
     // A replacement and its closing process share one process slot and one conversation slot until cleanup ends.
     const live = current.filter(({ state, eviction }) => state.type !== "dead"
-      && (eviction === undefined || eviction.state.type === "dead"));
+      && (state.type !== "starting" || eviction === undefined || eviction.state.type === "dead"));
     let evict = replaced;
-    if (evict === undefined && live.length >= limits.maxLiveProcesses) {
+    if (policy.fullSlots === "release_oldest_held" && evict === undefined) {
+      if (current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) evict = oldest(live, "held");
+      if (evict === undefined && (live.length >= limits.maxConversations || live.length >= limits.maxLiveProcesses)) {
+        evict = oldest(live, "idle");
+      }
+    }
+    if (policy.fullSlots === "refuse" && evict === undefined && live.length >= limits.maxLiveProcesses) {
       for (const slot of live) {
         if (slot.state.type !== "idle") continue;
         if (evict?.state.type !== "idle" || slot.state.since < evict.state.since) evict = slot;
       }
       if (evict === undefined) return err("process_cap");
     }
-    if (current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
-    if (live.length >= limits.maxConversations) return err("conversation_cap");
+    const exclude = policy.fullSlots === "release_oldest_held" ? evict : undefined;
+    const liveCount = live.filter((slot) => slot !== exclude).length;
+    if (policy.fullSlots === "release_oldest_held" && liveCount >= limits.maxLiveProcesses) return err("process_cap");
+    if (current.filter((slot) => slot !== exclude && active(slot.state)).length >= limits.maxActivePrompts) return err("busy");
+    if (liveCount >= limits.maxConversations) return err("conversation_cap");
     for (const slot of current) if (slot.state.type === "dead") slots.delete(slot);
     const text = renderAcpHistory(body.systemText, history, limits.maxPromptBytes, body.listed);
     // This request can never pass. A held process must not wait for its result.

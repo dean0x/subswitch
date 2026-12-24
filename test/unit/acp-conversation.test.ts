@@ -26,7 +26,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
-  usageScope: "prompt", limitScope: "prompt", maxTurnCalls: 8,
+  usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", maxTurnCalls: 8,
   lostResults: () => "refuse",
   reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
@@ -40,11 +40,12 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
   const sessionId = {};
   let requestId = 0;
   let pending = deferred<Awaited<ReturnType<AcpSession<"sample_error">["prompt"]>>>();
+  let cleanup = Promise.resolve();
   const session: AcpSession<"sample_error"> = {
     bridgeName: "ssabcdefghijklmnop", checkControls: async () => ok(undefined),
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
-    stop: async () => { operations.push("stop"); },
+    stop: async () => { operations.push("stop"); await cleanup; },
   };
   const update = (id: string, name: string | undefined, status = "pending", kind = "tool_call") =>
     context.onUpdate({ sessionUpdate: kind, toolCallId: id, name, status });
@@ -57,6 +58,7 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
       answer: ({ content }) => { answers.push([id, content[0]?.text]); return true; } });
   };
   return { session, context, operations, prompts, update, call, answers,
+    setCleanup: (promise: Promise<void>) => { cleanup = promise; },
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
     end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
@@ -171,6 +173,66 @@ for (const limitScope of ["prompt", "reply"] as const) {
     assert.equal(reply.calls.length, limitScope === "prompt" ? 1 : 0);
   });
 }
+
+for (const fullSlots of ["refuse", "release_oldest_held"] as const) {
+  it(`frees a held slot only when configured: ${fullSlots}`, async () => {
+    const h = rig({ fullSlots }, oneSlot);
+    const first = await held(h);
+    const gate = deferred<void>();
+    first.peer.setCleanup(gate.promise);
+    const next = h.submit([user("new chat")]);
+    assert.deepEqual(next.submitted, fullSlots === "refuse" ? err("busy") : ok(undefined));
+    await tick();
+    assert.equal(h.peers.length, 1);
+    assert.deepEqual(first.peer.operations, fullSlots === "refuse" ? [] : ["cancel", "stop"]);
+    gate.resolve();
+    await tick();
+    assert.equal(h.peers.length, fullSlots === "refuse" ? 1 : 2);
+    assert.deepEqual(next.errors, []);
+  });
+
+  it(`provides an idle chat slot only when configured: ${fullSlots}`, async () => {
+    const h = rig({ fullSlots }, oneSlot);
+    const first = await begin(h);
+    first.peer.end();
+    await tick();
+    const next = h.submit([user("new chat")]);
+    assert.deepEqual(next.submitted, fullSlots === "refuse" ? err("conversation_cap") : ok(undefined));
+    await tick();
+    assert.deepEqual(first.peer.operations, fullSlots === "refuse" ? [] : ["stop"]);
+  });
+}
+
+it("bounds a wait for an evicted session at five seconds", async () => {
+  const h = rig({ fullSlots: "release_oldest_held" }, oneSlot);
+  const first = await held(h);
+  const gate = deferred<void>();
+  first.peer.setCleanup(gate.promise);
+  const next = h.submit([user("new chat")]);
+  assert.ok(next.submitted.ok);
+  h.advance(4_999);
+  assert.deepEqual(next.errors, []);
+  h.advance(1);
+  assert.deepEqual(next.errors, [["eviction_pending", undefined]]);
+  gate.resolve();
+  await tick();
+  assert.equal(h.peers.length, 1);
+  assert.deepEqual(next.errors, [["eviction_pending", undefined]]);
+});
+
+it("releases a held slot before a new prompt on an idle session", async () => {
+  const h = rig({ fullSlots: "release_oldest_held" }, { maxActivePrompts: 1 });
+  const idle = await begin(h, {}, "first");
+  idle.peer.text("done");
+  idle.peer.end();
+  await tick();
+  const busy = await held(h);
+  const next = h.submit([...idle.history, assistant("done"), user("same chat")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  assert.deepEqual(busy.peer.operations, ["cancel", "stop"]);
+  assert.equal(idle.peer.prompts.length, 2);
+});
 
 it("restarts the idle timer on a hidden thought", async () => {
   const h = rig({}, { streamIdleTimeoutMs: 50 });
