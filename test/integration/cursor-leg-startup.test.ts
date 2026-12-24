@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { listenServer } from "../../src/server.js";
 import { assistant, builtins, init, result, tool } from "../fixtures/cursor-events.js";
 import { fixture, issue, messageOf, model, request, runFailed, runFailedText, signInStderr, success, textBlock, user }
-  from "../helpers/cursor-leg-fixture.js";
+  from "../helpers/cursor-cli-leg-fixture.js";
 
 const signInFailedText = "The Cursor sign-in is absent or expired. Run `agent login` in your own Terminal.";
 const signInSourceText = "Cursor CLI did not use a Cursor sign-in. Run `agent login` in your own Terminal.";

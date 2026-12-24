@@ -17,7 +17,7 @@ import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
-import { fixture as cursorRelay, messageOf, request, success, user } from "../helpers/cursor-leg-fixture.js";
+import { fixture as cursorRelay, messageOf, request, success, user } from "../helpers/cursor-cli-leg-fixture.js";
 import { mask, pin, wire } from "../helpers/golden.js";
 import { noOllama } from "../helpers/ollama-doctor.js";
 import { cli, launch, until } from "../helpers/relay-handover-process.js";

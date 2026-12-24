@@ -28,6 +28,12 @@ export class RunLimitReachedError extends CursorSdkError {}
 const CLASSES = { AuthenticationError, RateLimitError, NetworkError, RunLimitReachedError, CursorSdkError };
 const sdkError = ({ name = "CursorSdkError", code, message = SECRET }) => new CLASSES[name](message, code);
 
+/** The relay gives a new chat its history as JSON lines. The steps are then the text of the last line. */
+const stepsOf = (prompt) => {
+  const last = JSON.parse(prompt.split("\n").at(-1));
+  return Array.isArray(last) ? last : JSON.parse(last.text);
+};
+
 const captured = { execFile, spawn, spawnSync, later: promisify(execFile) };
 
 /** Try each way to start a program. Give the error code of each one. */
@@ -110,7 +116,7 @@ class FakeRun {
   constructor(agent, prompt, options) {
     Object.assign(this, { agent, options, status: "running", messages: [], wake: () => {}, pending: [], abort: new AbortController() });
     this.cancelled = new Promise((resolve) => { this.abort.signal.addEventListener("abort", resolve, { once: true }); });
-    this.finished = Promise.race([this.play(JSON.parse(prompt)), this.cancelled.then(() => ({ status: "cancelled", usage: COUNTS }))])
+    this.finished = Promise.race([this.play(stepsOf(prompt)), this.cancelled.then(() => ({ status: "cancelled", usage: COUNTS }))])
       .finally(() => { this.ended = true; this.wake(); });
     this.finished.catch(() => {});
   }
@@ -191,7 +197,7 @@ export class Agent {
       async send(prompt, sendOptions) {
         const { signal, ...rest } = sendOptions;
         record("send", { ...rest, promptBytes: Buffer.byteLength(prompt), signal: signal instanceof AbortSignal });
-        const script = JSON.parse(prompt);
+        const script = stepsOf(prompt);
         const [first, value] = script[0] ?? [];
         // A step for the time before the run exists.
         if (first === "rejectSend") throw sdkError(value);
