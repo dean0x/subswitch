@@ -251,7 +251,11 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
     if (typeof value === "number") assertClaims(devinConfig, [`| \`providers.devin.${key}\` | \`${value}\` |`]);
   }
   assertClaims(devinControls, ["The live check is not complete", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`,
-    "Three live runs sent 11 real prompts in total, the last on 2026-12-24.", "No live run has confirmed the block of Devin's built-in tools.", "A tool round trip with the real Devin CLI is not proved."]);
+    "Four live runs sent 15 real prompts in total, the last on 2026-12-24.",
+    "The last run completed one tool round trip with two test tools. Its check did not pass, because it could not prove the order of the signals."]);
+  const blockLimit = "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.";
+  assertClaims(devinControls, [blockLimit]);
+  assert.ok(policy.includes(blockLimit), `SECURITY: missing ${blockLimit}`);
 });
 
 it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {

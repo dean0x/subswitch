@@ -297,7 +297,9 @@ The start checks accepted each flag alone and both flags together.
 The CLI adds a numeric `version` key when it rewrites the private config. The relay refuses any other change to the config values.
 The relay checks these values before prompts and tool answers. It also refuses an MCP config with a server.
 
-The private config tells Devin to block its built-in tools before they start. No live run has confirmed this.
+The private config tells Devin to block its built-in tools before they start.
+In one live run, the block hook ran in the test of `skill`. The record does not name the tool.
+No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 The relay sends no prompt until Devin shows that it ran the start hook of this config.
 This proof does not show that Devin blocks each built-in tool.
 The config permits only the two host list tools without a permission request.

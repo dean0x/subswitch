@@ -1476,10 +1476,12 @@ The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of 
 Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
 The relay stops the turn at the first Devin tool call outside the allowed set that it sees.
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
-A tool round trip with the real Devin CLI is not proved. Tests with a simulated CLI do not prove that the real CLI refuses a tool.
+Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
-**The live check is not complete.** The start checks passed on CLI 3000.18.2. Three live runs sent 11 real prompts in total, the last on 2026-12-24.
-None of them completed a tool round trip. No live run has confirmed the block of Devin's built-in tools.
+**The live check is not complete.** The start checks passed on CLI 3000.18.2. Four live runs sent 15 real prompts in total, the last on 2026-12-24.
+The last run completed one tool round trip with two test tools. Its check did not pass, because it could not prove the order of the signals.
+In the same run, the block hook ran in the test of `skill`. The record does not name the tool.
+No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).
 
 To turn the route off, remove `providers.devin` or set its `enabled` field to `false`.
