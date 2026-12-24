@@ -1479,7 +1479,7 @@ The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of 
 ### Devin tool controls and live status
 
 Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
-The first text to Devin gives the full names of the client tools, and says that its own tools are off.
+The first text to Devin names the client tools, tells how to call them, and says that its own tools are off.
 If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
 If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
 For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.
@@ -1493,12 +1493,15 @@ A chat stops if its session mode changes. See the [controls and their limits](SE
 Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
 **The live check is not complete.** The start checks passed on CLI 3000.18.2.
-Seven live runs sent 40 real prompts in total, the last on 2026-12-24.
+Seven runs of the live check sent 40 real prompts in total, the last on 2026-12-24.
 Runs 6 and 7 used the full check (step 2). They did not pass.
 In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
 The check of one slow tool call passed in run 7.
 No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
-No live run used the real Claude Code with the real Devin.
+Three more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.
+The other two, on 2026-12-25, completed the same task with 36 and 37 tool calls, in about 6 minutes each.
+In these two runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.
+The first text to Devin changed after these runs. No live run used the new text.
 No built-in tool reported a start. The check found no change to a test file.
 No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).
@@ -1525,8 +1528,8 @@ A limit before the first prompt also adds a line, with zero counts.
 | `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call. This does not prove a limit |
 | `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
 
-An `acp` record has the last counts that Devin sent in the prompt. In live runs, `inputTokens` was too small for the sum of all model requests of a prompt with tool calls.
-It looked like the input of the last model request only. It is not known what `outputTokens` covers.
+An `acp` record has the last counts that Devin sent in the prompt. In live runs, `inputTokens` and `outputTokens` were too small for the sum of all model requests of a prompt with tool calls.
+Both counts looked like the last model request only.
 If an `acp` record has no `countScope` field, do not add its counts to the counts of other records.
 Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
 A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.

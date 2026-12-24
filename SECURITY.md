@@ -322,12 +322,15 @@ The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `a
 The relay requires `accept-edits` before the first prompt. A chat stops if its session mode changes.
 
 The watch can see a call after it runs. A stop does not prove that the tool did not run.
-Seven live runs sent 40 real prompts in total, the last on 2026-12-24.
+Seven runs of the live check sent 40 real prompts in total, the last on 2026-12-24.
 Runs 6 and 7 used the full check (step 2). They did not pass.
 In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
 The check of one slow tool call passed in run 7.
 No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
-No live run used the real Claude Code with the real Devin.
+Three more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.
+The other two, on 2026-12-25, completed the same task with 36 and 37 tool calls, in about 6 minutes each.
+In these two runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.
+The first text to Devin changed after these runs. No live run used the new text.
 No built-in tool reported a start. The check found no change to a test file.
 Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
 A new Devin CLI version can change a control before Subswitch tests it.

@@ -266,12 +266,15 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
 
 it("states the results and limits of the Devin live runs", () => {
   const claims = [
-    "Seven live runs sent 40 real prompts in total, the last on 2026-12-24.",
+    "Seven runs of the live check sent 40 real prompts in total, the last on 2026-12-24.",
     "Runs 6 and 7 used the full check (step 2). They did not pass.",
     "In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.",
     "The check of one slow tool call passed in run 7.",
     "No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.",
-    "No live run used the real Claude Code with the real Devin.",
+    "Three more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.",
+    "The other two, on 2026-12-25, completed the same task with 36 and 37 tool calls, in about 6 minutes each.",
+    "In these two runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.",
+    "The first text to Devin changed after these runs. No live run used the new text.",
     "No built-in tool reported a start. The check found no change to a test file.",
     "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.",
   ];
