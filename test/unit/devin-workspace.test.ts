@@ -252,7 +252,7 @@ for (const [label, change, fileMode, expected] of [
   ["too much data", (text: string) => rewritten(text) + " ".repeat(2_048), 0o600, changed],
   ["invalid JSON", () => "{", 0o600, changed],
   ["a mode for other users", rewritten, 0o644, unsafe],
-  ["a repeated key behind a short form of the version", (text: string) => text.replace("{", '{"version":1e14,"hooks":{},'), 0o600, changed],
+  ["a repeated key behind a short form of the version", (text: string) => '{"version":1e14,"hooks":{},' + text.slice(1), 0o600, changed],
   ["the format version in the read-only file", rewritten, 0o400, changed],
 ] as const) it(`checks a config that the CLI wrote again: ${label}`, async (t) => {
   const maker = await prepare(await stateFor(t));
