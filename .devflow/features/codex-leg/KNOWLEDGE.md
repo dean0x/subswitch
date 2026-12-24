@@ -16,7 +16,7 @@ updated: 2026-12-21
 - **KB-INV-2** When `getCredentials` rejects after an abort, the runner logs nothing and sends the timeout reply.
 - **KB-INV-3** A new runner event goes into both the `providerEvents` table and `TranslatedLegOptions.events`; the type `ProviderEvents<P>` pins the table.
 - **KB-AP-2** Do not remove only the exact `TOGETHER_API_KEY` name from the native child env: Windows env names ignore letter case, so a different case form leaks the key.
-- **KB-INV-4** `childEnvWithoutTogetherKey` drops every env name whose upper-case form equals `TOGETHER_API_KEY_ENV`; `KEY_NAME_CONSTANT_USES` in `test/unit/source-text-guards.test.ts` pins that line.
+- **KB-INV-4** `childEnvWithoutProviderKeys` drops every env name whose upper-case form is a provider key name (Together, Z.ai, and the fixed Cursor and Grok Build list); `KEY_NAME_CONSTANT_USES` in `test/unit/source-text-guards.test.ts` pins that line.
 - **KB-AP-3** Do not run a "no Keychain read" check on linux: the reader returns before exec there, so a zero-exec check cannot fail. Use platform `"darwin"`, env `{}` and a positive control.
 - **KB-INV-5** With the Together block in user config, a workspace file can name a Together model (a `together:` name, or the id or family of a catalog row) and so spend the user's Together balance; `subswitch doctor` lists such a pin only when no usable key is found.
 - **KB-INV-6** Use `buildTestDeps` from `test/helpers/server-deps.ts` for tests that call `buildDeps` directly. By default, `startSubswitch` gives each instance an absent Codex auth file in a private folder. `refusingProviderDeps` records and refuses Together and Kimi store calls and Cursor starts unless the test supplies other deps.
@@ -450,7 +450,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 
 For a body hook failure result, declare each fixed code in `prepareErrorCodes`. Other codes log as `"unknown"`. If the hook rejects, the runner logs a recognized exception name or `"unknown"`. All use the same `credentialLoadFailed` event.
 
-**KB-AP-2 — Removing only the exact key name from the child env.** On Windows, env names ignore letter case, so `together_api_key` and `TOGETHER_API_KEY` are the same variable for the child. A `delete env.TOGETHER_API_KEY` keeps the other case forms, and the native client gets the metered key. Use `childEnvWithoutTogetherKey` in `src/run-action.ts`, and test it in `test/unit/run-action-env.test.ts`.
+**KB-AP-2 — Removing only the exact key name from the child env.** On Windows, env names ignore letter case, so `together_api_key` and `TOGETHER_API_KEY` are the same variable for the child. A `delete env.TOGETHER_API_KEY` keeps the other case forms, and the native client gets the metered key. Use `childEnvWithoutProviderKeys` in `src/run-action.ts`, and test it in `test/unit/run-action-env.test.ts`.
 
 **KB-AP-3 — A Keychain check that cannot fail.** On linux the Together key reader returns before it calls exec. Thus an "exec count is zero" check passes on linux for every code path. Run the check with platform `"darwin"` and env `{}`, so that each key read must go through the Keychain seam. Keep a positive control that proves the seam counts a read (see the `keychainOnly` fixture in `test/integration/together-leg.test.ts`).
 
@@ -567,7 +567,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 - `src/kimi-constants.ts`, `src/kimi-models.ts` — CLI client id, identity headers, region table, lock bounds, record fields; the Kimi model list
 - `src/provider-opt-in.ts` — `notOptedInHandler`: the fixed local 400 for a provider whose block is absent
 - `test/integration/kimi-leg.test.ts`, `test/integration/kimi-wiring.test.ts` — The Kimi leg and wiring through the server on a fabricated Kimi home; `e2e/gates/kimi-live-check.ts` is the live check and dry run
-- `src/run-action.ts` — `childEnvWithoutTogetherKey(parent)` makes the native child env: it drops every name whose upper-case form equals `TOGETHER_API_KEY_ENV`, because Windows env names ignore letter case
+- `src/run-action.ts` — `childEnvWithoutProviderKeys(parent)` makes the native child env: it drops every name whose upper-case form is a provider key name, because Windows env names ignore letter case
 - `test/unit/source-text-guards.test.ts` — `KEY_NAME_CONSTANT_USES` lists each permitted source line that uses the Together key-name constant outside `src/together-auth.ts`
 - `test/tools/` — `sse-parser.bench.ts` (the only guard against an SSE-parser perf regression)
 - `test/fixtures/sse-splits.golden.json` — Frame-boundary pin for `createSseParser`; 66,039 splits asserted
