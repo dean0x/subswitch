@@ -109,6 +109,11 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
       roots: [...options.roots ?? install.roots], auth: options.auth ?? { source: "env", key: HOST_KEY } });
   }
 
+  const rows = (): readonly { readonly kind: string; readonly value: unknown }[] => {
+    const file = join(folders.cwd, "sdk-record.jsonl");
+    return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+  };
+
   let chats = 0;
   return {
     folders, exit, channel, messages, send, wait,
@@ -131,11 +136,8 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
       message.kind === "text_delta" && message.operationId === run ? [message.text] : []).join(""),
     events: (run: number) => messages.filter((message) => message.operationId === run && "event" in message),
     /** Read what the fake SDK wrote in the working folder. */
-    records: (kind: string): readonly unknown[] => {
-      const file = join(folders.cwd, "sdk-record.jsonl");
-      const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
-      return lines.map((line) => JSON.parse(line)).filter((row) => row.kind === kind).map((row) => row.value);
-    },
+    records: (kind: string): readonly unknown[] => rows().filter((row) => row.kind === kind).map((row) => row.value),
+    order: (kinds: readonly string[]): readonly string[] => rows().map(({ kind }) => kind).filter((kind) => kinds.includes(kind)),
   };
 };
 export type HostChild = ReturnType<typeof startHost>;

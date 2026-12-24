@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { chmodSync, existsSync, writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, readdir, readFile, realpath, rm, lstat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
+import { spawn } from "node:child_process";
 import { text } from "node:stream/consumers";
 import { createInterface } from "node:readline";
 import { it, type TestContext } from "node:test";
@@ -11,6 +13,8 @@ import type { CursorArgv, CursorProcess, WorkspaceDir } from "../../src/cursor-r
 import { liveCursorDeps } from "../../src/server.js";
 import { ok } from "../../src/result.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+import { installCursorHost } from "../helpers/cursor-fake-sdk.js";
+import { startHost } from "../helpers/cursor-host-child.js";
 
 const PORT = 3123;
 const UUID = "12345678-1234-1234-1234-123456789abc";
@@ -183,4 +187,28 @@ it("stops a surviving group member after the leader closes normally", { timeout:
     run.value.killGroup();
     killSurvivor(pid);
   }
+});
+
+it("starts no program from the SDK host in any form, before and after the SDK import", { timeout: 5000 }, async (t) => {
+  const install = installCursorHost();
+  t.after(() => install.remove());
+  const marker = join(install.base, "marker");
+  const started = `${marker}-started`;
+  writeFileSync(marker, `#!/bin/sh\n: > "${started}"\n`);
+  chmodSync(marker, 0o755);
+  // The control: this program does write its mark if something starts it.
+  await new Promise((resolve) => { spawn(marker, [], { stdio: "ignore" }).once("close", resolve); });
+  assert.equal(existsSync(started), true);
+  await rm(started);
+  const host = startHost(t, install, { sdk: { marker, programsAtImport: true } });
+  await host.ready();
+  const run = host.run(await host.chat(), ["programs"]);
+  assert.equal((await host.end(run)).kind, "run_end");
+  const [atImport] = host.records("programs") as readonly Readonly<Record<string, string>>[];
+  for (const codes of [atImport ?? {}, JSON.parse(host.text(run)) as Readonly<Record<string, string>>]) {
+    assert.equal(Object.keys(codes).length, 33);
+    assert.deepEqual(Object.entries(codes).filter(([, code]) => code !== "ENOENT"), []);
+  }
+  assert.equal(existsSync(started), false);
+  assert.equal(host.output(), "");
 });
