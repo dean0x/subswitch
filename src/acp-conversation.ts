@@ -43,7 +43,9 @@ export interface AcpConversationReply<E extends string = never> {
   readonly fail: (error: E | AcpConversationError, detail?: string) => void;
 }
 
-export interface AcpSession<E extends string = never, H = never> {
+export type AcpCarry = null | boolean | number | string | readonly AcpCarry[] | { readonly [key: string]: AcpCarry };
+
+export interface AcpSession<E extends string = never, H = never, C extends AcpCarry = never> {
   readonly bridgeName: string;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
   readonly prompt: (text: string, timeoutMs: number | undefined) => Promise<Outcome<E, PromptEnd>>;
@@ -52,9 +54,11 @@ export interface AcpSession<E extends string = never, H = never> {
   /** Revoke the MCP binding and stop the process group. Settle after cleanup. */
   readonly stop: (inspectEvidence?: boolean) => Promise<void>;
   readonly hookEvidence?: () => H;
+  readonly rotation?: { readonly due: () => boolean; readonly carry: () => C };
 }
 
-interface StartContext<E extends string> {
+interface StartContext<E extends string, C extends AcpCarry> {
+  readonly carry?: C;
   readonly model: string;
   readonly conversationId: string;
   readonly maxTurnCalls: number;
@@ -68,12 +72,12 @@ interface StartContext<E extends string> {
   readonly onPermissionRejected: (toolCallId?: string, reason?: "late_tool_call") => void;
 }
 
-export interface AcpConversationDeps<E extends string = never, H = never> {
+export interface AcpConversationDeps<E extends string = never, H = never, C extends AcpCarry = never> {
   readonly now?: () => number;
   readonly schedule?: (ms: number, call: () => void) => Disarm;
   /** Return 16 bytes in lowercase hex. */
   readonly randomToolId?: () => string;
-  readonly start: (context: StartContext<E>) => Promise<AcpSubmitResult<E, AcpSession<E, H>>>;
+  readonly start: (context: StartContext<E, C>) => Promise<AcpSubmitResult<E, AcpSession<E, H, C>>>;
   readonly onStart?: () => void;
   readonly admitResults?: (answers: readonly McpToolResult[]) => boolean;
   readonly admitTools?: (calls: readonly AcpToolUse[]) => boolean;
@@ -110,6 +114,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly reuseAfterCancel: boolean;
   readonly limitScope: "prompt" | "reply";
   readonly fullSlots: "refuse" | "release_oldest_held";
+  readonly rotation: boolean;
   readonly repeat: "non_stream" | "any";
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
@@ -206,11 +211,11 @@ const prepareResults = (entries: readonly Entry[], tail: readonly AcpHistoryMess
     ? err("tool_result_too_large") : ok(answers);
 };
 
-export const createAcpConversations = <E extends string, H = never>(
-  limits: AcpConversationLimits, deps: AcpConversationDeps<E, H>, policy: AcpConversationPolicy<H, E>,
+export const createAcpConversations = <E extends string, H = never, C extends AcpCarry = never>(
+  limits: AcpConversationLimits, deps: AcpConversationDeps<E, H, C>, policy: AcpConversationPolicy<H, E>,
 ) => {
   type Reply = AcpConversationReply<E>;
-  type Session = AcpSession<E, H>;
+  type Session = AcpSession<E, H, C>;
   type Failure = E | AcpConversationError;
   type TurnOutcome<T = void> = Outcome<E, T>;
 
@@ -826,12 +831,15 @@ export const createAcpConversations = <E extends string, H = never>(
     return policy.admitPermission({ tool, callId, tools, held, turn });
   };
 
-  const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot): void => {
+  const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot,
+    previous?: Session): void => {
     slots.add(slot);
     const turn = makeTurn(slot, body, key);
     const launch = async (): Promise<void> => {
       if (slot.state.type !== "starting") return;
-      const context: StartContext<E> = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
+      const carry = previous?.rotation?.carry();
+      const context: StartContext<E, C> = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
+        ...(carry === undefined ? {} : { carry }),
         retainUntil: (released) => { slot.retained = released; }, maxTurnCalls: policy.maxTurnCalls,
         currentTurn: () => slot.turn?.mcp, admitPermission: (tool, callId) => admitPermission(slot, tool, callId),
         permissionTools: () => open(slot.state) ? slot.turn?.permissionTools : undefined,
@@ -952,7 +960,8 @@ export const createAcpConversations = <E extends string, H = never>(
     }
     let replaced: Slot | undefined;
     if (matched !== undefined && (matched.state.type === "held" || !hasResults)) {
-      if (!acpListGrew(matched.tools, body)) {
+      const due = policy.rotation && matched.state.type === "held" && matched.session?.rotation?.due() === true;
+      if (!due && !acpListGrew(matched.tools, body)) {
         return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value });
       }
       const admitted = admitReplacement(matched, body, newTail);
@@ -995,7 +1004,7 @@ export const createAcpConversations = <E extends string, H = never>(
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
     const slot: Slot = { id: `${policy.conversationIdPrefix}${++next}`, model, tools: { names: new Set(body.tools.map(({ name }) => name)), digest: body.toolDigest },
       systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply } };
-    start(slot, body, key.value, text.value, reply, evict);
+    start(slot, body, key.value, text.value, reply, evict, policy.rotation ? replaced?.session : undefined);
     if (replaced !== undefined) slot.turn?.keys.add(priorKey.value);
     return ok(undefined);
   };

@@ -26,13 +26,14 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
-  usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", maxTurnCalls: 8,
+  usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", rotation: false, maxTurnCalls: 8,
   lostResults: () => "refuse",
   reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
 
-type Deps = AcpConversationDeps<"sample_error">;
+type Carry = { readonly tokens: number };
+type Deps = AcpConversationDeps<"sample_error", never, Carry>;
 type Peer = ReturnType<typeof peer>;
 const peer = (context: Parameters<Deps["start"]>[0]) => {
   const operations: string[] = [];
@@ -41,7 +42,11 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
   let requestId = 0;
   let pending = deferred<Awaited<ReturnType<AcpSession<"sample_error">["prompt"]>>>();
   let cleanup = Promise.resolve();
-  const session: AcpSession<"sample_error"> = {
+  let rotationDue = false;
+  let carry = { tokens: 0 };
+  const rotation = { due: () => rotationDue, carry: () => carry };
+  const session: AcpSession<"sample_error", never, Carry> = {
+    rotation,
     bridgeName: "ssabcdefghijklmnop", checkControls: async () => ok(undefined),
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
@@ -58,6 +63,7 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
       answer: ({ content }) => { answers.push([id, content[0]?.text]); return true; } });
   };
   return { session, context, operations, prompts, update, call, answers,
+    setRotation: (due: boolean, next: Carry) => { rotationDue = due; carry = next; },
     setCleanup: (promise: Promise<void>) => { cleanup = promise; },
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
@@ -233,6 +239,24 @@ it("releases a held slot before a new prompt on an idle session", async () => {
   assert.deepEqual(busy.peer.operations, ["cancel", "stop"]);
   assert.equal(idle.peer.prompts.length, 2);
 });
+
+for (const rotation of [false, true]) {
+  it(`rotates a held run and passes its closed carry only when enabled: ${rotation}`, async () => {
+    const h = rig({ rotation }, oneSlot);
+    const first = await held(h);
+    first.peer.setRotation(true, { tokens: 42 });
+    const next = h.submit([...first.history, user([result(first.id, "carry this result")])]);
+    assert.ok(next.submitted.ok);
+    await tick();
+    assert.equal(h.peers.length, rotation ? 2 : 1);
+    if (rotation) {
+      const replacement = h.getPeer(1);
+      assert.deepEqual(replacement.context.carry, { tokens: 42 });
+      assert.match(replacement.prompts[0]?.text ?? "", /carry this result/u);
+      assert.deepEqual(first.peer.answers, []);
+    } else assert.deepEqual(first.peer.answers, [[1, "carry this result"]]);
+  });
+}
 
 it("restarts the idle timer on a hidden thought", async () => {
   const h = rig({}, { streamIdleTimeoutMs: 50 });
@@ -462,6 +486,20 @@ const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => 
     user([searchResult(call.id, "WebFetch")])];
   return { ...first, replace: () => h.submit(history, { tools: FOUND_TOOLS }) };
 };
+
+it("passes the stopped session carry on a tool-search replacement", async () => {
+  const h = rig({ rotation: true }, oneSlot);
+  const { peer: p, replace } = await search(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  assert.ok(replace().submitted.ok);
+  await tick();
+  assert.equal(h.peers.length, 1);
+  p.setRotation(false, { tokens: 75 });
+  gate.resolve();
+  await tick();
+  assert.deepEqual(h.getPeer(1).context.carry, { tokens: 75 });
+});
 
 it("starts a new text allowance after a replacement", async () => {
   const h = rig({ maxTurnCalls: 1 }, { maxRunOutputTokens: 3 });

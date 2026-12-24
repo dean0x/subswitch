@@ -26,6 +26,7 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     usageScope: "prompt",
     limitScope: "prompt",
     fullSlots: "refuse",
+    rotation: false,
     lostResults: () => "refuse",
     repeat: "non_stream",
     reuseAfterCancel: true,
