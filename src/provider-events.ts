@@ -236,6 +236,7 @@ export const DEVIN_EVENTS = {
   relayShuttingDown: "devin_relay_shutting_down",
   requestAlreadyFailed: "devin_request_already_failed",
   resultNotUsed: "devin_result_not_used",
+  holdTimeout: "devin_hold_timeout",
   serverStopping: "devin_server_stopping",
   sessionNotFound: "devin_session_not_found",
   startFailed: "devin_start_failed",

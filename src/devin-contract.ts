@@ -1,4 +1,5 @@
 export const DEVIN_DEFAULT_MESSAGE_MS = 1_800_000;
+export const DEVIN_DEFAULT_HOLD_MS = 90_000;
 export const DEVIN_MAX_MESSAGE_CALLS = 256;
 export const DEVIN_MIN_VERSION = [3000, 17, 27] as const;
 export const DEVIN_VERSION_MAX_BYTES = 4_096;

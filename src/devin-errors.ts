@@ -1,6 +1,6 @@
 import type { AcpConversationError } from "./acp-conversation.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import { DEVIN_MIN_VERSION } from "./devin-contract.js";
+import { DEVIN_DEFAULT_HOLD_MS, DEVIN_MIN_VERSION } from "./devin-contract.js";
 import { isDevinModelId } from "./devin-models.js";
 import { upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
 import { object, ownValue } from "./plain-object.js";
@@ -39,6 +39,8 @@ export const DEVIN_ERRORS = {
   system_text_changed: row(409, event.systemTextChanged, "The system text changed during the Devin conversation. Send a new message."),
   tool_results_mismatch: row(409, event.toolResultsMismatch, "The tool results do not match the held Devin tool calls."),
   result_not_used: row(409, event.resultNotUsed, "The Devin conversation can not use this tool result. Send a new message."),
+  hold_timeout: row(409, event.holdTimeout,
+    `This tool call took longer than the time limit (${DEVIN_DEFAULT_HOLD_MS / 1_000} s by default), with its permission prompt. Devin does not wait longer for a result. Send your message again. Start long work in the background.`),
   builtin_tool_blocked: row(409, event.builtinToolBlocked,
     "Devin tried to use a tool of its own, outside the allowed set. Subswitch stopped the turn. Send a new message to continue."),
   model_unavailable: row(409, event.modelUnavailable, "Devin did not list this model."),

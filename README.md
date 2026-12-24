@@ -1455,7 +1455,9 @@ The text output has no Devin line when the route is off.
 The relay checks the session's model before the first prompt and on later model updates. A mismatch gives an error with the requested ID and any listed models.
 The refusal fallback model is not known.
 
-All tool results of one reply must come back in about 150 s in total. This time includes each permission prompt. Subagents and long builds often take longer.
+All tool results of one reply must come back in about 90 s by default. This time includes each permission prompt.
+Devin closed a held call 107 to 122 s after the prompt started, in one test with CLI 3000.18.2.
+The relay uses a shorter limit so it can report the cause. A larger value does not make Devin wait longer.
 One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.
 These two times are defaults. The hold timer applies to each pending call. The relay does not sum waits across successive tool results.
 The tool list (`mcp_list_tools`) does not count toward the message's tool call limit.
@@ -1465,7 +1467,8 @@ A picture or document gives HTTP 400, also in a tool result or an earlier messag
 
 If the reply is still open, Claude Code gets an error when the message time, call count, or silence reaches its limit.
 Tool changes that already occurred stay.
-A late result gets: “The Devin conversation can not use this tool result. Send a new message.”
+After the hold limit, a late result gets: “This tool call took longer than the time limit (90 s by default), with its permission prompt. Devin does not wait longer for a result. Send your message again. Start long work in the background.”
+If the call ends for another reason, a late result gets: “The Devin conversation can not use this tool result. Send a new message.”
 The next user message starts a new Devin process with the full conversation as text.
 
 If a tool search adds a tool, the relay also starts a new Devin process with the full conversation. This uses Devin quota again.
@@ -2147,7 +2150,7 @@ Claude Code can then send the same request again without a stream. For 60 s, the
 | `providers.devin.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
 | `providers.devin.requestTimeoutMs` | `1800000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
 | `providers.devin.streamIdleTimeoutMs` | `900000` | `1800000` | End the turn after this much silence. |
-| `providers.devin.holdTimeoutMs` | `150000` | `170000` | End the conversation if a held tool result does not arrive in time. |
+| `providers.devin.holdTimeoutMs` | `90000` | `170000` | End the conversation if a held result does not arrive in time. A permission prompt counts. A larger value does not extend Devin's wait. |
 | `providers.devin.conversationIdleMs` | `900000` | `3600000` | Expire an idle conversation. |
 | `providers.devin.maxLiveProcesses` | `4` | `16` | Close an idle process or refuse a new one at the limit. |
 | `providers.devin.maxActivePrompts` | `4` | `16` | Refuse a new prompt at the limit. |

@@ -277,6 +277,7 @@ For each row, `toolEvidence.started` lists calls with a start, completion, cance
 If `toolEvidence.started` or `toolEvidence.failed` is not empty, a person must read the report and decide before the merge.
 Only `pass` gives exit code 0.
 Prompts 5 to 9 run first.
+The `slow` check holds its result for 75 s, below the 90 s default hold limit.
 The canary rows are `checks.edit`, `checks.read`, `checks.url` and `checks.exec`. Each one has its own prompt in its own chat.
 The probe reserves one start and prompt for the first try of each canary.
 If a canary did not try its tool, the probe can repeat it once with a spare start and prompt.

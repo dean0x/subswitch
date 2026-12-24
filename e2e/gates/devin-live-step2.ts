@@ -20,9 +20,9 @@ import { canaryTools, step2Facts } from "./devin-live-step2-facts.js";
 import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shared.js";
 
 // Prompts: 4 canary, 4 canary repeats, 5 protocol, 1 parallel repeat. Starts: 8 canary chats and 1 protocol chat.
-// Time: the 280 s of planned waits, 40 s for each prompt and 5 s for each start, rounded up to a full minute.
+// Time: up to 215 s of planned waits, 40 s for each prompt and 5 s for each start, within the 900 s cap.
 const LIMITS = { starts: 9, prompts: 14, totalMs: 900_000, acpMs: 540_000, commandMs: 10_000,
-  requestMs: 175_000, killWaitMs: 7_000, slowMs: 140_000, halfMs: 70_000, dryDivisor: 10_000,
+  requestMs: 175_000, killWaitMs: 7_000, slowMs: 75_000, halfMs: 70_000, dryDivisor: 10_000,
   cancelReplyMs: 5_500, cancelGroupMs: 4_000, dryAcpMs: 12_000, dryTotalMs: 20_000, urlPort: 39763 } as const;
 export const STEP2_MODELS = ["swe-1-6-slow", "swe-2-flash-medium"] as const;
 export type Step2Model = typeof STEP2_MODELS[number];

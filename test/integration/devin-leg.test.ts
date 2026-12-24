@@ -313,10 +313,12 @@ for (const limit of ["hold", "turn"] as const) {
     assert.ok(id);
     const pid = lastProcess(f);
     assert.equal(f.gone(pid), false);
-    await wait(() => f.errors.includes(limit === "hold" ? "result_not_used" : "turn_timeout"));
+    await wait(() => f.errors.length > 0);
+    const lateError = limit === "hold" ? "hold_timeout" : "result_not_used";
+    assert.deepEqual(f.errors, [limit === "hold" ? lateError : "turn_timeout"]);
     await wait(() => f.gone(pid));
     for (const text of [undefined, "<system-reminder>notice</system-reminder>", "[Request interrupted by user for tool use]"]) {
-      await row(await f.post(round.next([result(id), ...(text === undefined ? [] : [{ type: "text", text }])])), "result_not_used");
+      await row(await f.post(round.next([result(id), ...(text === undefined ? [] : [{ type: "text", text }])])), lateError);
       assert.equal(f.starts(), 1);
     }
     const reply = await f.post(round.next([result(id, "saved result"), { type: "text", text: "fresh user text" }]));

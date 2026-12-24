@@ -31,7 +31,7 @@ export interface AcpBridgeTurn<E extends string = never> {
   readonly tools: readonly McpTool[];
   readonly callWindow: () => "not_started" | "open" | "closed";
   readonly hold: (call: AcpBridgeCall) => Result<void, E | AcpBridgeError>;
-  readonly lost: (call: AcpBridgeCall) => void;
+  readonly lost: (call: AcpBridgeCall, expired: boolean) => void;
   readonly fail: (error: E | AcpBridgeError) => void;
 }
 
@@ -56,7 +56,7 @@ interface AcpBridgeOptions {
 
 interface HeldPost {
   readonly settleLost: () => boolean;
-  readonly notifyLost: () => void;
+  readonly notifyLost: (expired: boolean) => void;
 }
 
 interface Binding<E extends string> {
@@ -169,9 +169,9 @@ const hold = async <E extends string>(binding: Binding<E>, id: RpcId, params: un
       // Send the error before the owner can cancel the prompt or stop the process.
       decline();
       return true;
-    }, notifyLost: () => turn.lost(call) };
-    const reportLost = (): void => { if (post.settleLost()) post.notifyLost(); };
-    const timer = setTimeout(reportLost, binding.owner.holdTimeoutMs);
+    }, notifyLost: (expired) => turn.lost(call, expired) };
+    const reportLost = (): void => { if (post.settleLost()) post.notifyLost(false); };
+    const timer = setTimeout(() => { if (post.settleLost()) post.notifyLost(true); }, binding.owner.holdTimeoutMs);
     binding.held.set(id, post);
     res.once("close", reportLost);
     const accepted = turn.hold(call);
@@ -204,7 +204,7 @@ export const createAcpBridge = <E extends string = never>({ path, capabilityHead
     const lost = [...binding.held.values()].filter((post) => post.settleLost());
     binding.reserved.clear();
     delete binding.turn;
-    for (const post of lost) post.notifyLost();
+    for (const post of lost) post.notifyLost(false);
   };
   return {
     bind: (owner: AcpBridgeOwner<E>): Result<{ readonly server: McpHttpServer; readonly revoke: () => void }, "process_cap" | "controls_unavailable" | "relay_shutting_down"> => {
@@ -291,7 +291,7 @@ export const createAcpBridge = <E extends string = never>({ path, capabilityHead
           const cancelled = object(frame?.params)?.requestId;
           if (method === "notifications/cancelled" && turn === binding.turn && isRpcId(cancelled)) {
             const post = binding.held.get(cancelled);
-            if (post?.settleLost()) post.notifyLost();
+            if (post?.settleLost()) post.notifyLost(false);
           }
           answer(res, 202);
           return;

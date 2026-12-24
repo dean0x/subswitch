@@ -6,7 +6,7 @@ import * as events from "../../src/provider-events.js";
 const statusByCode = {
   bad_id: 400, invalid_request: 400, stop_sequences_unsupported: 400, forced_tool_choice: 400,
   image_unsupported: 400, document_unsupported: 400, devin_not_signed_in: 401, permission_denied: 403,
-  tool_list_changed: 409, system_text_changed: 409, tool_results_mismatch: 409, result_not_used: 409,
+  tool_list_changed: 409, system_text_changed: 409, tool_results_mismatch: 409, result_not_used: 409, hold_timeout: 409,
   builtin_tool_blocked: 409, model_unavailable: 409, request_already_failed: 409, refusal: 409,
   prompt_too_large: 413, tool_result_too_large: 413,
   quota: 429, empty_reply: 429, busy: 429, process_cap: 429, conversation_cap: 429, conversation_busy: 429, eviction_pending: 429,

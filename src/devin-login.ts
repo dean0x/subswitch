@@ -1,7 +1,6 @@
 import { runAcpLogin } from "./acp-login.js";
-import { DEFAULT_ACP_HOLD_MS } from "./config.js";
 import { checkDevinConfigSource, devinConfigSourceRefusal } from "./devin-config-source.js";
-import { DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
+import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { devinErrorReply } from "./devin-errors.js";
 import { checkDevinState, withDevinCommandFolders } from "./devin-workspace.js";
 import type { LoginDeps } from "./login.js";
@@ -14,7 +13,7 @@ const notice = [
   'The Acceptable Use Policy forbids use "as a part of any effort to compete with us or build a competitive product".',
   "Cognition can suspend or end your access without notice. The risk stays with your Devin account.",
   "The full Claude Code request text, CLAUDE.md files, tool descriptions and tool results go to Cognition through Devin.",
-  `All tool results of one reply must come back in about ${DEFAULT_ACP_HOLD_MS / 1_000} s in total. This time includes each permission prompt. Subagents and long builds often take longer.`,
+  `All tool results of one reply must come back in about ${DEVIN_DEFAULT_HOLD_MS / 1_000} s by default. This time includes each permission prompt.`,
   `One message can run for at most ${DEVIN_DEFAULT_MESSAGE_MS / 60_000} minutes and at most ${DEVIN_MAX_MESSAGE_CALLS} tool calls. Then the Devin conversation ends.`,
   "These two times are defaults.",
   "Extra usage and auto-reload on your account can cost money. Subswitch can not see them.",

@@ -10,7 +10,7 @@ import { object, ownValue, type ObjectValue } from "./plain-object.js";
 import { DEVIN_EVENTS } from "./provider-events.js";
 import { err, ok } from "./result.js";
 
-export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "refusal";
+export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "hold_timeout" | "refusal";
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
 const wrapperName = "mcp_call_tool", listTools = "mcp_list_tools";
 const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listTools]);
@@ -183,6 +183,7 @@ const conversation = {
   keepStartFault: error => error !== "model_unavailable" && error !== "relay_shutting_down",
   classifyEnd,
   lostResults,
+  expiredHoldError: "hold_timeout",
   admitPermission,
   toolIdPrefix: "toolu_devin_",
   conversationIdPrefix: "devin-",

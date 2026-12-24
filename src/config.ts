@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
-import { DEVIN_DEFAULT_MESSAGE_MS } from "./devin-contract.js";
+import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS } from "./devin-contract.js";
 import { checkDevinConfigSource, DEVIN_CONFIG_KEY, devinConfigSourceRefusal } from "./devin-config-source.js";
 import { isEnoent, readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
 import type { ProxyError } from "./errors.js";
@@ -572,6 +572,7 @@ const AgyProviderSchema = z.strictObject({
 
 const DevinProviderSchema = AgyProviderSchema.extend({
   requestTimeoutMs: AgyProviderSchema.shape.requestTimeoutMs.default(DEVIN_DEFAULT_MESSAGE_MS),
+  holdTimeoutMs: AgyProviderSchema.shape.holdTimeoutMs.default(DEVIN_DEFAULT_HOLD_MS),
   streamIdleTimeoutMs: z.number().int().positive().max(1_800_000).default(900_000),
   maxRunOutputTokens: AgyProviderSchema.shape.maxRunOutputTokens.default(128_000),
   aliases: AliasRecordSchema.default({}),

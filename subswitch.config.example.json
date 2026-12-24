@@ -58,7 +58,7 @@
       "startTimeoutMs": 30000,
       "requestTimeoutMs": 1800000,
       "streamIdleTimeoutMs": 900000,
-      "holdTimeoutMs": 150000,
+      "holdTimeoutMs": 90000,
       "conversationIdleMs": 900000,
       "maxLiveProcesses": 4,
       "maxActivePrompts": 4,

@@ -124,6 +124,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
   readonly lostResults: (context: LostResultsContext) => "refuse" | "restart";
+  readonly expiredHoldError?: E;
   readonly admitPermission: (context: PermissionContext) => AcpPermissionDecision;
   readonly toolIdPrefix: string;
   readonly conversationIdPrefix: string;
@@ -302,7 +303,8 @@ export const createAcpConversations = <E extends string, H = never>(
         readonly tail: readonly AcpHistoryMessage[]; readonly key: AcpHistoryKey; readonly base: AcpHistoryKey }
     | { readonly type: "disconnect" | "window" | "idle_deadline" | "cancel_deadline" | "shutdown" }
     | { readonly type: "permission_rejected"; readonly id: string | undefined; readonly reason: "late_tool_call" | undefined }
-    | { readonly type: "call" | "lost"; readonly turn: Turn; readonly call: AcpBridgeCall }
+    | { readonly type: "call"; readonly turn: Turn; readonly call: AcpBridgeCall }
+    | { readonly type: "lost"; readonly turn: Turn; readonly call: AcpBridgeCall; readonly expired: boolean }
     | { readonly type: "update"; readonly update: ObjectValue }
     | { readonly type: "end"; readonly turn: Turn; readonly result: TurnOutcome<PromptEnd> }
     | { readonly type: "failure"; readonly error: Failure; readonly detail?: string | undefined; readonly retryAfterSeconds?: number | undefined };
@@ -318,7 +320,7 @@ export const createAcpConversations = <E extends string, H = never>(
   const randomId = deps.randomToolId ?? (() => randomBytes(16).toString("hex"));
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
-  const recentIds = new Set<string>();
+  const recentIds = new Map<string, Failure | undefined>();
   const lateFailures = createAcpFailures<Failure>(limits.maxConversations, now, policy.repeat);
   let startRetry: (FailureDetail<E> & { readonly at: number }) | undefined;
   let closed = false;
@@ -342,12 +344,12 @@ export const createAcpConversations = <E extends string, H = never>(
     for (const { disarm } of turn.pendingReports?.values() ?? []) disarm();
     delete turn.pendingReports;
   };
-  const releaseIds = (turn: Turn): void => {
+  const releaseIds = (turn: Turn, error?: Failure): void => {
     for (const id of turn.entries.keys()) {
       liveIds.delete(id);
-      recentIds.add(id);
+      recentIds.set(id, error);
       if (recentIds.size > RECENT_IDS) {
-        const oldest = recentIds.values().next().value;
+        const oldest = recentIds.keys().next().value;
         if (oldest !== undefined) recentIds.delete(oldest);
       }
     }
@@ -396,7 +398,11 @@ export const createAcpConversations = <E extends string, H = never>(
     const stopped = refusal === undefined ? stopSession() : refusal().then(stopSession, stopSession);
     if (turn !== undefined) {
       stopTimers(turn);
-      releaseIds(turn);
+      const holdError = error === policy.expiredHoldError ? policy.expiredHoldError : undefined;
+      releaseIds(turn, holdError);
+      if (holdError !== undefined && prior.type === "answering") {
+        for (const { use } of prior.entries) if (recentIds.has(use.id)) recentIds.set(use.id, holdError);
+      }
       const limitBasis = error === undefined ? undefined : policy.limitBasis?.(error);
       const failed = limitBasis === undefined ? "error" : "quota";
       record(slot, turn, error === undefined ? "cancelled" : failed, limitBasis, retryAfterSeconds);
@@ -702,7 +708,7 @@ export const createAcpConversations = <E extends string, H = never>(
       callWindow: () => slot.turn !== turn ? "closed" : (slot.state.type === "starting" || slot.state.type === "preparing")
         ? "not_started" : open(slot.state) ? "open" : "closed",
       hold: (call) => dispatch(slot, { type: "call", turn, call }),
-      lost: (call) => { dispatch(slot, { type: "lost", turn, call }); },
+      lost: (call, expired) => { dispatch(slot, { type: "lost", turn, call, expired }); },
       fail: (error) => { dispatch(slot, { type: "failure", error }); },
     }, permissionTools: new Set(body.tools.map(({ name }) => name)), entries: new Map(), requests: new Set(), reportedCalls: new Map(), openCalls: new Set(),
     keys: new Set([key]), budget, priorOutputBytes: budget.outputBytes, permissionRound: 0,
@@ -824,7 +830,8 @@ export const createAcpConversations = <E extends string, H = never>(
       case "lost":
         if (turn === event.turn) {
           const entries = slot.state.type === "answering" ? slot.state.entries : turn.entries.values();
-          for (const { call } of entries) if (call === event.call) { stop(slot, "result_not_used"); break; }
+          const error = (event.expired ? policy.expiredHoldError : undefined) ?? "result_not_used";
+          for (const { call } of entries) if (call === event.call) { stop(slot, error); break; }
         }
         break;
       case "update": handleUpdate(slot, event.update); break;
@@ -940,7 +947,8 @@ export const createAcpConversations = <E extends string, H = never>(
       const decision = policy.lostResults({ suffix, lostIds, matchedHeld: held !== undefined, hasForeign });
       if (decision !== "restart" || hasForeign || held !== undefined) {
         if (held !== undefined) stop(held, "result_not_used", true, false);
-        return err("result_not_used");
+        const error = hasForeign || held !== undefined ? undefined : lostIds.map(id => recentIds.get(id)).find(value => value !== undefined);
+        return err(error ?? "result_not_used");
       }
     }
     if (!priorKey.ok) return err(priorKey.error);

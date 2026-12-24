@@ -40,7 +40,7 @@ const listen = async (t: TestContext, configs = [PRIMARY]) => {
     const entry = entries[options.entry ?? 0];
     assert.ok(entry);
     const calls: AcpBridgeCall[] = [];
-    const lost: AcpBridgeCall[] = [];
+    const lost: (boolean | undefined)[] = [];
     const failures: string[] = [];
     const events = new AbortController();
     const turn: AcpBridgeTurn = { ...(options.callBudget === undefined ? {} : { callBudget: options.callBudget }), tools: [TOOL], callWindow: () => "open", hold: (call) => {
@@ -48,7 +48,7 @@ const listen = async (t: TestContext, configs = [PRIMARY]) => {
       if (options.autoAnswer ?? true) call.answer(TOOL_RESULT);
       events.abort();
       return ok(undefined);
-    }, lost: (call) => lost.push(call), fail: (error) => failures.push(error) };
+    }, lost: (_call, expired?: boolean) => lost.push(expired), fail: (error) => failures.push(error) };
     const joined = entry.bridge.bind({ port: address.port, bridgeName: "ssabcdefghijklmnop",
       process: { exited: new Promise(() => {}) }, conversationId: `sample-${++next}`, maxHeldCalls: options.maxHeldCalls ?? 1,
       maxTurnCalls: options.maxTurnCalls ?? 5, holdTimeoutMs: options.autoAnswer === false ? 100 : 2_500, currentTurn: () => turn });
@@ -220,7 +220,7 @@ it("expires an unresolved call while the owner checks the result", async (t) => 
   assert.equal(held.isOpen(), true);
   t.mock.timers.tick(1);
   await declined(await pending, 1);
-  assert.equal(target.lost.length, 1);
+  assert.deepEqual(target.lost, [true]);
   assert.equal(held.answer(TOOL_RESULT), false);
 });
 

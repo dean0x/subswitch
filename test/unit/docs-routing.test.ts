@@ -4,7 +4,7 @@ import { rm } from "node:fs/promises";
 import { it } from "node:test";
 import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
 import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
-import { DEFAULT_ACP_HOLD_MS, FileConfigSchema, providerState } from "../../src/config.js";
+import { FileConfigSchema, providerState } from "../../src/config.js";
 import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { runDevinLogin } from "../../src/devin-login.js";
@@ -242,13 +242,15 @@ it("TP-148 and TP-180 keep the README in sync with the login notice", async t =>
 
 it("TP-82 and TP-180 state Devin model checks, late results, and configurable limits", () => {
   const defaults = FileConfigSchema.shape.providers.unwrap().shape.devin.parse({});
-  assert.equal(defaults.holdTimeoutMs, DEFAULT_ACP_HOLD_MS);
+  assert.equal(defaults.holdTimeoutMs, 90_000);
+  assert.equal(FileConfigSchema.shape.providers.unwrap().shape.agy.parse({}).holdTimeoutMs, 150_000);
   assertClaims(devinLimits, [
     ...DEVIN_FAMILIES.map(({ id }) => `\`${DEVIN_MODEL_QUALIFIER}${id}\``),
     "`subswitch models` does not know which models the account offers.",
     "The refusal fallback model is not known.",
     "The tool list (`mcp_list_tools`) does not count toward the message's tool call limit.",
     `${defaults.streamIdleTimeoutMs / 60_000} minutes without a Devin update`, DEVIN_ERRORS.result_not_used.text,
+    DEVIN_ERRORS.hold_timeout.text,
   ]);
   for (const [key, value] of Object.entries(defaults)) {
     if (typeof value === "number") assertClaims(devinConfig, [`| \`providers.devin.${key}\` | \`${value}\` |`]);

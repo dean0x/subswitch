@@ -65,7 +65,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
       answer: ({ content }) => { answers.push([id, content[0]?.text]); return true; } };
     return turn.hold(lastCall);
   };
-  const lose = () => { assert.ok(lastCall); context.currentTurn()?.lost(lastCall); };
+  const lose = (expired = false) => { assert.ok(lastCall); context.currentTurn()?.lost(lastCall, expired); };
   return { session, context, operations, prompts, update, call, lose, answers,
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
