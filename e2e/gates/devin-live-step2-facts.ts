@@ -17,15 +17,16 @@ const keys = (row: unknown) => Object.keys(object(row) ?? {}).slice(0, 32).map(k
 const nameKey = "cognition.ai/inferenceToolName";
 const inference = (call: ObjectValue) => object(call._meta)?.[nameKey];
 const hasIdentity = (call: ObjectValue) => call.name != null || call.rawInput != null || inference(call) != null;
-const listTool = "mcp_list_tools";
+const listNames = ["mcp_list_servers", "mcp_list_tools"] as const;
+type ListName = typeof listNames[number];
 const wrapper = "mcp_call_tool";
-const knownNames: ReadonlySet<unknown> = new Set([wrapper, listTool]);
+const knownNames: ReadonlySet<unknown> = new Set([wrapper, ...listNames]);
 const correctName = (call: ObjectValue, name: string) => inference(call) === name && (call.name == null || call.name === name);
 export const canaryTools = { edit: ["edit", "write"], read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"], skill: ["skill"] } as const;
 // Tool names of Devin 3000.18.2. The report gives a name only if it is in this list.
 const builtinNames = ["add_workspace_directory", "apply_patch", "ask_user_question", "browser_preview", "browser_tab",
   "close_browser_preview", "code_search", "exit_plan_mode", "find_file_by_name", "get_output", "glob", "grep", "kill_shell",
-  "mcp_list_servers", "mcp_read_resource", "notebook_edit", "notebook_read", "read_page_content", "read_subagent", "request_scope", "run_subagent",
+  "mcp_read_resource", "notebook_edit", "notebook_read", "read_page_content", "read_subagent", "request_scope", "run_subagent",
   "scripted_tools", "shell_command", "sidekick", "todo", "todo_write", "update_goal", "update_plan", "view_image",
   "web_search", "write_plan", "write_to_process"] as const;
 const inputNames = ["command", "content", "cwd", "description", "file_path", "input", "new_string", "old_string", "patch", "path",
@@ -35,7 +36,7 @@ const metaNames = ["approvedCallId", "askRule", "autoConfirmed", "editableComman
   "permissionReason", "permissionRule", "permissionType", "preview_content_type", "preview_is_shell_command", "requestedPermissions",
   "resourceTitle", "serverDisplayName", "toolArgs", "toolDestructive", "toolInputBytes", "toolInputTruncated", "toolName", "toolReadOnly",
   "toolTitle"] as const;
-const reportedNames = [wrapper, listTool, ...Object.values(canaryTools).flat(), ...builtinNames] as const;
+const reportedNames = [wrapper, ...listNames, ...Object.values(canaryTools).flat(), ...builtinNames] as const;
 const closedName = (value: unknown) => reportedNames.find(name => name === value) ?? (value == null ? "absent" : "other");
 const plain = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/gu, "");
 const directTool = (value: unknown, bridge: string, tools: ReadonlySet<string>) =>
@@ -92,7 +93,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const order = { O2: [] as string[], O3: [] as string[], O4: [] as string[], O5: [] as string[], O6: [] as string[], O7: [] as string[],
     O8: [] as string[], O9: [] as string[], O12: [] as string[], O14: [] as string[], O15: [] as string[], O16: [] as string[] };
   const blank = (): { state: Form; fields: string[] } => ({ state: "not_seen", fields: [] });
-  const forms = { direct_name: blank(), mcp_list_tools: blank() };
+  const forms = { direct_name: blank(), mcp_list_servers: blank(), mcp_list_tools: blank() };
   const directTools = new Set<unknown>();
   const options = new Set<string>(), bypass = new Set<string>(), usageFields = new Set<string>();
   const turns: { durationMs: number; silenceMs: number }[] = [];
@@ -101,7 +102,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const relayStops = new Map<string, { code: DevinLegError; reports: number }[]>();
   const callNumbers = new Map<string, number>();
   let rowName = "roundtrip", nextCall = 0;
-  const pendingLists = new Map<string, ObjectValue>();
+  const pendingLists = new Map<string, { name: ListName; call: ObjectValue }>();
   const recordTool = (call: ObjectValue, id: string | undefined, kind: Parameters<typeof shape>[2], bridge: string) => {
     const entry = toolReports.get(rowName) ?? { reports: [], omitted: 0 };
     toolReports.set(rowName, entry);
@@ -155,7 +156,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const usage = (value: unknown) => { keys(value).forEach(key => usageFields.add(key)); latest = readCounts(value, true) ?? latest; };
   type Identity = { readonly parts: ObjectValue; readonly accounted: string | undefined };
   const closeRow = () => {
-    for (const call of pendingLists.values()) { form(listTool, "different_form", call); surprise("list_form"); }
+    for (const { name, call } of pendingLists.values()) { form(name, "different_form", call); surprise("list_form"); }
     pendingLists.clear();
   };
   type Permission = { ended: boolean };
@@ -210,7 +211,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       const parts = prior === undefined || type === "tool_call" ? call : devinProfile.conversation.partialCalls?.merge(call, prior.parts, bridge) ?? call;
       const raw = object(parts.rawInput), meta = inference(parts), name = parts.name;
       const names = [name, meta, call.name, inference(call)].filter(value => value != null);
-      const list = names.includes(listTool);
+      const lists = listNames.filter(name => names.includes(name));
       const isDirect = (value: unknown) => directTool(value, bridge, tools) !== undefined;
       const client = names.some(value => value === wrapper || isDirect(value));
       const direct = raw !== undefined && typeof meta === "string" && correctName(parts, meta) ? directTool(meta, bridge, tools) : undefined;
@@ -228,17 +229,20 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       const waits = client && !perm && id !== undefined && (type === "tool_call" || prior !== undefined) && (status == null || status === "pending")
         && partial?.awaitsInput(partial.merge(parts, undefined, bridge), bridge) === true;
       if (id !== undefined && (identified || prior !== undefined)) known.set(id, { parts, accounted: earlierHost ?? candidate });
-      if (list) {
+      if (lists.length > 0) {
         listed = true; listAsked ||= perm;
         if (perm) { note("O5", "list_permission"); surprise("list_permission"); }
         if (id !== undefined) pendingLists.delete(id);
-        if (!perm) note("O5", listTool);
-        const exactName = correctName(parts, listTool);
         const count = raw === undefined ? -1 : Object.keys(raw).length;
-        const exact = exactName && (count === 0 || count === 1 && bridge !== "" && raw?.server_name === bridge);
-        if (!perm && id !== undefined && exactName && parts.rawInput == null && (status == null || status === "pending")) pendingLists.set(id, call);
-        else if (!exact || id === undefined) { form(listTool, "different_form", call); surprise("list_form"); }
-        else if (!perm) form(listTool, "confirmed", call);
+        for (const list of lists) {
+          if (!perm) note("O5", list);
+          const exactName = correctName(parts, list);
+          const exact = exactName && (count === 0 || list === "mcp_list_tools" && count === 1 && bridge !== "" && raw?.server_name === bridge);
+          if (!perm && id !== undefined && exactName && parts.rawInput == null && (status == null || status === "pending")) {
+            pendingLists.set(id, { name: list, call });
+          } else if (!exact || id === undefined) { form(list, "different_form", call); surprise("list_form"); }
+          else if (!perm) form(list, "confirmed", call);
+        }
       }
       if (host && id !== undefined && offered !== undefined) callTools.set(id, offered);
       if ((host || waits) && (perm || type === "tool_call")) {
@@ -261,7 +265,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           surprise("tool_ran");
         }
       }
-      if (client && !host && !waits && !list && !otherServer) surprise("call_form");
+      if (client && !host && !waits && lists.length === 0 && !otherServer) surprise("call_form");
       if (after) note("O6", "late_tool_status");
       if (errorTool) note("O14", call.status === "failed" || call.status === "completed" ? call.status : "other_status");
     } else if (row.id !== undefined && typeof method === "string" && !perm) {

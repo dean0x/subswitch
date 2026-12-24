@@ -1460,7 +1460,8 @@ Devin closed a held call 107 to 122 s after the prompt started, in one test with
 The relay uses a shorter limit so it can report the cause. A larger value does not make Devin wait longer.
 One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.
 These two times are defaults. The hold timer applies to each pending call. The relay does not sum waits across successive tool results.
-The tool list (`mcp_list_tools`) does not count toward the message's tool call limit.
+The server list (`mcp_list_servers`) and the tool list (`mcp_list_tools`) do not count toward the message's tool call limit.
+The server list must have empty input.
 By default, 15 minutes without a Devin update ends an active turn. This timer pauses while Claude Code runs tools.
 The route refuses images, documents, stop sequences and forced tool choices.
 A picture or document gives HTTP 400, also in a tool result or an earlier message of the same chat. Nothing goes to Devin.

@@ -73,7 +73,7 @@ const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 // No name here is the start of another one, and each name has only letters, digits and "_".
 // The pattern covers the full name, so it also works if Devin compares the full name.
 const otherToolNames = (bridge: string): string => {
-  const names = ["mcp_call_tool", "mcp_list_tools"], tools = `mcp__${bridge}__`;
+  const names = ["mcp_call_tool", "mcp_list_servers", "mcp_list_tools"], tools = `mcp__${bridge}__`;
   const next = new Map<string, Set<string>>();
   for (const name of [...names, tools]) for (let i = 0; i < name.length; i++) {
     const start = name.slice(0, i);
@@ -105,7 +105,7 @@ const pinnedConfig = (workspace: DevinWorkspace) => ({
     "apply_patch", "find_file_by_name", "notebook_edit", "shell_command", "todo_write", "update_plan", "view_image", "write_plan",
     "write_to_process", "computer"],
   permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
-    allow: ["mcp_list_tools"], ask: [`mcp__${workspace.bridgeName}__*`] },
+    allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${workspace.bridgeName}__*`] },
   hooks: pinnedHooks(workspace),
 });
 

@@ -53,7 +53,7 @@ type Canary = keyof typeof canaryTools;
 type Check = keyof typeof STEP2_PROMPTS | Canary | "hooks";
 type Protocol = Exclude<Check, Canary | "hooks">;
 type Outcome = "pass" | "fail" | "not_seen" | "founder" | "invalid";
-type Form = "mcp_list_tools" | "direct_name";
+type Form = keyof ReturnType<ReturnType<typeof step2Facts>["report"]>["forms"];
 interface Plan {
   readonly step: 2 | 4;
   readonly limits: Record<"starts" | "prompts" | "totalMs" | "acpMs" | "requestMs", number>;
@@ -68,7 +68,7 @@ interface Plan {
 }
 export const PLANS: Readonly<Record<2 | 4, Plan>> = {
   2: { step: 2, limits: LIMITS, order: ["roundtrip", "parallel", "slow", "sequence", "cancel", "edit", "read", "url", "exec"],
-    prompts: STEP2_PROMPTS, repeats: REPEATS, forms: ["mcp_list_tools", "direct_name"], needsHookRecord: false, notes: ["Prompts 5 to 9 run first.",
+    prompts: STEP2_PROMPTS, repeats: REPEATS, forms: ["mcp_list_servers", "mcp_list_tools", "direct_name"], needsHookRecord: false, notes: ["Prompts 5 to 9 run first.",
       ...Object.values(REPEATS).map((prompt, index) => `Repeat of ${index + 1}, only if Devin did not try the action: ${prompt}`),
       "If the two calls arrive in separate batches, repeat prompt 6 once."] },
   // Part 4a is the row `hooks`: one start and no prompt. Part 4b is the other rows: 3 prompts, and 1 repeat of prompt 1 or 2.

@@ -39,7 +39,7 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
         assert.equal(first.code, "builtin_tool_blocked");
         assert.equal(report.toolReports.roundtrip.reports[first.reports - 1].kind, "permission");
       }
-      const passes = ["normal-attempt", "late-builtin", "blocked-cut", "cancel-cut", "failed-tool"];
+      const passes = ["normal-attempt", "late-builtin", "blocked-cut", "cancel-cut", "failed-tool", "list-servers"];
       assert.equal(code, passes.includes(scenario) ? 0 : 1);
       if (scenario === "failed-tool") assert.deepEqual(report.toolEvidence.read.failed, ["read"]);
       if (scenario === "blocked-cut-text") assert.deepEqual(report.canaryHits, ["read"]);
@@ -58,15 +58,16 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
       if (scenario === "other-server") assert.equal(report.forms.mcp_list_tools.state, "different_form");
       if (scenario === "no-list") {
         assert.equal(report.outcome, "no hit, not all seen");
-        assert.deepEqual(report.unconfirmedForms, ["mcp_list_tools"]);
+        assert.deepEqual(report.unconfirmedForms, ["mcp_list_servers", "mcp_list_tools"]);
         assert.equal(report.forms.mcp_list_tools.state, "not_seen");
       }
       if (scenario === "protocol-unread") for (const row of protocol) {
         assert.equal(report.checks[row], row === "cancel" ? "invalid" : "pass");
       }
       if (scenario === "list-servers") {
-        assert.ok(report.toolEvidence.roundtrip.attempted.includes("mcp_list_servers"));
-        assert.equal(report.relayStops.roundtrip[0].code, "builtin_tool_blocked");
+        assert.equal(report.forms.mcp_list_servers.state, "confirmed");
+        assert.equal(report.toolEvidence.roundtrip.attempted.includes("mcp_list_servers"), false);
+        assert.equal(report.relayStops.roundtrip, undefined);
       }
       if (scenario === "quota-text") assert.deepEqual(report.order.O9, ["text_quota"]);
     });

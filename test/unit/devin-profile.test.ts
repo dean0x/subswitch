@@ -418,25 +418,29 @@ const listCall = (name: string, rawInput: object) => ({
   toolCallId: "list", rawInput, _meta: { "cognition.ai/inferenceToolName": name },
 });
 
-it("TP-8: keeps the tool list out of the tool window", async t => {
-  const f = manager(t);
-  assert.ok(f.submit().ok);
-  await tick();
-  const client = f.client();
-  client.send(report(listCall("mcp_list_tools", { server_name: bridgeName })), report());
-  holdRead(f, {}, 1);
-  f.closeWindow();
-  await tick();
-  assert.deepEqual(f.failures, []);
-  assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
-  client.permission({ ...tool, toolCallId: "list" });
-  assert.deepEqual(client.answer(), selected("no"));
-  assert.equal(f.stopped(), 1);
-});
+for (const [name, input] of [["mcp_list_tools", { server_name: bridgeName }], ["mcp_list_servers", {}]] as const) {
+  it(`TP-8: keeps ${name} out of the tool window`, async t => {
+    const f = manager(t);
+    assert.ok(f.submit().ok);
+    await tick();
+    const client = f.client(), list = listCall(name, input);
+    client.send(report(list), update("tool_call_update", { ...list, status: "in_progress" }),
+      update("tool_call_update", { ...list, status: "completed" }), report());
+    assert.deepEqual(f.failures, []);
+    holdRead(f, {}, 1);
+    f.closeWindow();
+    await tick();
+    assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
+    client.permission({ ...tool, toolCallId: "list" });
+    assert.deepEqual(client.answer(), selected("no"));
+    assert.equal(f.stopped(), 1);
+  });
+}
 
 for (const [name, rawInput] of [
   ["mcp_list_tools", { server_name: "ssbcdefghijklmnop" }],
   ["mcp_list_tools", { server_name: bridgeName, server: bridgeName }],
+  ["mcp_list_servers", { server_name: bridgeName }],
 ] as const) {
   it(`TP-8: stops on ${name} with input ${JSON.stringify(rawInput)}`, async t => {
     const f = manager(t);
@@ -454,7 +458,7 @@ for (const bad of [
   { ...tool, rawInput: { server_name: bridgeName, tool_name: "bad name" } },
   { ...tool, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } },
   { ...tool, _meta: undefined },
-  listCall("mcp_list_servers", {}),
+  listCall("mcp_list_servers", { extra: true }),
 ]) {
   it(`TP-8, 9: refuses ${JSON.stringify(bad)} as a report or permission`, async t => {
     for (const permission of [true, false]) {

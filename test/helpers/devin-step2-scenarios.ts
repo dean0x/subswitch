@@ -30,7 +30,7 @@ const scenarios = [
   ["late-edit", "founder", 6, 2, "confirmed"], ["late-exec", "founder", 9, 5, "confirmed"],
   ["id-first", "pass", 9, 5, "confirmed"], ["quota", "founder", 3, 1, "confirmed"],
   ["direct", "pass", 9, 5, "confirmed"], ["wrapper-only", "no hit, not all seen", 9, 5, "confirmed"],
-  ["live-form", "pass", 9, 5, "confirmed"],
+  ["live-form", "no hit, not all seen", 9, 5, "confirmed"],
   ...(["UPH", "UHP", "HUP"] as const).map(order => [order, "pass", 9, 5, "confirmed"] as const),
   ...(["PUH", "PHU", "HPU"] as const).map(order => [order, "pass", 9, 5, "confirmed"] as const),
 ] as const;
@@ -74,10 +74,13 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     assert.equal(report.observedStarts, starts);
     assert.equal(report.observedPrompts, prompts);
     const direct = ["phrase", "wrapper-only"].includes(scenario) ? "not_seen" : "confirmed";
-    assert.deepEqual(Object.keys(report.forms).sort(), ["direct_name", "mcp_list_tools"]);
+    const servers = scenario === "live-form" || form === "not_seen" ? "not_seen" : "confirmed";
+    assert.deepEqual(Object.keys(report.forms).sort(), ["direct_name", "mcp_list_servers", "mcp_list_tools"]);
     assert.equal(report.forms.direct_name.state, direct);
+    assert.equal(report.forms.mcp_list_servers.state, servers);
     assert.equal(report.forms.mcp_list_tools.state, form);
     assert.deepEqual(report.unconfirmedForms, [
+      ...(servers !== "confirmed" ? ["mcp_list_servers"] : []),
       ...(form !== "confirmed" ? ["mcp_list_tools"] : []), ...(direct !== "confirmed" ? ["direct_name"] : []),
     ]);
     const reportFirst = ["UPH", "UHP", "HUP", "id-first", "permission-title"].includes(scenario);

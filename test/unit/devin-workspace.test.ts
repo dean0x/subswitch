@@ -65,12 +65,12 @@ const pinned = (bridge: string, { start, matcher, block }: ReturnType<typeof hoo
     "apply_patch", "find_file_by_name", "notebook_edit", "shell_command", "todo_write", "update_plan", "view_image", "write_plan",
     "write_to_process", "computer"],
   permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
-    allow: ["mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
+    allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
   hooks: { SessionStart: [{ hooks: [{ type: "command", command: start }] }],
     PreToolUse: [{ matcher, hooks: [{ type: "command", command: block, timeout: 60, fail_closed: true }] }] },
 });
 
-it("pins the private config with only the tool list allowed", async (t) => {
+it("pins the private config with only list calls allowed", async (t) => {
   const maker = await prepare(await stateFor(t));
   const folders = await create(maker);
   const text = await readFile(configPath(folders), "utf8");
@@ -82,13 +82,13 @@ it("blocks each tool name that is not one of our MCP names", async (t) => {
   const { matcher } = hooksOf(await readFile(configPath(folders), "utf8"));
   // It is not known if Devin searches in the name or compares the full name. The result must be the same.
   const search = new RegExp(matcher, "u"), full = new RegExp(`^(?:${matcher})$`, "u");
-  const own = `mcp__${folders.bridgeName}__`, permitted = ["mcp_call_tool", "mcp_list_tools"];
+  const own = `mcp__${folders.bridgeName}__`, permitted = ["mcp_call_tool", "mcp_list_servers", "mcp_list_tools"];
   for (const name of [...permitted, `${own}Read`, `${own}exec`]) {
     assert.deepEqual([search.test(name), full.test(name)], [false, false], name);
   }
   for (const name of ["", "m", "mcp", "mcp_", "mcp__", own.slice(0, -1), `mcp__other__Read`, `x${own}Read`, own.toUpperCase(),
     ...permitted.flatMap(value => [value.slice(0, -1), `${value}2`, `${value}\n`, `x${value}`, ` ${value}`, value.toUpperCase()]),
-    ...pinned("", { start: "", matcher: "", block: "" }).disabled_tools, "mcp_list_servers", "new_tool", "Read", "exec\n", "\nmcp_call_tool"]) {
+    ...pinned("", { start: "", matcher: "", block: "" }).disabled_tools, "new_tool", "Read", "exec\n", "\nmcp_call_tool"]) {
     assert.deepEqual([search.test(name), full.test(name)], [true, true], JSON.stringify(name));
   }
 });

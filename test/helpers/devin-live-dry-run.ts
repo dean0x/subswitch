@@ -249,9 +249,11 @@ export async function dryDevinTurn(optsIn: {
           report("tool_call_update", { toolCallId: id, rawInput });
         } else if (!split) report("tool_call", shape);
         if (bad) report("tool_call_update", { toolCallId: id, name: "other" });
-        if (first && scenario === "list-servers") report("tool_call", { toolCallId: `${id}-servers`, rawInput: {},
-          _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" } });
         if (first && !["no-list", "live-form"].includes(scenario)) {
+          const servers = { toolCallId: `${id}-servers`, _meta: { "cognition.ai/inferenceToolName": "mcp_list_servers" }, rawInput: {} };
+          report("tool_call", servers);
+          statusUpdate(servers, "in_progress");
+          statusUpdate(servers, "completed");
           const shape = { toolCallId: `${id}-list`, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" },
             rawInput: bad ? { unexpected: true } : { server_name: scenario === "other-server" ? "other" : bridge } };
           const { rawInput, ...identity } = shape;

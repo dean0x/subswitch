@@ -251,9 +251,9 @@ If the chat stopped or the reply did not end normally, the next row starts a new
 `causes` gives the first reason for each row that did not pass, such as `list_form`, `empty_reply`, or `not_run`.
 `notPassed` gives the row, result, and reason. A row that did not pass prevents a pass for the run.
 The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-priority result applies.
-If only canary rows or the forms `mcp_list_tools` and `direct_name` are unconfirmed, the total is `no hit, not all seen`.
+If only canary rows or the forms `mcp_list_servers`, `mcp_list_tools` and `direct_name` are unconfirmed, the total is `no hit, not all seen`.
 `notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
-Remove each unconfirmed part before the merge. A chat stops if Devin lists its servers.
+Remove each unconfirmed part before the merge.
 Form `direct_name` is a client tool that Devin calls as `mcp__<bridge>__<tool>`, not through `mcp_call_tool`.
 It is `confirmed` only after the bridge returns the client result of such a call.
 It is `different_form` if another tool name contains our bridge or tool name.
@@ -268,7 +268,7 @@ For each row, `toolReports` records the form of up to 64 reports, with closed wo
 `otherCallFields` gives the name, type and size of up to 8 other fields of the report, for example `content`. It never gives the value.
 A size of 0 is an empty text, list or object. An unknown field name is `other`.
 `omitted` counts the reports after the first 64. `relayStops` gives the relay codes and the report count at each stop.
-`forms.mcp_list_tools` gives the result and field list for the tool list.
+`forms.mcp_list_servers` and `forms.mcp_list_tools` give the result and field list for each list call.
 `usage.prompts` gives the last token counts for each prompt that ends with counts, up to 14 prompts.
 Prompt 6 asks for 20 animals. Prompt 7 asks for one word.
 If a count falls within a chat, `usage.scope` is `per_prompt`.

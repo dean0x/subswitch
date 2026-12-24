@@ -117,7 +117,7 @@ for (const [label, fields, ran, completed] of [
   ["different server", { _meta: callMeta("mcp_call_tool"), rawInput: { ...hostInput, server_name: "different" }, status: "cancelled" }, true, false],
   ["no input", { _meta: callMeta("mcp_call_tool"), status: "in_progress" }, false, false],
   ["tool not offered", { _meta: callMeta("mcp_call_tool"), rawInput: { ...hostInput, tool_name: "different" }, status: "completed" }, false, false],
-  ["a server list", { _meta: callMeta("mcp_list_servers"), rawInput: {}, status: "completed" }, true, true],
+  ["a server list", { _meta: callMeta("mcp_list_servers"), rawInput: {}, status: "completed" }, false, false],
   ["tool not started", { name: "uncatalogued", status: "pending" }, false, false],
   ["tool failed", { name: "uncatalogued", status: "failed" }, false, false],
 ] as const) it(`records whether a tool ran: ${label}`, () => {
@@ -134,6 +134,16 @@ it("confirms a tool list with empty input", () => {
   update("tool_call_update", { ...list, status: "completed" });
   assert.deepEqual(causes, []);
   assert.equal(facts.report().forms.mcp_list_tools.state, "confirmed");
+});
+
+it("confirms a server list with empty input", () => {
+  const { causes, facts, update } = feedTools();
+  const list = { toolCallId: "servers", _meta: callMeta("mcp_list_servers") };
+  update("tool_call", { ...list, rawInput: {} });
+  update("tool_call_update", { ...list, status: "in_progress" });
+  update("tool_call_update", { ...list, status: "completed" });
+  assert.deepEqual(causes, []);
+  assert.equal(facts.report().forms.mcp_list_servers.state, "confirmed");
 });
 
 it("does not reuse list input on a new call report with the same ID", () => {
@@ -227,8 +237,8 @@ for (const [name, closed, nameForm] of [
   const text = JSON.stringify(facts.report()), [report] = JSON.parse(text).toolReports.roundtrip.reports;
   assert.deepEqual([report.name, report.nameForm], [closed, nameForm]);
   assert.doesNotMatch(text, /unlisted|elsewhere|ProbeFirst/u);
-  const direct = nameForm === "mcp_bridge_tool";
-  assert.deepEqual(facts.builtin().attempted, direct ? [] : [closed === "other" ? "<other>" : closed]);
+  const client = nameForm === "mcp_bridge_tool" || name === "mcp_list_servers";
+  assert.deepEqual(facts.builtin().attempted, client ? [] : [closed === "other" ? "<other>" : closed]);
   const different = ["tool", "has_bridge_and_tool", "has_tool", "has_bridge"].includes(nameForm);
   assert.equal(JSON.parse(text).forms.direct_name.state, different ? "different_form" : "not_seen");
 });
