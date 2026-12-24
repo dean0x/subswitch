@@ -7,6 +7,7 @@ import { hostFs, loopback } from "../../e2e/gates/devin-live-check.js";
 import type { AcpFact } from "../../src/acp-client.js";
 import type { AcpUsageSample } from "../../src/acp-usage.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
+import type { LogFields } from "../../src/logger.js";
 import { object } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import * as leg from "../../src/devin-leg.js";
@@ -35,7 +36,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
   const stateDir = join(dir, "state"), env = { PATH: fake.path, XDG_DATA_HOME: join(dir, "data") };
   await mkdir(stateDir, { mode: 0o700 });
   if (options.repository) await mkdir(join(dir, ".git"));
-  const facts: AcpFact[] = [], errors: string[] = [], usage: AcpUsageSample[] = [], events: string[] = [];
+  const facts: AcpFact[] = [], errors: string[] = [], usage: AcpUsageSample[] = [], events: string[] = [], fields: (LogFields | undefined)[] = [];
   const commands: { args: readonly string[]; cwd: string; pid: number | undefined }[] = [];
   let time = 0, cancelReplies = 0, output = "";
   const group = (pid: number, signal: NodeJS.Signals | 0): boolean => {
@@ -52,7 +53,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
   const bridge = leg.createDevinBridge();
   const route = leg.createDevinLeg({ runner, bridge, stateDir, port: http.port,
     ...(options.workspaceOptions === undefined ? {} : { workspaceOptions: options.workspaceOptions }), limits: { ...limits, ...options.limits },
-    pingIntervalMs: options.ping ?? 500, now: () => time, logger: { log: (_level, event) => { events.push(event); } },
+    pingIntervalMs: options.ping ?? 500, now: () => time, logger: { log: (_level, event, data) => { events.push(event); fields.push(data); } },
     processIdentity: { startTime: options.startTime ?? (async () => ok(startedAt)), gone },
     probe: { onError: error => errors.push(error), onFact: fact => facts.push(fact), onUsage: sample => usage.push(sample), ...options.probe },
   });
@@ -77,7 +78,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
     return (await readFile(join(folder, file), "utf8")).trim().split("\n").map(line => object(JSON.parse(line)));
   };
   const workspaces = () => readdir(join(stateDir, "devin", String(http.port)));
-  return { commands, errors, events, usage, writeWorkspace, workspaces, gone, records, advance: (ms: number) => { time += ms; },
+  return { commands, errors, events, fields, usage, writeWorkspace, workspaces, gone, records, advance: (ms: number) => { time += ms; },
     cancelled: () => cancelReplies, output: () => output,
     starts: () => commands.filter(({ args }) => args.includes("acp")).length,
     prompts: () => facts.filter(f => f.kind === "step" && f.step === "session/prompt").length,
@@ -253,6 +254,27 @@ it("TP-46 TP-47 TP-60 TP-94 TP-97 TP-98 TP-172 TP-173: batches two tools and ans
   assert.deepEqual((await readMessage(response)).content, []);
   assert.equal(f.starts(), 1);
   assert.equal(f.prompts(), 1);
+});
+
+it("continues a chat when Devin writes a long log to its error output", async t => {
+  const f = await fixture(t, "long-log");
+  const { ids, next } = await firstCall(f);
+  const [read, write] = ids;
+  assert.ok(read && write);
+  const again = await firstCall(f, next([result(read, "Read"), result(write, "Write")]));
+  assert.ok(again.ids[0]);
+  assert.equal((await f.post(again.next([result(again.ids[0], "Read")]))).status, 200);
+  assert.deepEqual([f.starts(), f.errors], [1, []]);
+});
+
+it("logs the source of a stop and the size of the error output, but no text of Devin", async t => {
+  const f = await fixture(t, "long-log-stop");
+  await row(await f.post(), "builtin_tool_blocked");
+  assert.deepEqual(f.events, ["devin_builtin_tool_blocked"]);
+  const [data] = f.fields;
+  assert.equal(data?.stopSource, "call_form");
+  assert.ok(data.errorOutputBytes !== undefined && data.errorOutputBytes >= 300_000);
+  assert.deepEqual(Object.keys(data).sort(), ["errorOutputBytes", "stopSource"]);
 });
 
 for (const [field, code] of [["tools", "tool_list_changed"], ["system", "system_text_changed"], ["result", "tool_results_mismatch"]] as const) {

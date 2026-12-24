@@ -42,7 +42,7 @@ export const DEVIN_ERRORS = {
   hold_timeout: row(409, event.holdTimeout,
     `This tool call took longer than the time limit (${DEVIN_DEFAULT_HOLD_MS / 1_000} s by default), with its permission prompt. Devin does not wait longer for a result. Send your message again. Start long work in the background.`),
   builtin_tool_blocked: row(409, event.builtinToolBlocked,
-    "Devin reported a tool call that Subswitch can not accept: a tool outside the allowed set, or a call that failed before it started. Subswitch stopped the turn. Send a new message to continue."),
+    "Devin reported a tool call that Subswitch can not accept: a tool outside the allowed set, or a call in a wrong form or order. Subswitch stopped the turn. Send a new message to continue."),
   model_unavailable: row(409, event.modelUnavailable, "Devin did not list this model."),
   request_already_failed: row(409, event.requestAlreadyFailed, "This request failed in an earlier reply."),
   prompt_too_large: row(413, event.promptTooLarge, "The prompt exceeds the Devin prompt size limit."),

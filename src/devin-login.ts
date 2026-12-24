@@ -7,6 +7,7 @@ import type { LoginDeps } from "./login.js";
 import { err } from "./result.js";
 
 const notice = [
+  "This route is experimental. A change in the Devin CLI can stop a chat at any time.",
   "Subswitch runs your own unmodified Devin CLI.",
   "Cognition does not say if this use is permitted. Two clauses can apply:",
   'Platform Terms 2.3(iii) forbids to "use the Services to create or develop any competing products or services".',

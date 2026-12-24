@@ -223,6 +223,10 @@ export async function dryDevinTurn(optsIn: {
     }
     usage(); send("LIME-READY private reply"); end();
   };
+  if (roundtrip && (scenario === "unstarted-no-retry" || scenario === "unstarted-retry")) {
+    report("tool_call_update", { toolCallId: "unstarted", _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" }, status: "failed" });
+    if (scenario === "unstarted-no-retry") { send("LIME-READY No result."); end(); return; }
+  }
   if (roundtrip && scenario === "run4") return replayRun4();
   if (roundtrip && scenario === "unnamed") {
     report("tool_call", { toolCallId: "unnamed", status: "pending" });

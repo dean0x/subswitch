@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { step2Facts } from "../../e2e/gates/devin-live-step2-facts.js";
+import { runDevinGate } from "../../e2e/gates/devin-live-check.js";
 import { runDevinStep2Evidence } from "../helpers/devin-step2-evidence.js";
+import { setup } from "../helpers/devin-step2-scenarios.js";
 
 it("counts a line if the value check cannot read all its values", () => {
   const stdout = new PassThrough();
@@ -126,6 +128,45 @@ for (const [label, fields, ran, completed] of [
   assert.equal(facts.builtin().started.length, Number(ran));
   assert.equal(facts.builtin().completed.length, Number(completed));
 });
+
+for (const name of ["mcp_call_tool", "mcp__bridge__ProbeFirst"]) {
+  it(`records a first failed update of ${name} without proof of a round trip`, () => {
+    const { facts, update, causes, stdin } = feedTools();
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } })}\n`);
+    update("tool_call_update", { toolCallId: "failed", _meta: callMeta(name), status: "failed", kind: "other", locations: [] });
+    assert.deepEqual(causes, []);
+    assert.equal(facts.report().toolReports.roundtrip?.reports[0]?.status, "failed");
+    assert.equal(facts.roundtripProven(["ProbeFirst"]), false);
+  });
+}
+
+it("does not accept a new report for a call that failed before it started", () => {
+  const { update, causes, stdin } = feedTools();
+  stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } })}\n`);
+  const call = { toolCallId: "failed", _meta: callMeta("mcp_call_tool") };
+  update("tool_call_update", { ...call, status: "failed" });
+  causes.length = 0;
+  update("tool_call", { ...call, rawInput: hostInput, status: "in_progress" });
+  assert.deepEqual(causes, ["call_form"]);
+});
+
+it("does not treat a first failed report with input and output as a client round trip", () => {
+  const { update, causes, stdin } = feedTools();
+  stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s" } })}\n`);
+  update("tool_call_update", { toolCallId: "failed", _meta: callMeta("mcp_call_tool"), rawInput: hostInput, rawOutput: {}, status: "failed" });
+  assert.deepEqual(causes, ["call_form"]);
+});
+
+for (const [scenario, status, cause] of [["unstarted-no-retry", "fail", "other_order"], ["unstarted-retry", "pass", undefined]] as const) {
+  it(`requires the full round trip after a first failed report: ${scenario}`, async t => {
+    const { args, io, out } = await setup(t);
+    assert.equal(await runDevinGate(args, io, scenario), status === "pass" ? 0 : 1);
+    const report = JSON.parse(out.at(-1) ?? "{}");
+    assert.equal(report.checks.roundtrip, status);
+    assert.equal(report.causes.roundtrip, cause);
+    assert.equal(report.toolReports.roundtrip.reports[0].status, "failed");
+  });
+}
 
 it("confirms a tool list with empty input", () => {
   const { causes, facts, update } = feedTools();

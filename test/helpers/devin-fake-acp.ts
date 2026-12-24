@@ -112,7 +112,10 @@ async function runFake(name: string, args: string[]) {
     || args[acp + 3] !== undefined && args[acp + 3] !== "--model") { process.exitCode = 2; return; }
   if (has("rejectBoth") && args.includes("--sandbox") && args.includes("--config")) { diag(); process.exitCode = 2; return; }
   let frames = 0, prompts = 0;
-  const leg = name.startsWith("leg:") ? name.slice(4) : undefined;
+  // These two write more error output than the relay keeps.
+  const longLog = { "leg:long-log": "cycles", "leg:long-log-stop": "builtin" }[name];
+  if (longLog !== undefined) process.stderr.write("x".repeat(300_000));
+  const leg = longLog ?? (name.startsWith("leg:") ? name.slice(4) : undefined);
   const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.mjs", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
   let pendingPrompt: unknown, bridgeName: string | undefined, mcpSession: string | undefined;
   const choices = new Map<unknown, (option: unknown) => void>();

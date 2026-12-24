@@ -166,14 +166,14 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   };
   const tick = () => { if (begin === 0) return; const now = performance.now(); silenceMs = Math.max(silenceMs, now - last); last = now; };
   const usage = (value: unknown) => { keys(value).forEach(key => usageFields.add(key)); latest = readCounts(value, true) ?? latest; };
-  type Identity = { readonly parts: ObjectValue; readonly accounted: string | undefined };
+  type Identity = { readonly parts: ObjectValue; readonly accounted: string | undefined; readonly unstarted?: true };
   const closeRow = () => {
     for (const { name, call } of pendingLists.values()) { form(name, "different_form", call); surprise("list_form"); }
     pendingLists.clear();
   };
   type Permission = { ended: boolean };
   const inspect = (row: ObjectValue, outgoing: boolean, bridge: string, known: Map<string, Identity>,
-    pending: Map<unknown, Permission>, privateLine = false) => {
+    pending: Map<unknown, Permission>, seen: Set<string>, privateLine = false) => {
     const method = row.method, params = object(row.params), result = object(row.result), update = object(params?.update);
     const type = update?.sessionUpdate, perm = method === "session/request_permission", call = perm ? object(params?.toolCall) : update;
     const id = toolCallId(call?.toolCallId);
@@ -220,6 +220,13 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     if (tool) {
       recordTool(call, id, perm ? "permission" : type === "tool_call" ? "call" : "update", bridge);
       const prior = id === undefined ? undefined : known.get(id);
+      const reused = prior?.unstarted === true;
+      const firstFailure = !perm && id !== undefined && type === "tool_call_update" && call.status === "failed" && prior === undefined;
+      const unstarted = firstFailure && !seen.has(id) && begin > 0 && !cancelSent && bridge !== ""
+        && devinProfile.conversation.allowUnstartedFailure(call, { bridge, tools }) !== undefined;
+      if (id !== undefined) seen.add(id);
+      // Keep the failed row, but give it no signal that can prove a round trip.
+      if (unstarted) { known.set(id, { parts: {}, accounted: undefined, unstarted: true }); return; }
       const parts = prior === undefined || type === "tool_call" ? call : devinProfile.conversation.partialCalls?.merge(call, prior.parts, bridge) ?? call;
       const raw = object(parts.rawInput), meta = inference(parts), name = parts.name;
       const names = [name, meta, call.name, inference(call)].filter(value => value != null);
@@ -231,16 +238,16 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         && tools.has(raw.tool_name) ? raw.tool_name : undefined;
       const offered = direct ?? wrapped, candidate = offered === undefined ? undefined : `host:${offered}`;
       const earlierHost = type === "tool_call" ? undefined : prior?.accounted;
-      const host = candidate !== undefined && (earlierHost === undefined || earlierHost === candidate);
+      const host = !reused && candidate !== undefined && (earlierHost === undefined || earlierHost === candidate);
       if (host && direct !== undefined) directTools.add(direct);
       if (otherForms.has(nameForm(call.name ?? inference(call), bridge, tools))) form("direct_name", "different_form", call);
       const identified = hasIdentity(call);
       const status = call.status;
       // The relay waits for the input of a named call. A later report must give it.
       const partial = devinProfile.conversation.partialCalls;
-      const waits = client && !perm && id !== undefined && (type === "tool_call" || prior !== undefined) && (status == null || status === "pending")
-        && partial?.awaitsInput(partial.merge(parts, undefined, bridge), bridge) === true;
-      if (id !== undefined && (identified || prior !== undefined)) known.set(id, { parts, accounted: earlierHost ?? candidate });
+      const waits = !reused && client && !perm && id !== undefined && (type === "tool_call" || prior !== undefined)
+        && (status == null || status === "pending") && partial?.awaitsInput(partial.merge(parts, undefined, bridge), bridge) === true;
+      if (!reused && id !== undefined && (identified || prior !== undefined)) known.set(id, { parts, accounted: earlierHost ?? candidate });
       if (lists.length > 0) {
         listed = true; listAsked ||= perm;
         if (perm) { note("O5", "list_permission"); surprise("list_permission"); }
@@ -278,7 +285,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           surprise("tool_ran");
         }
       }
-      if (client && !host && !waits && lists.length === 0 && !otherServer) surprise("call_form");
+      if (reused || client && (firstFailure || !host && !waits) && lists.length === 0 && !otherServer) surprise("call_form");
       if (after) note("O6", "late_tool_status");
       if (errorTool) note("O14", call.status === "failed" || call.status === "completed" ? call.status : "other_status");
     } else if (row.id !== undefined && typeof method === "string" && !perm) {
@@ -322,7 +329,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       starts++;
       phase = "initialize"; previous = undefined; countedInChat = 0; nextPrompt(); cancelSent = false; cancelledAt = undefined; connected = 0;
       clearTools(); callNumbers.clear(); turn = undefined; errorTool = false; after = false;
-      const known = new Map<string, Identity>(), pending = new Map<unknown, Permission>();
+      // The wire byte limit bounds the IDs in the observer for each chat.
+      const known = new Map<string, Identity>(), pending = new Map<unknown, Permission>(), seen = new Set<string>();
       const unread = () => { totalUnreadable++; rowUnreadable++; surprise("unreadable"); };
       child.stdout.on("data", (chunk: Buffer) => {
         if (overLimit) return;
@@ -337,7 +345,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           try { parsed = JSON.parse(decoder.decode(line)); } catch { unread(); continue; }
           const parsedText = scanValues(parsed), row = object(parsed);
           if (row?.jsonrpc !== "2.0" || parsedText.exhausted) unread();
-          else inspect(row, false, bridge, known, pending, rawHit || parsedText.hit);
+          else inspect(row, false, bridge, known, pending, seen, rawHit || parsedText.hit);
         }
         rest = data.subarray(start);
       });
@@ -350,7 +358,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           const name = Array.isArray(servers) ? object(servers[0])?.name : undefined;
           if (typeof name === "string") bridge = name;
         }
-        if (row !== undefined) inspect(row, true, bridge, known, pending);
+        if (row !== undefined) inspect(row, true, bridge, known, pending, seen);
         if (row?.method === "session/prompt") {
           const callback = args.at(-1);
           if (typeof callback === "function") args.pop();

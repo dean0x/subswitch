@@ -733,6 +733,73 @@ it("gives the client no call if a report with no input arrives during the last c
   assert.deepEqual([f.uses, f.failures], [[], ["builtin_tool_blocked"]]);
 });
 
+const failedUpdate = (name: string) => update("tool_call_update", named(name, { status: "failed", content: [] }));
+
+const textPart = (text: unknown = "failure") => ({ type: "content", content: { type: "text", text } });
+for (const [name, content] of ["mcp_call_tool", directName].flatMap(name => [[name, []], [name, [textPart()]], [name, [textPart(), textPart("")]]] as const)) {
+  it(`continues after the first failed update of ${name} with ${content.length} error texts`, async t => {
+    const { f, client } = await opened(t);
+    client.send(update("tool_call_update", named(name, { status: "failed", content })), report({ ...tool, toolCallId: "retry" }));
+    assert.deepEqual(f.failures, []);
+    holdRead(f, {}, 1);
+    f.closeWindow();
+    await tick();
+    assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
+  });
+}
+
+for (const action of ["in_progress", "completed", "permission"] as const) {
+  it(`refuses ${action} for a call that failed before it started`, async t => {
+    const { f, client } = await opened(t);
+    client.send(failedUpdate("mcp_call_tool"));
+    assert.deepEqual(f.failures, []);
+    if (action === "permission") {
+      client.permission(tool);
+      assert.deepEqual(client.answer(), selected("no"));
+    } else client.send(update("tool_call_update", { ...tool, status: action }));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+  });
+}
+
+for (const name of ["mcp_call_tool", directName]) {
+  it(`stops on a failed update of ${name} that can match a held call`, async t => {
+    const { f, client } = await opened(t);
+    client.send(update("tool_call_update", named(name, { toolCallId: "first", status: "failed", content: [] })));
+    assert.deepEqual(f.failures, []);
+    holdRead(f, {}, 1);
+    client.send(failedUpdate(name));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+    assert.deepEqual(f.uses, []);
+  });
+}
+
+for (const [label, fields] of [
+  ["no name", {}], ["a built-in name", named("exec")], ["an unlisted tool", named(`mcp__${bridgeName}__Write`)],
+  ["another bridge", named(`mcp__${otherServer}__Read`)], ["a different name", named(directName, { name: "exec" })],
+  ["output", named(directName, { rawOutput: "result" })], ["content", named(directName, { content: [{ type: "content" }] })],
+  ["a file change", named("mcp_call_tool", { content: [textPart(), { type: "diff", path: "fixture.txt", newText: "text" }] })],
+  ["a terminal", named("mcp_call_tool", { content: [{ type: "terminal", terminalId: "terminal" }] })],
+  ["an image", named("mcp_call_tool", { content: [{ type: "content", content: { type: "image", data: "" } }] })],
+  ["a text that is not a string", named("mcp_call_tool", { content: [textPart({})] })],
+  ["content that is not a list", named("mcp_call_tool", { content: "failure" })],
+  ["too many error texts", named("mcp_call_tool", { content: Array.from({ length: 9 }, () => textPart()) })],
+  ["input", named("mcp_call_tool", { rawInput: { server_name: bridgeName, tool_name: "Read" } })],
+  ["a built-in name and an error text", named("read", { content: [textPart()] })],
+  ["locations", named("mcp_call_tool", { locations: [{ path: "fixture.txt" }] })],
+  ["a built-in kind", named("mcp_call_tool", { kind: "execute" })],
+  ["an unknown kind", named(directName, { kind: "future" })],
+  ["output with input", named(directName, { rawInput: {}, rawOutput: "result" })],
+  ["content with input", named(directName, { rawInput: {}, content: [{ type: "content", content: { type: "text", text: "failure" } }] })],
+] as const) {
+  it(`refuses a failed update with ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(failedUpdate("mcp_call_tool"));
+    assert.deepEqual(f.failures, []);
+    client.send(update("tool_call_update", { ...fields, toolCallId: "other", status: "failed" }));
+    assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
+  });
+}
+
 for (const call of [named("exec"), named("mcp_call_tool", { name: "exec" }), named("mcp_call_tool", { status: "in_progress" })]) {
   it(`does not wait for the input of ${JSON.stringify(call)}`, async t => {
     const { f, client } = await opened(t);

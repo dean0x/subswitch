@@ -29,6 +29,22 @@ const track = (child: SampleChild, term: boolean) => {
   return { child: tracked.value, signals };
 };
 
+it("keeps the first error output, drops the rest and does not stop the child", async () => {
+  const process = new SampleChild(), signals: unknown[] = [];
+  const tracked = trackCliProcess(process, {
+    signalGroup: (_pid, signal) => { signals.push(signal); return false; }, maxStderrBytes: 4, dropExtraStderr: true,
+    stderrError: "stderr_limit", closeError: "pipe_timeout", spawnError: () => "spawn_failed",
+  });
+  assert.ok(tracked.ok);
+  for (const text of ["123", "456", "x".repeat(100_000)]) process.stderr.write(text);
+  await nextTurn();
+  assert.deepEqual(signals, []);
+  assert.equal(tracked.value.errorOutputBytes?.(), 100_006);
+  process.finish("");
+  assert.deepEqual(await tracked.value.stderr, ok(Buffer.from("1234")));
+  assert.deepEqual(await tracked.value.exited, ok({ code: 0, signal: null }));
+});
+
 const command = { timeoutMs: 100, maxBytes: 4, failed: "command_failed", aborted: "cancelled", timeout: "command_timeout",
   waitForStop: false };
 

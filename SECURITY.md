@@ -285,6 +285,7 @@ See [Cursor data and local access](README.md#cursor-data-and-local-access).
 
 ## Devin CLI sign-in
 
+The route is off by default. **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
 Use the default user config or a user config outside a repository.
 `XDG_CONFIG_HOME` selects the user config folder. `SUBSWITCH_CONFIG` selects a file.
 A project config or a file named `subswitch.config.json` cannot set `providers.devin`.
@@ -306,15 +307,21 @@ The config sets `fail_closed` for the block hook. CLI 3000.18.2 kept this key in
 The config permits only `mcp_list_servers` and `mcp_list_tools` without a permission request.
 The relay accepts only empty input for the server list.
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
+If Devin reports that a client tool call failed before it started, the chat continues. Nothing runs from such a report.
+The relay accepts only the name `mcp_call_tool` or the exact name of an offered tool, with no input, no output and at most an error text.
+The chat stops if the relay gave a permission for that call, or if a tool call came through with no report that accounts for it.
+Each later report for that call ID stops the chat. No live run has confirmed this behavior.
 
 The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.
 The relay requires `accept-edits` before the first prompt. A chat stops if its session mode changes.
 
 The watch can see a call after it runs. A stop does not prove that the tool did not run.
-Six live runs sent 29 real prompts in total, the last on 2026-12-24.
-Run 6 used the full check (step 2). It did not pass.
-The `edit` check, the tool round trip and the cancel check passed.
-No live run has passed the checks of parallel and slow tool calls.
+Seven live runs sent 40 real prompts in total, the last on 2026-12-24.
+Runs 6 and 7 used the full check (step 2). They did not pass.
+In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
+The check of one slow tool call passed in run 7.
+No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
+No live run used the real Claude Code with the real Devin.
 No built-in tool reported a start. The check found no change to a test file.
 Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
 A new Devin CLI version can change a control before Subswitch tests it.

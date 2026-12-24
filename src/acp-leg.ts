@@ -10,6 +10,7 @@ import { estimateUsage, type AcpUsage, type AcpUsageRecorder } from "./acp-usage
 import type { AcpStartTime, AcpWorkspaces } from "./acp-workspace.js";
 import type { CliProcess } from "./cli-process.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse, type AnthropicError } from "./errors.js";
+import type { AcpStopRecord } from "./acp-profile.js";
 import type { Logger } from "./logger.js";
 import { object } from "./plain-object.js";
 import type { ProviderHandler } from "./provider-handler.js";
@@ -270,7 +271,8 @@ const startSession = <W extends Workspace, E extends string, H>(
     };
     return ok({ bridgeName: workspace.bridgeName, checkControls, prompt,
       ...(acp.resolvedModel === undefined ? {} : { resolvedModel: acp.resolvedModel }),
-      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
+      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence,
+      ...(child.errorOutputBytes === undefined ? {} : { errorOutputBytes: child.errorOutputBytes }) });
   } finally { signal.removeEventListener("abort", abort); }
 };
 
@@ -306,8 +308,9 @@ ProviderHandler & { close(): Promise<void> } => {
     preparation = undefined;
     return err("start_failed" as const);
   });
-  const report = (error: Code<E>): void => {
-    logger.log("warn", errors[error].event);
+  const report = (error: Code<E>, stop?: AcpStopRecord): void => {
+    if (stop === undefined) logger.log("warn", errors[error].event);
+    else logger.log("warn", errors[error].event, stop);
     probe?.onError?.(error);
   };
   const conversations = createConversations({

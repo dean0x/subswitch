@@ -13,6 +13,7 @@ import { err, ok } from "./result.js";
 export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "hold_timeout" | "refusal";
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
 const wrapperName = "mcp_call_tool", listServers = "mcp_list_servers", listTools = "mcp_list_tools";
+const MAX_ERROR_PARTS = 8;
 const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listServers, listTools]);
 const nameKey = "cognition.ai/inferenceToolName";
 const inferenceName = (call: ObjectValue | undefined): unknown => ownValue(object(call?._meta), nameKey);
@@ -74,6 +75,23 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
   granted.set(callId, { tool, round });
   permissions.set(turn, granted);
   return true;
+};
+
+const absentOrEmpty = (value: unknown): boolean => value == null || (Array.isArray(value) && value.length === 0);
+// A failed call can give an error text. A changed file or a terminal is a sign that a tool ran.
+const onlyErrorText = (value: unknown): boolean => absentOrEmpty(value)
+  || (Array.isArray(value) && value.length <= MAX_ERROR_PARTS && (value as readonly unknown[]).every(item => {
+    const part = object(item), text = object(part?.content);
+    return part?.type === "content" && text?.type === "text" && typeof text.text === "string";
+  }));
+/** Accept only the form of a client tool call that failed before it started. The text is not kept. */
+const allowUnstartedFailure: NonNullable<Policy["allowUnstartedFailure"]> = (call, { bridge, tools }) => {
+  const name = inferenceName(call);
+  if ((call.name != null && call.name !== name) || call.rawInput != null || call.rawOutput != null
+    || !onlyErrorText(call.content) || !absentOrEmpty(call.locations) || (call.kind != null && call.kind !== "other")) return undefined;
+  if (name === wrapperName) return {};
+  const tool = directTool(name, bridge);
+  return tool !== undefined && tools.has(tool) ? { tool } : undefined;
 };
 
 const freeCall = (call: ObjectValue, bridge: string): string | undefined => {
@@ -191,6 +209,7 @@ const conversation = {
   bridgeTool,
   hasToolIdentity,
   partialCalls,
+  allowUnstartedFailure,
 } satisfies Policy;
 
 export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;

@@ -31,7 +31,7 @@ Claude Code keeps its agents, tools, permissions and execution loop.
   See [agy (per-turn route)](#agy-per-turn-route).
 - **Claude Code → Ollama:** Use an `ollama:` model name for [local models](#ollama-local-models).
   This route is on by default. A live check is still pending.
-- **Claude Code → Devin CLI:** See the [opt-in Devin route](#devin-per-conversation-route) for `devin:` names.
+- **Claude Code → Devin CLI:** See the experimental [opt-in Devin route](#devin-per-conversation-route) for `devin:` names.
 
 Default routing does not switch models or billing modes after a failure.
 Opt-in explicit routes can select another subscription profile before response commitment.
@@ -45,7 +45,7 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Z.ai for zai: models (opt-in)
                          ├─► agy for agy: models (opt-in)
                          ├─► Ollama for ollama: models (local)
-                         ├─► Devin CLI for devin: models (opt-in)
+                         ├─► Devin CLI for devin: models (opt-in, experimental)
                          └─► Anthropic for other requests
 ```
 
@@ -1408,6 +1408,7 @@ Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the b
 
 ## Devin (per-conversation route)
 
+**This route is experimental.** A change in the Devin CLI can stop a chat at any time.
 Use this route from Claude Code. The route is off by default.
 Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
 
@@ -1479,14 +1480,20 @@ The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of 
 
 Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
 The relay stops the turn at the first Devin tool call outside the allowed set that it sees.
+If Devin reports that a client tool call failed before it started, the chat continues. Nothing runs from such a report.
+The relay accepts only the name `mcp_call_tool` or the exact name of an offered tool, with no input, no output and at most an error text.
+The chat stops if the relay gave a permission for that call, or if a tool call came through with no report that accounts for it.
+Each later report for that call ID stops the chat. No live run has confirmed this behavior.
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
 **The live check is not complete.** The start checks passed on CLI 3000.18.2.
-Six live runs sent 29 real prompts in total, the last on 2026-12-24.
-Run 6 used the full check (step 2). It did not pass.
-The `edit` check, the tool round trip and the cancel check passed.
-No live run has passed the checks of parallel and slow tool calls.
+Seven live runs sent 40 real prompts in total, the last on 2026-12-24.
+Runs 6 and 7 used the full check (step 2). They did not pass.
+In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
+The check of one slow tool call passed in run 7.
+No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
+No live run used the real Claude Code with the real Devin.
 No built-in tool reported a start. The check found no change to a test file.
 No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).
@@ -2167,6 +2174,7 @@ Claude Code can then send the same request again without a stream. For 60 s, the
 | Start retry delay | 30 s | fixed | Return the start error again if a new start is due before the delay ends. |
 | Failed stream requests | 60 s; `maxConversations` records | fixed | Answer a repeat with HTTP 409 and the first error. Do not start Devin again. |
 | Version check | 5 s; 4 KiB | fixed | Refuse an over-limit version check. |
+| Error output of a Devin chat | 64 KiB | fixed | Keep the first part, count and drop the rest. The chat continues. |
 
 ### Server connection tuning
 
@@ -2435,6 +2443,9 @@ content are unrepresentable in the logger *by type* — nothing sensitive can be
 logged. When stderr is a TTY and `NO_COLOR` is unset, level and event tokens
 are colorized and a timestamp prefix is added; the key=value structure is
 unchanged.
+
+If the relay stops an `agy` or Devin chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
+Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
 
 Color behavior is controlled by three environment variables (all standard):
 `NO_COLOR` — disable color output; `FORCE_COLOR` — force color even when stderr

@@ -31,7 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
   The route accepts the system messages and the tools on demand that Claude Code 2.1.355 sends.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
-- Opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
+- Experimental opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
   After the update, stop the old relay and start it again before you turn on Devin.
   An old relay can refuse the new config or send a `devin:` request to Anthropic.
   After a failed start, wait 30 s before you retry, even if you install the CLI or sign in.

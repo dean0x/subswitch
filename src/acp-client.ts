@@ -1,5 +1,5 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind } from "./acp-profile.js";
+import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind, AcpStopSource } from "./acp-profile.js";
 import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -58,6 +58,8 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onFailure: (error: E | AcpClientError, detail?: string, retryAfterSeconds?: number) => void;
   readonly onPermissionRejected: (toolCallId: string | undefined, reason?: "late_tool_call") => void;
   readonly onFact?: (fact: AcpFact) => void;
+  /** Runs before onFailure, with the place of a protocol stop. */
+  readonly onStop?: (source: AcpStopSource) => void;
 }
 
 const isPeerError = (error: ObjectValue | undefined): error is AcpPeerError =>
@@ -159,21 +161,25 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (retryAfterSeconds === undefined) deps.onFailure(error, text);
     else deps.onFailure(error, text, retryAfterSeconds);
   };
+  const failAt = (source: AcpStopSource, error: E | AcpClientError = "acp_protocol", detail?: string): void => {
+    if (failed === undefined) deps.onStop?.(source);
+    fail(error, true, detail);
+  };
   let resolvedModel: string | undefined;
   const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
     const fault = profile.checkSession?.(kind, frame, model);
     if (fault === undefined) { resolvedModel = profile.sessionModel?.(frame) ?? resolvedModel; return true; }
-    fail(fault.error, true, fault.detail);
+    failAt("session_options", fault.error, fault.detail);
     return false;
   };
   const write = (frame: object, refusal?: "permission_unanswerable"): boolean => {
     const wire = JSON.stringify(frame) + "\n";
     if (child.stdin.destroyed || !child.stdin.writable) {
-      fail(profile.transportEnd === "process_exited" ? "process_exited" : refusal ?? "acp_protocol");
+      failAt("input_closed", profile.transportEnd === "process_exited" ? "process_exited" : refusal ?? "acp_protocol");
       return false;
     }
     if (Buffer.byteLength(wire) + child.stdin.writableLength > MAX_INPUT_QUEUE_BYTES) {
-      fail(refusal ?? "acp_protocol");
+      failAt("input_queue", refusal ?? "acp_protocol");
       return false;
     }
     child.stdin.write(wire, (error) => { if (error) fail(refusal ?? "process_exited"); });
@@ -198,7 +204,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       const action = profile.clientMethod(method);
       if (action === "decline") write(rpcResult(id, { action: "decline" }));
       else write(rpcError(id, -32601, "Method not found"));
-      if (action === "stop") fail("acp_protocol");
+      if (action === "stop") failAt("client_method");
       return;
     }
     const request = object(params);
@@ -209,7 +215,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const tool = profile.bridgeTool(parts, deps.bridgeName);
     // A later report of this call in the same prompt must name the same tool.
     if (tool !== undefined && parts !== undefined && callId && identities !== undefined && known?.tool === undefined) {
-      if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { fail("acp_protocol"); return; }
+      if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { failAt("identity_limit"); return; }
       identities.set(callId, { tool, parts, reported: known !== undefined });
     }
     answerPermission(id, request?.options, callId, tool, request?.sessionId);
@@ -221,20 +227,21 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const known = identities.get(callId);
     const parts = merge(update, known?.parts);
     const tool = awaitsInput(parts) ? undefined : profile.bridgeTool(parts, deps.bridgeName) ?? null;
-    if (known === undefined ? identities.size >= MAX_CALL_IDENTITIES : known.tool !== undefined && known.tool !== tool) { fail("acp_protocol"); return; }
+    if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { failAt("identity_limit"); return; }
+    if (known?.tool !== undefined && known.tool !== tool) { failAt("identity_changed"); return; }
     identities.set(callId, { tool, parts, reported: true });
   };
   const receiveUpdate = (params: ObjectValue | undefined): void => {
     const update = object(params?.update);
     const id = params?.sessionId;
     const kind = update?.sessionUpdate;
-    if (update === undefined || typeof kind !== "string" || typeof id !== "string") { fail("acp_protocol"); return; }
+    if (update === undefined || typeof kind !== "string" || typeof id !== "string") { failAt("update_form"); return; }
     if (!prompted && !QUIET_UPDATES.has(kind)) {
-      fail(kind === "tool_call" || kind === "tool_call_update" ? "builtin_tool_blocked" : "acp_protocol");
+      failAt("update_before_prompt", kind === "tool_call" || kind === "tool_call_update" ? "builtin_tool_blocked" : "acp_protocol");
       return;
     }
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
-    if (id !== (sessionId ?? earlySessionId)) { fail("acp_protocol"); return; }
+    if (id !== (sessionId ?? earlySessionId)) { failAt("update_session"); return; }
     if (sessionId !== undefined && !checkSession("update", update)) return;
     if (!prompted) return;
     deps.onUpdate(update);
@@ -247,17 +254,18 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     return true;
   };
   const receive = (frame: ObjectValue | undefined): void => {
-    if (!frame) { fail("acp_protocol"); return; }
+    if (!frame) { failAt("line_form"); return; }
     if (typeof frame.method === "string") {
       if (isRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
-      else if (Object.hasOwn(frame, "id")) fail("acp_protocol");
+      else if (Object.hasOwn(frame, "id")) failAt("client_method_id");
       else if (frame.method === "session/update") receiveUpdate(object(frame.params));
       return;
     }
     const call = typeof frame.id === "number" ? pending.get(frame.id) : undefined;
     const error = object(frame.error);
     const result = object(frame.result);
-    if (!call || Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { fail("acp_protocol"); return; }
+    if (!call) { failAt("reply_id"); return; }
+    if (Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { failAt("reply_form"); return; }
     if (isPeerError(error)) {
       // Keep the peer error as the first cause when that error stops the child.
       const fault = profile.peerError(error, call.kind);
@@ -265,14 +273,14 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       else fail(fault.error, true, fault.detail, fault.retryAfterSeconds);
     } else if (result && (call.kind !== "session/new" || acceptSession(result))) {
       if (call.kind !== "session/new" || checkSession("reply", result)) call.finish(ok(result));
-    } else fail("acp_protocol");
+    } else failAt("reply_form");
   };
   child.stdout.on("data", (chunk: unknown) => {
     if (failed !== undefined) return;
     const budget = deps.agentBudget?.();
     const prefix = budget !== undefined && budget !== charged ? lineLength : 0;
     if (!Buffer.isBuffer(chunk) || chunk.length > profile.maxTurnBytes - (budget?.agentBytes ?? total) - prefix) {
-      fail("acp_protocol"); return;
+      failAt("turn_size"); return;
     }
     total += chunk.length;
     if (budget !== undefined) budget.agentBytes += chunk.length + prefix;
@@ -280,7 +288,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     for (let start = 0; start < chunk.length && failed === undefined;) {
       const newline = chunk.indexOf(0x0a, start);
       const end = newline === -1 ? chunk.length : newline;
-      if (end - start > line.length - lineLength) { fail("acp_protocol"); return; }
+      if (end - start > line.length - lineLength) { failAt("line_size"); return; }
       chunk.copy(line, lineLength, start, end);
       lineLength += end - start;
       if (newline === -1) return;
@@ -291,19 +299,19 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     }
   });
   if (profile.transportEnd === "process_exited") child.stdin.once("close", () => fail("process_exited"));
-  child.stdout.once("error", () => fail("acp_protocol"));
+  child.stdout.once("error", () => failAt("output_error"));
   child.stdout.once("end", () => {
     if (profile.transportEnd === "process_exited") fail("process_exited");
-    else if (lineLength !== 0) fail("acp_protocol");
+    else if (lineLength !== 0) failAt("output_cut");
   });
   void child.exited.then((exit) => fail(exit.ok ? "process_exited" : exit.error, false));
-  void child.stderr.then((output) => { if (!output.ok) fail(output.error); });
+  void child.stderr.then((output) => { if (!output.ok) failAt("error_output", output.error); });
 
   const request = (command: AcpRequest, timeoutMs: number,
     timeoutError: "start_timeout" | "turn_timeout"): Promise<ClientResult<ObjectValue>> => {
     if (failed !== undefined) return Promise.resolve(err(failed));
     if (pending.size >= MAX_PENDING) return Promise.resolve(err("conversation_busy"));
-    if (nextId >= Number.MAX_SAFE_INTEGER) { fail("acp_protocol"); return Promise.resolve(err("acp_protocol")); }
+    if (nextId >= Number.MAX_SAFE_INTEGER) { failAt("request_id"); return Promise.resolve(err("acp_protocol")); }
     if (command.kind === "session/prompt" && deps.admitPrompt?.() === false) {
       fail("controls_unavailable");
       return Promise.resolve(err("controls_unavailable"));
@@ -324,7 +332,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       write({ jsonrpc: "2.0", id, method: command.kind, params: commandParams(command, profile.newSessionMeta) });
     });
   };
-  const malformed = (): ClientResult<never> => { fail("acp_protocol"); return err("acp_protocol"); };
+  const malformed = (source: AcpStopSource): ClientResult<never> => { failAt(source); return err("acp_protocol"); };
 
   return {
     resolvedModel: () => resolvedModel,
@@ -344,10 +352,10 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       const initialized = await startRequest({ kind: "initialize" });
       if (!initialized.ok) return initialized;
       if (initialized.value.protocolVersion !== PROTOCOL_VERSION
-        || object(object(initialized.value.agentCapabilities)?.mcpCapabilities)?.http !== true) return malformed();
+        || object(object(initialized.value.agentCapabilities)?.mcpCapabilities)?.http !== true) return malformed("initialize_reply");
       const created = await startRequest({ kind: "session/new", cwd, server });
       if (!created.ok) return created;
-      if (sessionId === undefined) return malformed();
+      if (sessionId === undefined) return malformed("session_reply");
       listed = listedModels(created.value);
       deps.onFact?.({ kind: "models", listed });
       // An empty list proves nothing.
@@ -376,7 +384,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
         const result = await request({ kind: "session/prompt", sessionId, prompt }, timeoutMs, "turn_timeout");
         if (!result.ok) return result;
         const reply = promptReply(result.value);
-        return reply === undefined ? malformed() : ok(reply);
+        return reply === undefined ? malformed("prompt_reply") : ok(reply);
       } finally { prompting = false; }
     },
     cancel: (): ClientResult<void> => {

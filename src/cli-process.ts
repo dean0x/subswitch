@@ -31,6 +31,8 @@ export interface CliProcess<E> {
   readonly exited: Promise<Result<CliExit, E>>;
   readonly killGroup: () => void;
   readonly countOutput?: (bytes: number) => boolean;
+  /** The total bytes of the error output, with the dropped part. */
+  readonly errorOutputBytes?: () => number;
 }
 
 const readCapped = <T, E>(stream: Readable, cap: number, stop: () => void, failure: E, reader: {
@@ -70,15 +72,29 @@ const bufferReader = (capture = true) => {
     finish: () => Buffer.concat(chunks), clear: () => { chunks.length = 0; } };
 };
 
+/** Keep the first bytes. Count and drop the rest, so that the child can always write. */
+const prefixReader = (keep: number) => {
+  const buffer = bufferReader();
+  let total = 0;
+  return { ...buffer, total: () => total, chunk: (chunk: Buffer) => {
+    const room = keep - total;
+    total += chunk.length;
+    // Copy the part, so that the result does not hold the full chunk.
+    if (room > 0) buffer.chunk(chunk.length <= room ? chunk : Buffer.from(chunk.subarray(0, room)));
+  } };
+};
+
 export type SignalGroup = (pid: number, signal: NodeJS.Signals | 0) => boolean;
 
 export const trackCliProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
-  signalGroup, maxStderrBytes, stderrError, closeError, spawnError, maxOutputBytes,
+  signalGroup, maxStderrBytes, stderrError, closeError, spawnError, maxOutputBytes, dropExtraStderr = false,
 }: {
   readonly signalGroup: SignalGroup;
   readonly maxStderrBytes: number;
   readonly stderrError: E;
   readonly maxOutputBytes?: number;
+  /** Drop the error output after maxStderrBytes. By default more output stops the child. */
+  readonly dropExtraStderr?: boolean;
   readonly closeError: E;
   readonly spawnError: (cause: unknown) => SpawnError;
 }): Result<CliProcess<E | SpawnError>, SpawnError> => {
@@ -140,7 +156,9 @@ export const trackCliProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
   const killGroup = (): void => { if (!closed) stop(); };
   let outputBytes = 0;
   const countOutput = maxOutputBytes === undefined ? undefined : (bytes: number) => (outputBytes += bytes) <= maxOutputBytes;
-  const stderr = readCapped(diagnostics, maxStderrBytes, killGroup, stderrError, bufferReader(maxOutputBytes === undefined), countOutput);
+  const prefix = dropExtraStderr ? prefixReader(maxStderrBytes) : undefined;
+  const stderr = readCapped(diagnostics, prefix === undefined ? maxStderrBytes : Infinity, killGroup, stderrError,
+    prefix ?? bufferReader(maxOutputBytes === undefined), countOutput);
   // The child can close stdin before the caller writes. Use its fixed exit result, not EPIPE.
   stdin.on("error", () => {});
   child.once("close", (code, signal) => {
@@ -159,7 +177,8 @@ export const trackCliProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
     clearTimeout(escalation);
     finish();
   });
-  return ok({ stdin, stdout, stderr, exited, killGroup, ...(countOutput === undefined ? {} : { countOutput }) });
+  return ok({ stdin, stdout, stderr, exited, killGroup, ...(countOutput === undefined ? {} : { countOutput }),
+    ...(prefix === undefined ? {} : { errorOutputBytes: prefix.total }) });
 };
 
 interface CommandOutputOptions<E> {

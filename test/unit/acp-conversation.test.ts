@@ -82,6 +82,7 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
   const timers = new Map<() => void, number>();
   const peers: Peer[] = [];
   const reports: string[] = [];
+  const sources: unknown[] = [];
   const usage: unknown[] = [];
   const manager = createAcpConversations({ ...limits, ...options }, {
     // Node discards the fractional part of a timer delay.
@@ -95,7 +96,7 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
       await lifecycle.beforeStart?.(index);
       return ok(started.session);
     },
-    report: (error) => { reports.push(error); }, recordUsage: (sample) => { usage.push(sample); }, ...deps,
+    report: (error, stop) => { reports.push(error); sources.push(stop?.stopSource); }, recordUsage: (sample) => { usage.push(sample); }, ...deps,
   }, { ...profile, ...policy });
   const getPeer = (index = 0) => { const started = peers[index]; assert.ok(started); return started; };
   const advance = (ms: number) => {
@@ -124,7 +125,7 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
     return { calls, errors, ends, text, abort,
       submitted: manager.submit(model, { model, max_tokens: 100, messages, tools: [tool], ...fields }, reply) };
   };
-  return { submit, advance, getPeer, peers, reports, usage };
+  return { submit, advance, getPeer, peers, reports, sources, usage };
 };
 
 const begin = async (h: ReturnType<typeof rig>, fields: ObjectValue = {}, text = "start") => {
@@ -153,6 +154,221 @@ const waitsForInput = {
     awaitsInput: (call) => typeof call.name === "string" && call.rawInput === undefined,
   },
 } satisfies Partial<typeof profile>;
+
+const unstartedPolicy = {
+  ...waitsForInput, finishedCalls: "conversation",
+  allowUnstartedFailure: call => typeof call.name === "string" ? { tool: call.name } : {},
+} satisfies Partial<typeof profile>;
+const failedReport = (p: Peer, id: string, name?: string) => p.update(id, name, "failed", "tool_call_update");
+const answerHeld = async (h: ReturnType<typeof rig>, history: readonly object[], id: string) => {
+  const reply = h.submit([...history, user([result(id)])]);
+  assert.ok(reply.submitted.ok);
+  await tick();
+  return reply;
+};
+
+for (const name of [tool.name, undefined]) {
+  it(`stops on a first failed update after an answer: ${name ?? "wrapper"}`, async () => {
+    const h = rig(unstartedPolicy);
+    const { history, id, peer: p } = await held(h);
+    const reply = await answerHeld(h, history, id);
+    assert.deepEqual(p.answers, [[1, "answer"]]);
+    failedReport(p, "call", name);
+    assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+  });
+}
+
+it("stops on the first failed update for a call ID granted in the prior turn", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, id, peer: p } = await held(h, peer => {
+    assert.equal(peer.context.admitPermission(tool.name, "call"), true);
+  });
+  const reply = await answerHeld(h, history, id);
+  assert.deepEqual(p.answers, [[1, "answer"]]);
+  p.text("done"); p.end();
+  await tick();
+  assert.deepEqual(reply.ends, ["end_turn"]);
+  const next = h.submit([...history, user([result(id)]), assistant("done"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  failedReport(p, "call");
+  assert.equal(h.peers.length, 1);
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("still refuses a prior grant when no HTTP call came through", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, reply, peer: p } = await begin(h);
+  assert.equal(p.context.admitPermission(tool.name, "granted"), true);
+  p.text("done"); p.end();
+  await tick();
+  assert.deepEqual(reply.ends, ["end_turn"]);
+  const next = h.submit([...history, assistant("done"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  failedReport(p, "granted");
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("accounts for an answer once, not again for the next answer of the same tool", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, id, peer: p } = await held(h, peer => {
+    peer.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: "reported", name: tool.name, rawInput: {} });
+  });
+  const reply = await answerHeld(h, history, id);
+  failedReport(p, "unstarted", tool.name);
+  assert.deepEqual(reply.errors, []);
+  assert.ok(p.call().ok);
+  h.advance(10);
+  await tick();
+  const second = reply.calls[0];
+  assert.ok(second);
+  const next = await answerHeld(h, [...history, user([result(id)]), assistant([second])], second.id);
+  assert.deepEqual(p.answers, [[1, "answer"], [2, "answer"]]);
+  failedReport(p, "not-reported", tool.name);
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("stops when two reports could account for one answered call of the same tool", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, id, peer: p } = await held(h, peer => {
+    for (const toolCallId of ["one", "two"]) peer.context.onUpdate({ sessionUpdate: "tool_call", toolCallId, name: tool.name, rawInput: {}, status: "completed" });
+  });
+  const reply = await answerHeld(h, history, id);
+  assert.deepEqual(p.answers, [[1, "answer"]]);
+  failedReport(p, "ambiguous", tool.name);
+  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("stops if the chat can no longer prove that it has never seen a report ID", async () => {
+  const h = rig({ ...unstartedPolicy, maxTurnCalls: 4096 });
+  const { history, reply, peer: p } = await begin(h);
+  for (let i = 0; i < 4096; i++) {
+    p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: `report-${i}`, name: tool.name, rawInput: {}, status: "completed" });
+  }
+  p.text("done"); p.end();
+  await tick();
+  assert.deepEqual(reply.ends, ["end_turn"]);
+  const next = h.submit([...history, assistant("done"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  failedReport(p, "unknown");
+  assert.deepEqual(next.errors, [["too_many_tool_calls", undefined]]);
+});
+
+it("grants calls after the limit of kept IDs, but then accepts no failed report", async () => {
+  const h = rig(unstartedPolicy);
+  const { peer: p, reply } = await begin(h);
+  for (let i = 0; i <= 4096; i++) assert.equal(p.context.admitPermission(tool.name, `call-${i}`), true);
+  assert.deepEqual(reply.errors, []);
+  failedReport(p, "unknown");
+  assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
+});
+
+const reportCall = (p: Peer, toolCallId: string, name = tool.name) =>
+  p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId, name, rawInput: {} });
+
+for (const name of [tool.name, undefined]) {
+  it(`continues after a failed update when each parallel call has a report: ${name ?? "wrapper"}`, async () => {
+    const h = rig(unstartedPolicy);
+    const { history, reply, peer: p } = await begin(h);
+    for (const id of ["one", "two"]) reportCall(p, id);
+    for (let i = 0; i < 2; i++) assert.ok(p.call().ok);
+    failedReport(p, "during-hold", name);
+    h.advance(10);
+    await tick();
+    assert.equal(reply.calls.length, 2);
+    failedReport(p, "while-held", name);
+    const next = h.submit([...history, assistant(reply.calls), user(reply.calls.map(({ id }) => result(id)))]);
+    assert.ok(next.submitted.ok);
+    await tick();
+    assert.equal(p.answers.length, 2);
+    failedReport(p, "after-answer", name);
+    for (const id of ["one", "two"]) failedReport(p, id);
+    failedReport(p, "after-end", name);
+    p.text("done"); p.end();
+    await tick();
+    assert.deepEqual([reply.errors, next.errors, next.ends], [[], [], ["end_turn"]]);
+  });
+
+  it(`stops on a failed update when one parallel call has no report: ${name ?? "wrapper"}`, async () => {
+    const h = rig(unstartedPolicy);
+    const { reply, peer: p } = await begin(h);
+    reportCall(p, "one");
+    for (let i = 0; i < 2; i++) assert.ok(p.call().ok);
+    failedReport(p, "unstarted", name);
+    assert.deepEqual([reply.errors, h.sources], [[["builtin_tool_blocked", undefined]], ["failed_call_unmatched"]]);
+  });
+}
+
+it("does not account for a call with a report that ended before the answer", async () => {
+  const h = rig(unstartedPolicy);
+  const { reply, peer: p } = await begin(h);
+  reportCall(p, "ended");
+  failedReport(p, "ended");
+  assert.ok(p.call().ok);
+  failedReport(p, "unstarted");
+  assert.deepEqual([reply.errors, h.sources], [[["builtin_tool_blocked", undefined]], ["failed_call_unmatched"]]);
+});
+
+it("does not account for a call with an open report of the prior turn", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, peer: p } = await begin(h);
+  reportCall(p, "open");
+  p.text("done"); p.end();
+  await tick();
+  const next = h.submit([...history, assistant("done"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  assert.ok(p.call().ok);
+  failedReport(p, "unstarted");
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("does not let a later report account for an answered call", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, id, peer: p } = await held(h);
+  const reply = await answerHeld(h, history, id);
+  reportCall(p, "later");
+  failedReport(p, "unstarted");
+  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("ignores the calls of another tool when a failed update gives its tool", async () => {
+  const h = rig(unstartedPolicy);
+  const { reply, peer: p } = await begin(h);
+  assert.ok(p.call().ok);
+  failedReport(p, "unstarted", "Write");
+  assert.deepEqual(reply.errors, []);
+});
+
+it("limits the failed updates of a message", async () => {
+  const h = rig(unstartedPolicy);
+  const { reply, peer: p } = await begin(h);
+  for (let i = 0; i < profile.maxTurnCalls; i++) failedReport(p, `unstarted-${i}`);
+  assert.deepEqual(reply.errors, []);
+  failedReport(p, "over-limit");
+  assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
+});
+
+for (const [source, act] of [
+  ["call_id", p => p.context.onUpdate({ sessionUpdate: "tool_call", name: tool.name, rawInput: {} })],
+  ["call_not_offered", p => reportCall(p, "call", "Other")],
+  ["call_form", p => p.context.onUpdate({ sessionUpdate: "tool_call", toolCallId: "call", rawInput: {} })],
+  ["call_changed", p => { reportCall(p, "call"); reportCall(p, "call", "Other"); }],
+  ["failed_call_reused", p => { failedReport(p, "call"); reportCall(p, "call"); }],
+  ["failed_call_permitted", p => { p.context.admitPermission(tool.name, "call"); failedReport(p, "call"); }],
+  ["permission_refused", p => p.context.onPermissionRejected("call")],
+  ["text_form", p => p.context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "image" } })],
+  ["line_form", p => { p.context.onStop?.("line_form"); p.context.onFailure("acp_protocol"); }],
+] as readonly (readonly [string, (p: Peer) => void])[]) {
+  it(`records the source of a stop: ${source}`, async () => {
+    const h = rig(unstartedPolicy);
+    const { peer: p } = await begin(h);
+    act(p);
+    assert.deepEqual(h.sources, [source]);
+  });
+}
 
 it("TP-137: waits for the input of a named report", async () => {
   const h = rig(waitsForInput, { requestTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 });

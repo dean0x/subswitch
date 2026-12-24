@@ -272,3 +272,26 @@ it("charges the inherited agent bytes on later prompt frames", async (t) => {
   assert.equal(f.stopped(), true);
   assert.deepEqual(await turn, err("acp_protocol"));
 });
+
+for (const [source, act] of [
+  ["line_form", f => f.stdout.write("not JSON\n")],
+  ["reply_id", f => f.send({ id: 99, result: {} })],
+  ["reply_form", f => f.send({ id: f.sent.at(-1)?.id })],
+  ["update_form", f => f.send({ method: "session/update", params: {} })],
+  ["update_session", f => f.send(update("usage_update", {}, "other"))],
+  ["client_method", f => f.send({ id: "method", method: "sample/unknown" })],
+  ["client_method_id", f => f.send({ id: {}, method: "sample/unknown" })],
+  ["identity_changed", f => { f.send(nameCall("call")); f.send(nameCall("call", { ...named, name: "Write" })); }],
+  ["output_error", f => f.stdout.destroy(new Error("sample"))],
+  ["line_size", f => { for (let i = 0; i < 5; i++) f.stdout.write("x".repeat(1024 * 1024)); }],
+  ["prompt_reply", f => f.send({ id: f.sent.at(-1)?.id, result: {} })],
+] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[]) {
+  it(`records the source of a protocol stop: ${source}`, async (t) => {
+    const f = fixture(t);
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    act(f);
+    assert.deepEqual(await turn, err("acp_protocol"));
+    assert.deepEqual(f.sources, [source]);
+  });
+}

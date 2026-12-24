@@ -33,7 +33,7 @@ it("TP-189: only local request form errors use 400; no row uses 422", () => {
   assert.match(errors.DEVIN_ERRORS.too_many_tool_calls.text, /limit of 256 tool calls/);
   assert.equal(errors.DEVIN_ERRORS.result_not_used.text, "The Devin conversation can not use this tool result. Send a new message.");
   assert.equal(errors.DEVIN_ERRORS.builtin_tool_blocked.text,
-    "Devin reported a tool call that Subswitch can not accept: a tool outside the allowed set, or a call that failed before it started. Subswitch stopped the turn. Send a new message to continue.");
+    "Devin reported a tool call that Subswitch can not accept: a tool outside the allowed set, or a call in a wrong form or order. Subswitch stopped the turn. Send a new message to continue.");
   assert.equal(errors.DEVIN_ERRORS.state_in_repository.text,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it.");
 });

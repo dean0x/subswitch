@@ -8,6 +8,21 @@ export type AcpRequestKind = "initialize" | "session/new" | "session/set_model" 
 export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls_unavailable" | "conversation_busy"
   | "model_unavailable" | "permission_unanswerable" | "process_exited" | "relay_shutting_down" | "start_timeout" | "turn_timeout";
 
+/** The place in the relay that stopped a chat. Each value is fixed here. No value comes from the peer. */
+export type AcpStopSource =
+  | "call_changed" | "call_form" | "call_id" | "call_input_missing" | "call_input_timeout" | "call_not_offered" | "call_outside_turn"
+  | "client_method" | "client_method_id" | "controls_check" | "error_output"
+  | "failed_call_form" | "failed_call_permitted" | "failed_call_reused" | "failed_call_state" | "failed_call_unmatched"
+  | "finished_call_changed" | "history_key" | "identity_changed" | "identity_limit" | "initialize_reply"
+  | "input_closed" | "input_queue" | "line_form" | "line_size" | "output_cut" | "output_error" | "permission_refused"
+  | "prompt_failed" | "prompt_reply" | "prompt_state" | "reply_form" | "reply_id" | "request_id" | "session_options" | "session_reply"
+  | "text_buffer" | "text_form" | "turn_size" | "update_before_prompt" | "update_form" | "update_session";
+/** Local facts about a stop: a fixed source and a byte count. */
+export interface AcpStopRecord {
+  readonly stopSource?: AcpStopSource;
+  readonly errorOutputBytes?: number;
+}
+
 declare const safeInteger: unique symbol;
 
 /** Peer data is untrusted. Do not put it in a reply or a log. */

@@ -235,6 +235,9 @@ it("TP-148 and TP-180 keep the README in sync with the login notice", async t =>
     if (line.startsWith("A new Devin CLI version")) assert.ok(policy.includes(line), `SECURITY: missing ${line}`);
     else if (line.startsWith("All tool results") || line.startsWith("One message") || line.startsWith("These two times")) {
       assertClaims(devinLimits, [line]);
+    } else if (line.startsWith("This route is experimental")) {
+      const [first = "", rest = ""] = line.split(". ");
+      for (const text of [section("## Devin (per-conversation route)"), policy]) assert.ok(text.includes(`**${first}.** ${rest}`));
     } else assertClaims(devinTerms, [line]);
   }
   assertClaims(devinTerms, ["2026-11-16", "2026-06-30", '7.2', '"at any time without notice"']);
@@ -261,18 +264,30 @@ it("TP-82 and TP-180 state Devin model checks, late results, and configurable li
   }
 });
 
-it("states the results and limits of the sixth Devin live run", () => {
+it("states the results and limits of the Devin live runs", () => {
   const claims = [
-    "Six live runs sent 29 real prompts in total, the last on 2026-12-24.",
-    "Run 6 used the full check (step 2). It did not pass.",
-    "The `edit` check, the tool round trip and the cancel check passed.",
-    "No live run has passed the checks of parallel and slow tool calls.",
+    "Seven live runs sent 40 real prompts in total, the last on 2026-12-24.",
+    "Runs 6 and 7 used the full check (step 2). They did not pass.",
+    "In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.",
+    "The check of one slow tool call passed in run 7.",
+    "No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.",
+    "No live run used the real Claude Code with the real Devin.",
     "No built-in tool reported a start. The check found no change to a test file.",
     "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.",
   ];
   assertClaims(devinControls, ["The live check is not complete", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`, ...claims]);
   for (const claim of claims) assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
 });
+
+for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", policy]] as const) {
+  it(`states the unconfirmed Devin failure behavior in ${doc}`, () => {
+    for (const claim of ["If Devin reports that a client tool call failed before it started, the chat continues. Nothing runs from such a report.",
+      "The chat stops if the relay gave a permission for that call, or if a tool call came through with no report that accounts for it.",
+      "Each later report for that call ID stops the chat. No live run has confirmed this behavior."]) {
+      assert.ok(text.includes(claim), `${doc}: missing ${claim}`);
+    }
+  });
+}
 
 it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {
   for (const claim of [

@@ -7,7 +7,7 @@ import {
 } from "./acp-history.js";
 import { createAcpFailures } from "./acp-failures.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpAgentBudget, AcpClientError, AcpPartialCalls, AcpPermissionDecision } from "./acp-profile.js";
+import type { AcpAgentBudget, AcpClientError, AcpPartialCalls, AcpPermissionDecision, AcpStopRecord, AcpStopSource } from "./acp-profile.js";
 import { toolCallId, type McpToolResult } from "./acp-rpc.js";
 import { ACP_TOKEN_BYTES, usageDelta, estimateUsage, readCounts, type AcpCounts, type AcpLimitBasis, type AcpUsage, type AcpUsageSample } from "./acp-usage.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -54,6 +54,8 @@ export interface AcpSession<E extends string = never, H = never> {
   /** Revoke the MCP binding and stop the process group. Settle after cleanup. */
   readonly stop: (inspectEvidence?: boolean) => Promise<void>;
   readonly hookEvidence?: () => H;
+  /** The total bytes that the process wrote to its error output. */
+  readonly errorOutputBytes?: () => number;
 }
 
 interface StartContext<E extends string> {
@@ -69,6 +71,7 @@ interface StartContext<E extends string> {
   readonly onUpdate: (update: ObjectValue) => void;
   readonly onFailure: (error: E | AcpConversationError, detail?: string, retryAfterSeconds?: number) => void;
   readonly onPermissionRejected: (toolCallId?: string, reason?: "late_tool_call") => void;
+  readonly onStop?: (source: AcpStopSource) => void;
 }
 
 export interface AcpConversationDeps<E extends string = never, H = never> {
@@ -83,7 +86,7 @@ export interface AcpConversationDeps<E extends string = never, H = never> {
   readonly onCleanCancel?: () => void;
   /** The live check only: a bounded wait for the refusal of a blocked tool before the process stops. */
   readonly awaitRefusal?: () => Promise<void>;
-  readonly report: (error: E | AcpConversationError) => void;
+  readonly report: (error: E | AcpConversationError, stop?: AcpStopRecord) => void;
   readonly recordUsage?: (sample: AcpUsageSample) => void;
 }
 
@@ -101,6 +104,12 @@ type PermissionContext = {
   readonly turn: object | undefined;
   readonly round: number;
 };
+type UnstartedFailureContext = {
+  readonly bridge: string;
+  readonly tools: ReadonlySet<string>;
+};
+// A wrapper with no input has no tool name.
+type UnstartedFailure = { readonly tool?: string };
 type LostResultsContext = {
   readonly suffix: Parameters<typeof readAcpHistory>[0];
   readonly lostIds: readonly string[];
@@ -132,6 +141,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly hasToolIdentity?: (update: ObjectValue) => boolean;
   readonly partialCalls?: AcpPartialCalls;
+  readonly allowUnstartedFailure?: (update: ObjectValue, context: UnstartedFailureContext) => UnstartedFailure | undefined;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -153,6 +163,11 @@ export interface AcpConversationLimits {
 }
 
 type ReportedCall = { readonly name: string; readonly free: boolean; readonly parts: ObjectValue };
+/**
+ * HTTP calls and ACP reports have separate IDs. So this counts them for each tool name.
+ * `spare` is the number of reports that have no HTTP call yet. A negative value means a call with no report.
+ */
+interface CallBalance { spare: number; answered: number; unmatched: boolean }
 
 interface Entry {
   readonly call: AcpBridgeCall;
@@ -296,6 +311,11 @@ export const createAcpConversations = <E extends string, H = never>(
     unlisten?: Disarm;
     violation?: { readonly record: ReturnType<NonNullable<AcpConversationPolicy<H, E>["trackViolation"]>> | undefined };
     finishedCalls?: Map<string, ReportedCall>;
+    unstartedFailures?: Set<string>;
+    grantedCalls?: Set<string>;
+    /** The offered tool names bound this map. */
+    balances?: Map<string, CallBalance>;
+    stopSource?: AcpStopSource;
   }
 
   type Event =
@@ -425,11 +445,13 @@ export const createAcpConversations = <E extends string, H = never>(
       else void slot.retained.then(release, () => { deps.report("process_exited"); });
     }, () => { reportPrevention(); deps.report("process_exited"); });
     if (error !== undefined) {
+      const { stopSource } = slot, errorOutputBytes = session?.errorOutputBytes?.();
       const failure = { error, ...(detail === undefined ? {} : { detail }) };
       if (prior.type === "starting" && (error !== "turn_timeout" || inheritedEnd === undefined) && policy.keepStartFault(error)) {
         startRetry = { at: now() + ACP_FIXED_LIMITS.startRetryDelayMs, ...failure };
       }
-      deps.report(error);
+      if (stopSource === undefined && errorOutputBytes === undefined) deps.report(error);
+      else deps.report(error, { ...(stopSource === undefined ? {} : { stopSource }), ...(errorOutputBytes === undefined ? {} : { errorOutputBytes }) });
       const reply = replyError ? replyOf(prior) : undefined;
       if (turn !== undefined && reply?.streamOpen?.() === true) {
         lateFailures.record(turn.segment.key, { toolDigest: slot.tools.digest, systemDigest: slot.systemDigest }, failure);
@@ -437,8 +459,31 @@ export const createAcpConversations = <E extends string, H = never>(
       reply?.fail(error, detail);
     }
   };
+  const stopAt = (slot: Slot, source: AcpStopSource, error: Failure = "acp_protocol"): void => {
+    slot.stopSource ??= source;
+    stop(slot, error);
+  };
+  const balanceOf = (slot: Slot, name: string): CallBalance | undefined => {
+    if (policy.allowUnstartedFailure === undefined) return undefined;
+    const balances = slot.balances ??= new Map<string, CallBalance>();
+    const known = balances.get(name);
+    if (known !== undefined) return known;
+    const balance = { spare: 0, answered: 0, unmatched: false };
+    balances.set(name, balance);
+    return balance;
+  };
+  /** Return true if a call of this tool came through with no report that accounts for it. No name means each tool. */
+  const hasUnmatchedCall = (slot: Slot, name: string | undefined): boolean =>
+    [...slot.balances ?? []].some(([tool, { spare, unmatched }]) => (name === undefined || tool === name) && (unmatched || spare < 0));
+  /** A later report must not account for an earlier call. */
+  const settleBalance = (balance: CallBalance): void => { if (balance.spare < 0) balance.unmatched = true; };
   const refuse = (slot: Slot, error: Failure): TurnOutcome => { stop(slot, error, true, false); return err(error); };
   const idle = (slot: Slot, key: AcpHistoryKey, cancelled?: Extract<State, { type: "idle" }>["cancelled"]): void => {
+    for (const balance of slot.balances?.values() ?? []) {
+      settleBalance(balance);
+      balance.spare = 0;
+      balance.answered = 0;
+    }
     if (policy.finishedCalls === "conversation" && slot.turn !== undefined) {
       const finished = slot.finishedCalls ??= new Map();
       for (const [id, call] of slot.turn.reportedCalls) {
@@ -472,7 +517,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const state = slot.state;
     if (state.type === "held" || state.type === "answering") {
       turn.bufferedBytes += Buffer.byteLength(text);
-      if (turn.bufferedBytes > BUFFER_BYTES) { stop(slot, "acp_protocol"); return; }
+      if (turn.bufferedBytes > BUFFER_BYTES) { stopAt(slot, "text_buffer"); return; }
       if (turn.budget.outputBytes + turn.bufferedBytes > turn.maxBytes) { maxOutput(slot, turn, replyOf(state)); return; }
       turn.buffer.push(text);
     } else if (state.type === "streaming" || state.type === "collecting" || state.type === "releasing") {
@@ -491,19 +536,20 @@ export const createAcpConversations = <E extends string, H = never>(
       if (size < raw.length && slot.turn === turn) maxOutput(slot, turn, state.reply);
     }
   };
-  const violate = (slot: Slot, id: string | undefined, update?: ObjectValue): void => {
+  const violate = (slot: Slot, source: AcpStopSource, id?: string, update?: ObjectValue): void => {
     if (slot.violation !== undefined || slot.state.type === "dead"
       || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
     const record = policy.trackViolation?.(id, slot.session?.bridgeName, update);
     slot.violation = { record };
     if (update !== undefined) record?.observe(update);
-    stop(slot, "builtin_tool_blocked");
+    stopAt(slot, source, "builtin_tool_blocked");
   };
   const handleTool = (slot: Slot, turn: Turn | undefined, update: ObjectValue): void => {
     if (slot.violation !== undefined) { slot.violation.record?.observe(update); return; }
     const id = toolCallId(update.toolCallId);
     const bridge = slot.session?.bridgeName;
-    if (id === undefined || bridge === undefined) { violate(slot, id, update); return; }
+    if (id === undefined || bridge === undefined) { violate(slot, "call_id", id, update); return; }
+    if (slot.unstartedFailures?.has(id)) { violate(slot, "failed_call_reused", id, update); return; }
     const updateOnly = update.sessionUpdate === "tool_call_update";
     const finished = slot.finishedCalls?.get(id);
     const known = turn?.reportedCalls.get(id);
@@ -516,12 +562,27 @@ export const createAcpConversations = <E extends string, H = never>(
     const omitted = updateOnly && !hasIdentity;
     const matches = (call: ReportedCall): boolean => tool === call.name && free === call.free;
     if (finished !== undefined) {
-      if (!updateOnly || (!omitted && !matches(finished))) violate(slot, id, update);
+      if (!updateOnly || (!omitted && !matches(finished))) violate(slot, "finished_call_changed", id, update);
       return;
     }
-    if (turn === undefined) { violate(slot, id, update); return; }
+    if (turn === undefined) { violate(slot, "call_outside_turn", id, update); return; }
+    if (policy.allowUnstartedFailure !== undefined && updateOnly && update.status === "failed" && known === undefined
+      && pending === undefined && !turn.pendingAtCancel?.has(id)) {
+      const failure = policy.allowUnstartedFailure(update, { bridge, tools: turn.permissionTools });
+      if (failure === undefined) { violate(slot, "failed_call_form", id, update); return; }
+      if (!turn.started || !active(slot.state) || slot.state.type === "closing") { violate(slot, "failed_call_state", id, update); return; }
+      if (slot.grantedCalls?.has(id)) { violate(slot, "failed_call_permitted", id, update); return; }
+      if (hasUnmatchedCall(slot, failure.tool)) { violate(slot, "failed_call_unmatched", id, update); return; }
+      const failures = slot.unstartedFailures ??= new Set();
+      // A full history can forget a call ID. Do not treat an unknown ID as new then.
+      if (failures.size >= FINISHED_CALLS || (slot.finishedCalls?.size ?? 0) >= FINISHED_CALLS || (slot.grantedCalls?.size ?? 0) >= FINISHED_CALLS
+        || turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
+      failures.add(id);
+      turn.budget.reportedCalls++;
+      return;
+    }
     if (known !== undefined) {
-      if (!omitted && !matches(known)) { violate(slot, id, update); return; }
+      if (!omitted && !matches(known)) { violate(slot, "call_changed", id, update); return; }
     } else {
       // After a cancel, accept only these status updates without input, content or output.
       const cancelled = updateOnly ? turn.pendingAtCancel?.get(id) : undefined;
@@ -536,12 +597,12 @@ export const createAcpConversations = <E extends string, H = never>(
           if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
           turn.budget.reportedCalls++;
           (turn.pendingReports ??= new Map()).set(id, { parts,
-            disarm: schedule(REPORTED_CALL_WAIT_MS, () => violate(slot, id)) });
+            disarm: schedule(REPORTED_CALL_WAIT_MS, () => violate(slot, "call_input_timeout", id)) });
           return;
         }
       }
-      if (!active(slot.state) || tool === undefined || (pending !== undefined && !updateOnly)) { violate(slot, id, update); return; }
-      if (!free && !turn.permissionTools.has(tool)) { violate(slot, id, update); return; }
+      if (!active(slot.state) || tool === undefined || (pending !== undefined && !updateOnly)) { violate(slot, "call_form", id, update); return; }
+      if (!free && !turn.permissionTools.has(tool)) { violate(slot, "call_not_offered", id, update); return; }
       pending?.disarm();
       turn.pendingReports?.delete(id);
       if (pending !== undefined && slot.state.type === "collecting" && turn.pendingReports?.size === 0) openWindow(slot);
@@ -554,9 +615,16 @@ export const createAcpConversations = <E extends string, H = never>(
         turn.budget.reportedCalls++;
       }
       turn.reportedCalls.set(id, { name: tool, free, parts: policy.partialCalls === undefined ? {} : parts });
+      const balance = free ? undefined : balanceOf(slot, tool);
+      if (balance !== undefined) balance.spare++;
       if (policy.countsAsReportedCall(tool, free)) turn.openCalls.add(id);
     }
-    if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") turn.openCalls.delete(id);
+    if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") {
+      const name = known?.name ?? tool;
+      const balance = turn.openCalls.delete(id) && name !== undefined ? balanceOf(slot, name) : undefined;
+      // A report that ends before an answer does not account for an HTTP call.
+      if (balance !== undefined) { if (balance.answered > 0) balance.answered--; else balance.spare--; }
+    }
     if (!(known?.free ?? free) && policy.finalStatus(update, turn.openCalls.size, turn.entries.size)) stop(slot, "result_not_used");
   };
   const handleUpdate = (slot: Slot, update: ObjectValue): void => {
@@ -572,7 +640,7 @@ export const createAcpConversations = <E extends string, H = never>(
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
         const block = object(update.content);
-        if (block?.type !== "text" || typeof block.text !== "string") { stop(slot, "acp_protocol"); return; }
+        if (block?.type !== "text" || typeof block.text !== "string") { stopAt(slot, "text_form"); return; }
         pushText(slot, turn, block.text);
         return;
       }
@@ -615,6 +683,8 @@ export const createAcpConversations = <E extends string, H = never>(
     turn.budget.heldCalls++;
     turn.entries.set(id, { call, use: { type: "tool_use", id, name: call.name, input: call.input }, sent: false });
     liveIds.set(id, slot);
+    const balance = balanceOf(slot, call.name);
+    if (balance !== undefined) balance.spare--;
     if (slot.state.type === "streaming") {
       phase(slot, { type: "collecting", reply: slot.state.reply, until: now() + REPORTED_CALL_WAIT_MS });
       openWindow(slot);
@@ -628,7 +698,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const finish = (result: TurnOutcome): void => {
       if (slot.turn !== turn || slot.state !== state) return;
       if (!result.ok) {
-        if (result.error === "builtin_tool_blocked") violate(slot, undefined);
+        if (result.error === "builtin_tool_blocked") violate(slot, "controls_check");
         else stop(slot, result.error);
         return;
       }
@@ -651,7 +721,7 @@ export const createAcpConversations = <E extends string, H = never>(
       if ((turn.pendingReports?.size ?? 0) > 0) { phase(slot, collecting); return; }
       if (entries.some(({ call }) => !call.isOpen())) { stop(slot, "result_not_used"); return; }
       const key = assistantKey(turn, uses);
-      if (!key.ok) { stop(slot, "acp_protocol"); return; }
+      if (!key.ok) { stopAt(slot, "history_key"); return; }
       for (const entry of entries) entry.sent = true;
       phase(slot, { type: "held", key: key.value });
       stopSilence(turn);
@@ -663,7 +733,7 @@ export const createAcpConversations = <E extends string, H = never>(
   const endTurn = (slot: Slot, turn: Turn, result: TurnOutcome<PromptEnd>): void => {
     if (slot.turn !== turn) return;
     if (!result.ok) {
-      if (result.error === "builtin_tool_blocked") violate(slot, undefined);
+      if (result.error === "builtin_tool_blocked") violate(slot, "controls_check");
       else stop(slot, result.error);
       return;
     }
@@ -678,7 +748,7 @@ export const createAcpConversations = <E extends string, H = never>(
       deps.onCleanCancel?.();
       return;
     }
-    if ((turn.pendingReports?.size ?? 0) > 0) { violate(slot, undefined); return; }
+    if ((turn.pendingReports?.size ?? 0) > 0) { violate(slot, "call_input_missing"); return; }
     if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
     const reply = replyOf(state);
     if (reply === undefined) return;
@@ -690,7 +760,7 @@ export const createAcpConversations = <E extends string, H = never>(
     stopTimers(turn);
     clearReply(slot);
     const key = assistantKey(turn, []);
-    if (!key.ok || classified.value.stopReason === "cancelled") { stop(slot, "acp_protocol"); return; }
+    if (!key.ok || classified.value.stopReason === "cancelled") { stopAt(slot, key.ok ? "prompt_state" : "history_key"); return; }
     turn.segment.parts.length = 0;
     idle(slot, key.value);
     const reason = classified.value.stopReason;
@@ -739,7 +809,7 @@ export const createAcpConversations = <E extends string, H = never>(
       silence(slot, turn);
       void session.prompt(text, left).then(
         (result) => dispatch(slot, { type: "end", turn, result }),
-        () => { if (slot.turn === turn) dispatch(slot, { type: "failure", error: "acp_protocol" }); },
+        () => { if (slot.turn === turn) stopAt(slot, "prompt_failed"); },
       );
     });
   };
@@ -756,6 +826,14 @@ export const createAcpConversations = <E extends string, H = never>(
     if (slot.turn === undefined) return refuse(slot, "result_not_used");
     const answers = checkResults(slot, slot.turn, body, tail);
     return answers.ok ? ok(undefined) : answers;
+  };
+  const accountAnswers = (slot: Slot, entries: readonly Entry[]): void => {
+    for (const { use } of entries) {
+      const balance = balanceOf(slot, use.name);
+      if (balance === undefined) return;
+      settleBalance(balance);
+      balance.answered++;
+    }
   };
   const admit = (slot: Slot, event: Extract<Event, { type: "request" }>): TurnOutcome => {
     const { body, reply, tail, key, base } = event;
@@ -794,6 +872,7 @@ export const createAcpConversations = <E extends string, H = never>(
     listen(slot, reply);
     reply.begin?.(segmentUsage(turn));
     attest(slot, turn, "answer", () => {
+      accountAnswers(slot, entries);
       turn.permissionRound++;
       phase(slot, { type: "streaming", reply });
       silence(slot, turn);
@@ -840,7 +919,7 @@ export const createAcpConversations = <E extends string, H = never>(
       case "idle_deadline": if (slot.state.type === "idle") stop(slot, undefined, false); break;
       case "cancel_deadline": if (slot.state.type === "closing" && slot.state.reason === "cancel") stop(slot); break;
       case "permission_rejected":
-        if (event.reason === undefined) violate(slot, event.id);
+        if (event.reason === undefined) violate(slot, "permission_refused", event.id);
         else stop(slot, event.reason);
         break;
       case "failure": stop(slot, event.error, true, true, event.detail, event.retryAfterSeconds); break;
@@ -859,9 +938,16 @@ export const createAcpConversations = <E extends string, H = never>(
     const windowTools = state.type === "releasing" || state.type === "held" || state.type === "answering"
       ? turn?.permissionTools : undefined;
     const reported = callId === undefined ? undefined : turn?.reportedCalls.get(callId);
-    if (reported?.free || (callId !== undefined && slot.finishedCalls?.has(callId))) return false;
+    if (reported?.free || (callId !== undefined && (slot.finishedCalls?.has(callId) || slot.unstartedFailures?.has(callId)))) return false;
     const reportedTool = reported?.name;
     return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn, round: turn?.permissionRound ?? 0 });
+  };
+  const trackPermission = (slot: Slot, tool: string, id: string | undefined): AcpPermissionDecision => {
+    const decision = admitPermission(slot, tool, id);
+    if (policy.allowUnstartedFailure === undefined || id === undefined || decision !== true) return decision;
+    const grants = slot.grantedCalls ??= new Set();
+    if (grants.size < FINISHED_CALLS) grants.add(id);
+    return decision;
   };
 
   const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot,
@@ -877,7 +963,7 @@ export const createAcpConversations = <E extends string, H = never>(
       if (expired()) { stop(slot, "turn_timeout"); return; }
       const context: StartContext<E> = { model: slot.model, conversationId: slot.id, signal: slot.startup.signal,
         retainUntil: (released) => { slot.retained = released; }, maxTurnCalls: policy.maxTurnCalls,
-        currentTurn: () => slot.turn?.mcp, admitPermission: (tool, callId) => admitPermission(slot, tool, callId),
+        currentTurn: () => slot.turn?.mcp, admitPermission: (tool, callId) => trackPermission(slot, tool, callId),
         permissionTools: () => open(slot.state) ? slot.turn?.permissionTools : undefined,
         ...(policy.restartKeepsLimits ? { agentBudget: () => {
           const current = slot.turn?.budget;
@@ -885,6 +971,7 @@ export const createAcpConversations = <E extends string, H = never>(
         } } : {}),
         onUpdate: (update) => { dispatch(slot, { type: "update", update }); },
         onFailure: (error, detail, retryAfterSeconds) => { dispatch(slot, { type: "failure", error, detail, retryAfterSeconds }); },
+        onStop: (source) => { slot.stopSource ??= source; },
         onPermissionRejected: (id, reason) => { dispatch(slot, { type: "permission_rejected", id, reason }); } };
       const result = await deps.start(context);
       if (!result.ok) { dispatch(slot, { type: "failure", error: result.error, detail: result.detail }); return; }

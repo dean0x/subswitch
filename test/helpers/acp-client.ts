@@ -66,6 +66,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
   const sent: Record<string, unknown>[] = [];
   const failures: { error: string; detail: string | undefined }[] = [];
   const updates: unknown[] = [];
+  const sources: string[] = [];
   const tools = new Set(["Read"]);
   const time = fakeClock();
   let stopped = false;
@@ -91,7 +92,8 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
   });
   const acp = createAcpClient(child, profile, {
     bridgeName: server.name, clock: time.clock, tools: () => tools, onUpdate: (value) => updates.push(value),
-    onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: () => {}, ...hooks,
+    onFailure: (error, detail) => failures.push({ error, detail }), onPermissionRejected: () => {},
+    onStop: source => sources.push(source), ...hooks,
   });
   const open = () => acp.open({ cwd: "/sample", server, model: "sample-model", timeoutMs: 1_000 });
   const prompt = () => acp.prompt([], 10_000);
@@ -99,6 +101,6 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
   const permission = (id: string, options: readonly object[], call: object = {}, toolCallId = "call", session = sessionId) =>
     send({ id, method: "session/request_permission", params: { sessionId: session, options, toolCall: { toolCallId, ...call } } });
   const replies = (id: string) => sent.filter((frame) => frame.id === id).map((frame) => frame.result);
-  return { acp, stdin, stdout, sent, failures, updates, time, exit, stopped: () => stopped,
+  return { acp, stdin, stdout, sent, failures, updates, sources, time, exit, stopped: () => stopped,
     send, open, prompt, finish, permission, replies };
 };

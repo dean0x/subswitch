@@ -3,6 +3,7 @@ import { DEVIN_TERMS_NOTICE } from "./devin-contract.js";
 import { DEVIN_EVENTS } from "./provider-events.js";
 import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
+import type { AcpStopRecord } from "./acp-profile.js";
 import type { AnthropicErrorType } from "./errors.js";
 import { resolveColorEnabled } from "./tty.js";
 import type { LimitObservation } from "./limit-observation.js";
@@ -36,7 +37,7 @@ export const isAuthFallbackLogTarget = (value: unknown): value is AuthFallbackLo
  * The closed field set is the redaction mechanism: nothing that can carry
  * token material or request content is representable here.
  */
-export interface LogFields {
+export interface LogFields extends AcpStopRecord {
   readonly notice?: typeof DEVIN_TERMS_NOTICE;
   readonly model?: string;
   readonly path?: string;
@@ -131,6 +132,8 @@ export const FIELD_KEYS = [
   "requesterPid",
   "requesterPpid",
   "notice",
+  "stopSource",
+  "errorOutputBytes",
 ] as const satisfies readonly (keyof LogFields)[];
 // Completeness proof lives in test/unit/logger.types.test.ts (module-level type
 // proofs follow the *.types.test.ts convention; in-src guards are function-local

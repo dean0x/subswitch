@@ -127,14 +127,14 @@ const commandArgs = (form: DevinArgv): Result<readonly string[], DevinStartFault
 export const createDevinRunner = (binaryPath: string | undefined, io: DevinRunnerIo): DevinRunner => {
   const check = () => checkInstall(binaryPath, io);
   const spawnChecked = ({ install }: CheckedInstall, args: readonly string[], folders: DevinCommandFolders,
-    stderrLimit: number, maxOutputBytes?: number): Result<DevinProcess, typeof cannotStart.error> => {
+    stderrLimit: number, output: { readonly maxOutputBytes?: number; readonly dropExtraStderr?: boolean } = {}): Result<DevinProcess, typeof cannotStart.error> => {
     const env = devinChildEnv(io.env, io.home, install.binaryPath, folders);
     let child: ReturnType<CliSpawn>;
     try { child = io.spawn(install.binaryPath, args, { cwd: folders.cwd, env }); }
     catch { return cannotStart; }
     const tracked = trackCliProcess<ProcessFault, "start_failed">(child, {
       signalGroup: io.signalGroup, maxStderrBytes: stderrLimit, stderrError: "acp_protocol",
-      ...(maxOutputBytes === undefined ? {} : { maxOutputBytes }),
+      ...output,
       closeError: "process_exited", spawnError: () => "start_failed",
     });
     if (!tracked.ok) return cannotStart;
@@ -180,7 +180,7 @@ export const createDevinRunner = (binaryPath: string | undefined, io: DevinRunne
       if (!args.ok) return args;
       if (form.kind === "auth-status") {
         const checked = check();
-        return checked.ok ? spawnChecked(checked.value, args.value, form.folders, DEVIN_STATUS_MAX_BYTES, DEVIN_STATUS_MAX_BYTES) : checked;
+        return checked.ok ? spawnChecked(checked.value, args.value, form.folders, DEVIN_STATUS_MAX_BYTES, { maxOutputBytes: DEVIN_STATUS_MAX_BYTES }) : checked;
       }
       const ready = await versionCheck(form.versionFolders, signal);
       if (!ready.ok) return ready;
@@ -192,7 +192,8 @@ export const createDevinRunner = (binaryPath: string | undefined, io: DevinRunne
       if (!sameFile(previous.executable, checked.value.executable) || !sameFile(previous.helper, checked.value.helper)) {
         return untrusted;
       }
-      return spawnChecked(checked.value, args.value, form.folders, ACP_FIXED_LIMITS.maxStderrBytes);
+      // Devin writes a log to its error output for the full life of a chat.
+      return spawnChecked(checked.value, args.value, form.folders, ACP_FIXED_LIMITS.maxStderrBytes, { dropExtraStderr: true });
     },
   };
 };
