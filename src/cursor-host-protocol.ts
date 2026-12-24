@@ -270,7 +270,7 @@ export const cursorHostToParent = codec(hostSchema);
 
 type OperationState =
   | { readonly kind: "commands"; readonly lastOperationId: number }
-  | { readonly kind: "responses"; readonly lastOperationId: number; readonly pending: ReadonlySet<number> };
+  | { readonly kind: "responses"; readonly lastOperationId: number; readonly pending: Pick<ReadonlySet<number>, "has"> };
 
 /** Use the generation of the channel reader, not the generation claimed by a wire message. */
 export const classifyCursorHostMessage = (
