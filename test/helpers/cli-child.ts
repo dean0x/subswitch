@@ -79,6 +79,8 @@ export interface CliChildOptions {
    * Before you run one test file directly, run `npm run build`. An old dist hides a change in src.
    */
   readonly built?: boolean;
+  /** Start this installed program in place of the source. It is plain JavaScript, as the built program is. */
+  readonly entry?: string;
   /** Select the macOS paths and stub TLS probes. The preload still refuses all exec calls. */
   readonly offlineDarwin?: boolean;
 }
@@ -150,8 +152,9 @@ export const cliChildCommand = (
   }
   const allow = options.allowNodeArgs === undefined ? {} : { SUBSWITCH_TEST_EXEC_ALLOW: JSON.stringify(options.allowNodeArgs) };
   const watch = options.recordFsUnder === undefined ? {} : { SUBSWITCH_TEST_FS_WATCH: recordedFolder(folders, options.recordFsUnder) };
-  const program = options.built === true
-    ? ["--import", plainPreload(), "--import", NETWORK_GUARD, BUILT_CLI_ENTRY]
+  const plainEntry = options.entry ?? (options.built === true ? BUILT_CLI_ENTRY : undefined);
+  const program = plainEntry !== undefined
+    ? ["--import", plainPreload(), "--import", NETWORK_GUARD, plainEntry]
     : ["--import", TSX, "--import", DENY_PRELOAD, "--import", NETWORK_GUARD, CLI_ENTRY];
   return {
     file: process.execPath,

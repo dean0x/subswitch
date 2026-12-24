@@ -93,6 +93,10 @@ const tryPrograms = async () => {
 
 if (settings.programsAtImport) record("programs", await tryPrograms());
 if (settings.failImport) throw new Error(SECRET);
+if (settings.slowImport) {
+  record("import", true);
+  await new Promise(() => {});
+}
 
 export const emptyFs = () => ({ empty: true });
 export const tool = (value) => value;
@@ -189,6 +193,7 @@ class FakeRun {
 export class Agent {
   static async create(options) {
     record("create", options);
+    if (settings.slowCreate) await new Promise(() => {});
     const failure = options.model.params.find(({ id }) => id === "fail");
     if (failure !== undefined) throw sdkError(JSON.parse(failure.value));
     writeFileSync(join(options.local.store.folder, "agents.ndjson"), "{}\n");
