@@ -14,11 +14,18 @@ const VERSION = "1.6.1";
 const fakeSdk = {
   Agent: class {
     static async create() { return {}; }
+    static async disposeLocalStores() {}
   },
   Cursor: class {
     static readonly auth = { login: async () => ({}) };
     static readonly models = { list: async () => [] };
   },
+  FileCredentialStore: class {},
+  JsonlLocalAgentStore: class {},
+  AuthenticationError: class extends Error {},
+  RateLimitError: class extends Error {},
+  NetworkError: class extends Error {},
+  RunLimitReachedError: class extends Error {},
   emptyFs: () => ({}),
   tool: () => ({}),
 };
@@ -282,7 +289,11 @@ it("refuses a foreign owner and a writable file in a package", async (t) => {
 it("rejects malformed exports and maps a failed import to a fixed result", async (t) => {
   const f = fixture(t);
   writeSdk(f);
-  assert.deepEqual(await loadCursorSdk([f.root], { ...f.deps, importModule: async () => ({ ...fakeSdk, tool: undefined }) }), refused);
+  const noDispose = class { static async create() { return {}; } };
+  for (const changed of [{ tool: undefined }, { Agent: noDispose }, { FileCredentialStore: undefined }, { JsonlLocalAgentStore: {} },
+    { AuthenticationError: undefined }]) {
+    assert.deepEqual(await loadCursorSdk([f.root], { ...f.deps, importModule: async () => ({ ...fakeSdk, ...changed }) }), refused);
+  }
   assert.deepEqual(await loadCursorSdk([f.root], { ...f.deps, importModule: async () => Promise.reject(new Error("private")) }), refused);
 });
 

@@ -38,13 +38,21 @@ interface KeyOptions {
   readonly [name: string]: unknown;
 }
 
+type SdkErrorClass = abstract new (...args: never[]) => Error;
+
 /** Results from the SDK remain unknown until the caller checks them. */
 export interface CursorSdk {
-  readonly Agent: { create(options: KeyOptions): Promise<unknown> };
+  readonly Agent: { create(options: KeyOptions): Promise<unknown>; disposeLocalStores(): Promise<unknown> };
   readonly Cursor: {
     readonly auth: { login(options?: unknown): Promise<unknown> };
     readonly models: { list(options: KeyOptions): Promise<unknown> };
   };
+  readonly FileCredentialStore: new (path: string) => { load(): Promise<unknown> };
+  readonly JsonlLocalAgentStore: new (folder: string) => object;
+  readonly AuthenticationError: SdkErrorClass;
+  readonly RateLimitError: SdkErrorClass;
+  readonly NetworkError: SdkErrorClass;
+  readonly RunLimitReachedError: SdkErrorClass;
   emptyFs(): unknown;
   tool(options: unknown): unknown;
 }
@@ -91,10 +99,15 @@ const callable = (value: unknown): boolean => typeof value === "function";
 const member = (value: unknown, key: string): unknown =>
   object(value) ? value[key] : typeof value === "function" ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
 
+const SDK_CLASSES = [
+  "FileCredentialStore", "JsonlLocalAgentStore", "AuthenticationError", "RateLimitError", "NetworkError", "RunLimitReachedError",
+] as const;
+
 const sdkExports = (value: unknown): value is CursorSdk => {
   if (!object(value)) return false;
   const { Agent, Cursor, emptyFs, tool } = value;
-  return callable(member(Agent, "create")) && callable(member(member(Cursor, "auth"), "login"))
+  return callable(member(Agent, "create")) && callable(member(Agent, "disposeLocalStores"))
+    && SDK_CLASSES.every((name) => callable(value[name])) && callable(member(member(Cursor, "auth"), "login"))
     && callable(member(member(Cursor, "models"), "list")) && callable(emptyFs) && callable(tool);
 };
 
