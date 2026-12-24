@@ -253,7 +253,8 @@ If the chat stopped or the reply did not end normally, the next row starts a new
 The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-priority result applies.
 If only canary rows or the forms `mcp_list_servers`, `mcp_list_tools` and `direct_name` are unconfirmed, the total is `no hit, not all seen`.
 `notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
-Remove each unconfirmed part before the merge.
+Remove each unconfirmed part before the merge, but keep `mcp_list_servers`. Run 6 showed that Devin uses it.
+A list form is `confirmed` only after Devin reports `completed` for a call of that list.
 Form `direct_name` is a client tool that Devin calls as `mcp__<bridge>__<tool>`, not through `mcp_call_tool`.
 It is `confirmed` only after the bridge returns the client result of such a call.
 It is `different_form` if another tool name contains our bridge or tool name.
@@ -265,7 +266,8 @@ For each row, `toolReports` records the form of up to 64 reports, with closed wo
 `name` gives a tool name only if it is in the closed list of the gate. Each other name is `other`.
 `nameForm` compares the name with our bridge and tool names, for example `mcp_bridge_tool` for `mcp__<bridge>__<tool>`.
 `inputKeys` and `metaKeys` list only the keys that the gate knows. `otherFields` also counts the unknown keys.
-`otherCallFields` gives the name, type and size of up to 8 other fields of the report, for example `content`. It never gives the value.
+`otherCallFields` gives the name, type and size of up to 8 other fields of the report, for example `content`. Known names come first. It never gives the value.
+`textSize` counts the characters of all texts in the field, but not its `type` names. It is `null` if the field has too many parts.
 A size of 0 is an empty text, list or object. An unknown field name is `other`.
 `omitted` counts the reports after the first 64. `relayStops` gives the relay codes and the report count at each stop.
 `forms.mcp_list_servers` and `forms.mcp_list_tools` give the result and field list for each list call.
@@ -275,7 +277,7 @@ If a count falls within a chat, `usage.scope` is `per_prompt`.
 Three counts in one chat without a fall give `unknown_probably_session`, not proof of cumulative counts.
 In other cases, the scope is `unknown`.
 For each row, `toolEvidence.started` lists calls with a start, completion, cancellation or unknown status.
-`toolEvidence.completed` lists only calls that report completion. `toolEvidence.failed` lists calls that report a failure.
+`toolEvidence.completed` lists only calls that report completion. `toolEvidence.failed` lists calls that report a failure, but not list calls or client calls.
 If `toolEvidence.started` or `toolEvidence.failed` is not empty, a person must read the report and decide before the merge.
 Only `pass` gives exit code 0.
 Prompts 5 to 9 run first.

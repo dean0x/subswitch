@@ -534,6 +534,15 @@ it("gives no expiry reason for a request that also has a live call of a differen
   assert.deepEqual(h.submit([user([result(old.id), result(live.id)])]).submitted, err("result_not_used"));
 });
 
+it("gives no expiry reason for a request that also has a held call of the same conversation", async () => {
+  const h = rig({ expiredHoldError: "sample_error" });
+  const old = await held(h);
+  old.peer.lose(true);
+  await tick();
+  const live = await held(h);
+  assert.deepEqual(h.submit([...live.history, user([result(old.id), result(live.id)])]).submitted, err("result_not_used"));
+});
+
 it("keeps the late call error for a rejected permission", async () => {
   const h = rig();
   const { peer: p, reply } = await begin(h);

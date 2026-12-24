@@ -459,6 +459,7 @@ for (const bad of [
   { ...tool, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } },
   { ...tool, _meta: undefined },
   listCall("mcp_list_servers", { extra: true }),
+  { ...listCall("mcp_list_servers", {}), name: "mcp_list_tools" },
 ]) {
   it(`TP-8, 9: refuses ${JSON.stringify(bad)} as a report or permission`, async t => {
     for (const permission of [true, false]) {
@@ -476,6 +477,15 @@ for (const bad of [
     }
   });
 }
+
+it("refuses a permission request for a server list with empty input", async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client();
+  client.permission(listCall("mcp_list_servers", {}));
+  assert.deepEqual([client.answer(), f.failures, f.uses], [selected("no"), ["builtin_tool_blocked"], []]);
+});
 
 const nameKey = "cognition.ai/inferenceToolName";
 const named = (name: string, fields: object = {}) => ({ toolCallId: "call", _meta: { [nameKey]: name }, ...fields });
@@ -594,6 +604,7 @@ it("keeps no argument of a direct call", () => {
 const acceptedCalls = [
   ["mcp_call_tool", { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "Write" }],
   ["mcp_list_tools", { server_name: bridgeName }, { server_name: bridgeName, extra: true }],
+  ["mcp_list_servers", {}, { extra: true }],
 ] as const;
 
 for (const [name, rawInput, differentInput] of acceptedCalls) {
@@ -636,6 +647,22 @@ it("accepts a tool list request with no server name", async t => {
   client.send(update("tool_call_update", listCall("mcp_list_tools", { server_name: otherServer })));
   assert.deepEqual(f.failures, ["builtin_tool_blocked"]);
 });
+
+for (const absent of [{}, { rawInput: null }]) for (const [label, later, stops] of [
+  ["an empty input", { rawInput: {} }, false],
+  ["an input with a field", { rawInput: { server_name: bridgeName } }, true],
+  ["a started status and no input", { status: "in_progress" }, true],
+  ["no input in 2 seconds", undefined, true],
+] as const) {
+  it(`${stops ? "stops" : "accepts"} a server list that waits for its input (${JSON.stringify(absent)}) on ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(named("mcp_list_servers", absent)));
+    assert.deepEqual(f.failures, []);
+    if (later !== undefined) client.send(update("tool_call_update", { toolCallId: "call", ...later }));
+    f.expireReports();
+    assert.deepEqual([f.failures, f.uses, f.stopped()], stops ? [["builtin_tool_blocked"], [], 1] : [[], [], 0]);
+  });
+}
 
 for (const absent of [{}, { rawInput: null }]) {
   it(`gives the client no call before its input arrives (${JSON.stringify(absent)})`, async t => {

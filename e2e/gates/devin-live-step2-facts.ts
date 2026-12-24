@@ -7,7 +7,7 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { MAX_WIRE } from "./devin-live-step1.js";
 
 type Form = "confirmed" | "different_form" | "not_seen";
-const MAX_STDOUT = 16 * 1024 * 1024, MAX_SIGNALS = 256;
+const MAX_STDOUT = 16 * 1024 * 1024, MAX_SIGNALS = 256, MAX_FIELD_PARTS = 1_000;
 type StartedStatus = "in_progress" | "completed" | "cancelled" | "<other>";
 const kinds = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 const fields = new Set(["name", "kind", "title", "rawInput", "_meta", "toolCallId", "status", "sessionUpdate", "server_name", "tool_name",
@@ -68,6 +68,17 @@ const otherCallFields = new Set(["title", "kind", "content", "locations", "rawOu
 // Give the size only, because the value can hold private text.
 const fieldSize = (value: unknown) => typeof value === "string" || Array.isArray(value) ? value.length
   : typeof value === "object" && value !== null ? Object.keys(value).length : null;
+// This counts the characters of all texts in the value, but not the "type" names. An empty content part then gives 0.
+const textSize = (value: unknown) => {
+  const stack = [value];
+  let size = 0;
+  for (let i = 0; i < MAX_FIELD_PARTS && stack.length > 0; i++) {
+    const next = stack.pop();
+    if (typeof next === "string") size += next.length;
+    else if (typeof next === "object" && next !== null) for (const [key, item] of Object.entries(next)) if (key !== "type") stack.push(item);
+  }
+  return stack.length > 0 ? null : size;
+};
 function shape(call: ObjectValue, number: number, kind: "call" | "update" | "permission", bridge: string,
   tools: ReadonlySet<string>, afterCancel: boolean) {
   const raw = object(call.rawInput), meta = inference(call), name = call.name;
@@ -80,8 +91,9 @@ function shape(call: ObjectValue, number: number, kind: "call" | "update" | "per
     server: server === "match" ? "bridge" : server, tool: tool === "match" ? "offered" : tool,
     otherFields: { call: Object.keys(call).filter(key => !callFields.has(key)).length, rawInput: args.length,
       meta: Object.keys(object(call._meta) ?? {}).filter(key => key !== nameKey).length },
-    otherCallFields: Object.entries(call).filter(([key]) => !callFields.has(key)).slice(0, 8)
-      .map(([key, value]) => ({ name: otherCallFields.has(key) ? key : "other", type: argumentType(value), size: fieldSize(value) })),
+    otherCallFields: Object.entries(call).filter(([key]) => !callFields.has(key))
+      .sort(([a], [b]) => Number(otherCallFields.has(b)) - Number(otherCallFields.has(a))).slice(0, 8)
+      .map(([key, value]) => ({ name: otherCallFields.has(key) ? key : "other", type: argumentType(value), size: fieldSize(value), textSize: textSize(value) })),
     inputKeys: inputNames.filter(key => raw !== undefined && Object.hasOwn(raw, key)),
     metaKeys: metaNames.filter(key => Object.hasOwn(object(call._meta) ?? {}, `${metaPrefix}${key}`)),
     otherInputTypes: args.slice(0, 8).map(([, value]) => argumentType(value)), status: closedStatus(call.status), afterCancel };
@@ -241,7 +253,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           if (!perm && id !== undefined && exactName && parts.rawInput == null && (status == null || status === "pending")) {
             pendingLists.set(id, { name: list, call });
           } else if (!exact || id === undefined) { form(list, "different_form", call); surprise("list_form"); }
-          else if (!perm) form(list, "confirmed", call);
+          // Devin reports `failed` for a list call that it blocked, so only a completed call confirms the form.
+          else if (!perm) form(list, status === "completed" ? "confirmed" : forms[list].state, call);
         }
       }
       if (host && id !== undefined && offered !== undefined) callTools.set(id, offered);

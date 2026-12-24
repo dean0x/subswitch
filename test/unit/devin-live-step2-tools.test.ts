@@ -146,6 +146,17 @@ it("confirms a server list with empty input", () => {
   assert.equal(facts.report().forms.mcp_list_servers.state, "confirmed");
 });
 
+for (const name of ["mcp_list_servers", "mcp_list_tools"] as const) for (const status of ["failed", "cancelled", "in_progress"]) {
+  it(`does not confirm ${name} with the last status ${status}`, () => {
+    const { causes, facts, update } = feedTools();
+    const list = { toolCallId: "list", _meta: callMeta(name) };
+    update("tool_call", { ...list, rawInput: {} });
+    update("tool_call_update", { ...list, status });
+    assert.deepEqual(causes, []);
+    assert.equal(facts.report().forms[name].state, "not_seen");
+  });
+}
+
 it("does not reuse list input on a new call report with the same ID", () => {
   const { facts, update } = feedTools();
   const list = { toolCallId: "list", _meta: callMeta("mcp_list_tools") };
@@ -203,19 +214,24 @@ it("keeps only closed words and counts for the first 64 reports", () => {
   assert.equal(omitted, 1);
   assert.deepEqual(reports[0], { call: 1, kind: "call", name: "other", nameForm: "other", namePlace: "both", rawInput: "object",
     server: "bridge", tool: "offered", otherFields: { call: 1, rawInput: 1, meta: 1 },
-    otherCallFields: [{ name: "other", type: "number", size: null }], inputKeys: [], metaKeys: [], otherInputTypes: ["array"], status: "other", afterCancel: false });
+    otherCallFields: [{ name: "other", type: "number", size: null, textSize: 0 }], inputKeys: [], metaKeys: [], otherInputTypes: ["array"], status: "other", afterCancel: false });
   assert.deepEqual(reports[1], { call: 1, kind: "update", name: "absent", nameForm: "absent", namePlace: "none", rawInput: "null",
     server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, otherCallFields: [], inputKeys: [], metaKeys: [], otherInputTypes: [], status: "completed", afterCancel: true });
 });
 
 for (const [label, fields, wanted] of [
-  ["an empty content", { content: [] }, [{ name: "content", type: "array", size: 0 }]],
+  ["an empty content", { content: [] }, [{ name: "content", type: "array", size: 0, textSize: 0 }]],
+  ["a content with an empty text", { content: [{ type: "content", content: { type: "text", text: "" } }] },
+    [{ name: "content", type: "array", size: 1, textSize: 0 }]],
   ["a content with text", { content: [{ type: "content", content: { type: "text", text: "unlisted-text" } }] },
-    [{ name: "content", type: "array", size: 1 }]],
+    [{ name: "content", type: "array", size: 1, textSize: 13 }]],
   ["a raw output", { rawOutput: { error: "unlisted-text" }, title: "" },
-    [{ name: "rawOutput", type: "object", size: 1 }, { name: "title", type: "string", size: 0 }]],
+    [{ name: "rawOutput", type: "object", size: 1, textSize: 13 }, { name: "title", type: "string", size: 0, textSize: 0 }]],
+  ["too many parts", { rawOutput: Array.from({ length: 1_001 }, () => "") }, [{ name: "rawOutput", type: "array", size: 1_001, textSize: null }]],
+  ["a known field after 8 unknown fields", { ...Object.fromEntries(Array.from({ length: 8 }, (_, n) => [`unlisted-${n}`, 1])), content: [] },
+    [{ name: "content", type: "array", size: 0, textSize: 0 }, ...Array.from({ length: 7 }, () => ({ name: "other", type: "number", size: null, textSize: 0 }))]],
   ["more than 8 fields", Object.fromEntries(Array.from({ length: 9 }, (_, n) => [`unlisted-${n}`, "unlisted-text"])),
-    Array.from({ length: 8 }, () => ({ name: "other", type: "string", size: 13 }))],
+    Array.from({ length: 8 }, () => ({ name: "other", type: "string", size: 13, textSize: 13 }))],
 ] as const) it(`records the other fields of a failed report with no start, but no text: ${label}`, () => {
   const { facts, update } = feedTools();
   update("tool_call_update", { toolCallId: "one", _meta: callMeta("mcp_call_tool"), status: "failed", ...fields });
