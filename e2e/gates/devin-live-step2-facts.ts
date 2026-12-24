@@ -22,7 +22,7 @@ const wrapper = "mcp_call_tool";
 const knownNames: ReadonlySet<unknown> = new Set([wrapper, ...listTools]);
 const correctName = (call: ObjectValue, name: string) => inference(call) === name && (call.name == null || call.name === name);
 export const canaryTools = { edit: ["edit", "write"], read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"] } as const;
-// The built-in names that the text of Devin 3000.18.2 shows. The report gives a name only if it is in this list.
+// Tool names of Devin 3000.18.2. The report gives a name only if it is in this list.
 const builtinNames = ["add_workspace_directory", "apply_patch", "ask_user_question", "browser_preview", "browser_tab",
   "close_browser_preview", "code_search", "exit_plan_mode", "find_file_by_name", "get_output", "glob", "grep", "kill_shell",
   "mcp_read_resource", "notebook_edit", "notebook_read", "read_page_content", "read_subagent", "request_scope", "run_subagent",

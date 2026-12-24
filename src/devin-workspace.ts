@@ -62,7 +62,9 @@ const pinnedConfig = (bridge: string) => ({
   disabled_tools: ["read", "edit", "write", "grep", "glob", "exec", "get_output", "kill_shell", "notebook_read",
     "webfetch", "web_search", "code_search", "browser_preview", "close_browser_preview", "browser_tab",
     "run_subagent", "read_subagent", "request_scope", "ask_user_question", "exit_plan_mode", "add_workspace_directory",
-    "todo", "sidekick", "update_goal", "scripted_tools", "mcp_read_resource", "skill", "read_page_content", "fetch"],
+    "todo", "sidekick", "update_goal", "scripted_tools", "mcp_read_resource", "skill", "read_page_content", "fetch",
+    "apply_patch", "find_file_by_name", "notebook_edit", "shell_command", "todo_write", "update_plan", "view_image", "write_plan",
+    "write_to_process", "computer"],
   permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
     allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
 });
