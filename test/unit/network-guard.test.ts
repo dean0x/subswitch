@@ -14,7 +14,7 @@ const run = (...args: readonly string[]) => spawnSync(process.execPath,
   { encoding: "utf8", env: { TMPDIR: process.env["TMPDIR"] }, timeout: 5000, killSignal: "SIGKILL" });
 
 for (const [mode, refusal] of [
-  ["net host", "connect 192.0.2.1"], ["net options", "connect 192.0.2.1"], ["other loopback", "connect ::1"],
+  ["net host", "connect 192.0.2.1"], ["net options", "connect 192.0.2.1"], ["any address", "connect 0.0.0.0"],
   ["tls", "connect 192.0.2.1"], ["http", "connect 192.0.2.1"], ["http write", "connect 192.0.2.1"],
   ["https", "connect fixture.invalid"], ["fetch", "connect 192.0.2.1"], ["fetch name", "connect fixture.invalid"],
   ["dns lookup", "dns.lookup fixture.invalid"], ["dns resolve", "dns.resolve4 fixture.invalid"],

@@ -5,7 +5,7 @@ import { writeSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
 // Node uses "localhost" for a connection that names no host.
-const LOCAL = new Set(["127.0.0.1", "localhost"]);
+const LOCAL = new Set(["127.0.0.1", "::1", "localhost"]);
 
 /** The host of a Socket.connect call, or undefined for a local socket path. */
 const targetHost = (args) => {

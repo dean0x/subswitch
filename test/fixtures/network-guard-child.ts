@@ -15,7 +15,7 @@ const PORT = 8080;
 const attempts: Readonly<Record<string, () => unknown>> = {
   "net host": () => once(connect(PORT, HOST), "connect"),
   "net options": () => once(connect({ port: PORT, host: HOST }), "connect"),
-  "other loopback": () => once(connect(PORT, "::1"), "connect"),
+  "any address": () => once(connect(PORT, "0.0.0.0"), "connect"),
   tls: () => once(connectTls({ port: PORT, host: HOST, servername: "fixture.invalid" }), "secureConnect"),
   http: () => once(get({ host: HOST, port: PORT }), "response"),
   "http write": () => {
