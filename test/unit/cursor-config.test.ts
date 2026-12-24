@@ -62,6 +62,8 @@ for (const [label, aliases, message] of [
   ["a reserved key", { opus: "composer" }, /alias keys matching/],
   ["a reserved target", { quick: "claude-opus-5-5" }, /alias targets matching/],
   ["a malformed key", { "cursor:quick": "composer" }, /use valid Cursor model IDs/],
+  ["the second qualifier in a key", { "grok-build:quick": "composer" }, /use valid Cursor model IDs/],
+  ["the second qualifier in a target", { quick: "grok-build:composer" }, /use valid Cursor model IDs/],
   ["a malformed target", { quick: "composer/2.5" }, /use valid Cursor model IDs/],
 ] as const) {
   it(`refuses Cursor aliases with ${label} (TP-46)`, () => {

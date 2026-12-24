@@ -6,7 +6,7 @@ import {
   type Config, type CredentialKindTable, type ModelRedirectConfig, type ProviderRuntimeConfig,
 } from "./config.js";
 import {
-  buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, resolveModel,
+  buildRoutingTable, MODEL_REGISTRY, PROVIDER_IDS, providerOfQualifiedName, resolveModel,
   type AliasesByProvider, type ModelEntry, type ProviderId, type RoutingTable,
 } from "./models.js";
 import { err, ok, type Result } from "./result.js";
@@ -127,10 +127,8 @@ const resolveTarget = (
   providerConfig: ProviderConfigAccessor,
   fallback: boolean,
 ): Result<ResolvedTarget, TargetErrorCode> => {
-  const colon = target.indexOf(":");
-  const prefix = target.slice(0, colon);
-  const provider = PROVIDER_IDS.find(id => id === prefix);
-  if (colon < 1 || colon === target.length - 1 || provider === undefined)
+  const provider = providerOfQualifiedName(target);
+  if (provider === undefined || target.indexOf(":") === target.length - 1)
     return err("target_unqualified");
 
   const resolution = resolveModel(routing, target);

@@ -54,14 +54,25 @@ it("sends an unqualified Cursor version ID unchanged to Anthropic", async (t) =>
   assert.deepEqual(upstream.requests.map(({ body }) => body.toString()), [body]);
 });
 
-const cursorText = "The cursor: qualifier must name a valid Cursor model ID.";
+const cursorText = "The cursor: or grok-build: qualifier must name a valid Cursor model ID.";
 const longName = `cursor:${"x".repeat(201)}`;
+const longAlias = `grok-build:${"x".repeat(201)}`;
 
 for (const { label, model, path, windowBytes, text, retry } of [
   { label: "a leading dash", model: "cursor:-invalid", path: "/v1/messages", text: cursorText, retry: "false" },
   { label: "a long name in token count", model: longName, path: "/v1/messages/count_tokens", text: cursorText, retry: "false" },
   {
     label: "a long name in an over-window body", model: longName, path: "/v1/messages", windowBytes: 256,
+    text: cursorText, retry: "false",
+  },
+  { label: "a leading dash after the second qualifier", model: "grok-build:-invalid", path: "/v1/messages", text: cursorText, retry: "false" },
+  { label: "a long name with the second qualifier", model: longAlias, path: "/v1/messages", text: cursorText, retry: "false" },
+  {
+    label: "a long name with the second qualifier in token count", model: longAlias, path: "/v1/messages/count_tokens",
+    text: cursorText, retry: "false",
+  },
+  {
+    label: "a long name with the second qualifier in an over-window body", model: longAlias, path: "/v1/messages", windowBytes: 256,
     text: cursorText, retry: "false",
   },
   {

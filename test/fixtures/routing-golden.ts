@@ -48,7 +48,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   →  agy:gemini-4-neon  agy  gen:4  enabled  (direct)
   →  agy:gemini-4-carbon  agy  gen:4  enabled  (direct)
   agy  12 models  → agy CLI
-  cursor:<model-id>  →  base pool only; base pool: cursor:composer-2.5
+  cursor:<model-id> or grok-build:<model-id>  →  base pool only; base pool: cursor:composer-2.5
 `,
 
   modelsLegacy: `{
@@ -78,7 +78,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "configPath": "<tmp>/subswitch-cli-child-<id>/subswitch-test-config.json",
   "configFileFound": true,
   "modelRedirects": [],
-  "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]}
+  "cursor": {"qualifier":"cursor:","aliasQualifier":"grok-build:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]}
 }`,
 
   modelsDiscovery: `{
@@ -94,7 +94,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 
   modelsPicker: `{
   "providers": [
-    {"id":"cursor","qualifier":"cursor:","enabled":true,"allowPaidModels":false},
+    {"id":"cursor","qualifier":"cursor:","enabled":true,"aliasQualifier":"grok-build:","allowPaidModels":false},
     {"id":"agy","qualifier":"agy:","enabled":true,"state":"on","modelCount":12}
   ],
   "families": [

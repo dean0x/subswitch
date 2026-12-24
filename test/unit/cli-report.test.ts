@@ -251,7 +251,7 @@ it("keeps only public fields in the rule rows and Cursor policy", () => {
   const rows = modelRedirectRows(config);
   assert.ok(z.array(redirectRow).safeParse(rows).success);
   assert.deepEqual(cursorPolicy(config), {
-    qualifier: "cursor:", active: true, allowPaidModels: true,
+    qualifier: "cursor:", aliasQualifier: "grok-build:", active: true, allowPaidModels: true,
     basePool: [
       "composer-2.5", "composer-2.5-fast",
       "grok-4.7-high", "grok-4.7-low", "grok-4.7-medium", "grok-4.7-xhigh",

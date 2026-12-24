@@ -42,13 +42,15 @@ test("keeps grammar routes, gives short names their catalog id and file position
     "together:fixture/model":{"claudeModel":"opus"},
     "cursor:composer":{"claudeModel":"sonnet"},
     "cursor:grok":{"claudeModel":"haiku"},
-    "cursor:composer-2.5":{"claudeModel":"opus"}
+    "cursor:composer-2.5":{"claudeModel":"opus"},
+    "grok-build:composer":{"claudeModel":"haiku"}
   }}`);
   assert.deepEqual(entries, [
     ["together:fixture/model", { target: { kind: "family", name: "opus" }, identity: { entry: 1 } }],
     ["cursor:composer", { target: { kind: "family", name: "sonnet" }, identity: { model: "composer-2.5" } }],
     ["cursor:grok", { target: { kind: "family", name: "haiku" }, identity: { entry: 3 } }],
     ["cursor:composer-2.5", { target: { kind: "family", name: "opus" }, identity: { model: "composer-2.5" } }],
+    ["grok-build:composer", { target: { kind: "family", name: "haiku" }, identity: { model: "composer-2.5" } }],
   ]);
   assert.deepEqual(logs, []);
 });

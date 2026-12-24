@@ -156,6 +156,16 @@ it("TP-52 exposes bare Cursor pool families", async () => {
   ]);
 });
 
+it("names both Cursor qualifiers in the provider row and prints the first one in model names", async () => {
+  const { families, providers } = await catalog();
+  assert.deepEqual(providers.find(({ id }) => id === "cursor"), {
+    id: "cursor", qualifier: "cursor:", aliasQualifier: "grok-build:", enabled: true, allowPaidModels: false,
+  });
+  assert.deepEqual(providers.filter((row) => Object.hasOwn(row, "aliasQualifier")).map(({ id }) => id), ["cursor"]);
+  for (const { routedName } of families.filter(entry => entry.provider === "cursor")) assert.match(routedName, /^cursor:/);
+  assert.doesNotMatch(JSON.stringify(families), /grok-build:/);
+});
+
 it("TP-54 lists all six Together models with unknown billing and no verification field", async () => {
   const { families } = await catalog();
   const together = families.filter(entry => entry.provider === "together");

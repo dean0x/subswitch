@@ -11,7 +11,7 @@ import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProvi
 import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
+import { CURSOR_ALIAS_QUALIFIER, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
@@ -752,7 +752,7 @@ const modelsJson = (result: LoadConfigResult): void => {
 };
 
 const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
-  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
+  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id> or ${CURSOR_ALIAS_QUALIFIER}<model-id>`;
   const state = providerState("cursor", cursor);
   switch (state.kind) {
     case "auto": return `${prefix}  →  auto (no block)`;

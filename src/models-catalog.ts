@@ -1,5 +1,5 @@
 import { aliasesByProvider, directProviderState, enumerateDestinations, isRemovedProvider, type Config } from "./config.js";
-import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
+import { CURSOR_ALIAS_QUALIFIER, CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
@@ -125,7 +125,7 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
     const row = { id, qualifier: `${id}:`, enabled: state.requestable };
     if (state.kind === "removed") return { ...row, state: state.kind };
     if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
-    if (id === "cursor") return { ...row, allowPaidModels: config.providers.cursor.allowPaidModels };
+    if (id === "cursor") return { ...row, aliasQualifier: CURSOR_ALIAS_QUALIFIER, allowPaidModels: config.providers.cursor.allowPaidModels };
     if (id === "ollama") return { ...row, ...ollamaSnapshotState(formatOllamaAddress(config.providers.ollama.address), ollama ?? err("absent")) };
     return row;
   });

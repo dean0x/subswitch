@@ -30,7 +30,7 @@ describe("CLI models", { concurrency: 3 }, () => {
       assert.equal(result.code, 0, result.stderr);
       assert.deepEqual(await readExecLog(folders), ["preload"]);
       assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("  cursor:<model-id>")), [
-        `  cursor:<model-id>  →  ${label}`,
+        `  cursor:<model-id> or grok-build:<model-id>  →  ${label}`,
       ]);
     });
   }
@@ -493,7 +493,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
         status: "on", reason: "ok" },
     ]);
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: false, allowPaidModels: false,
+      qualifier: "cursor:", aliasQualifier: "grok-build:", active: false, allowPaidModels: false,
       basePool: [...CURSOR_POOL_MODEL_IDS],
     });
   });
@@ -574,7 +574,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
       ],
     });
     assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: true, allowPaidModels: false,
+      qualifier: "cursor:", aliasQualifier: "grok-build:", active: true, allowPaidModels: false,
       basePool: [...CURSOR_POOL_MODEL_IDS],
     });
 

@@ -34,7 +34,7 @@ export const CURSOR_ERRORS = {
   },
   bad_id: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.badModelId, headers: NO_RETRY_HEADERS,
-    text: "The cursor: qualifier must name a valid Cursor model ID.",
+    text: "The cursor: or grok-build: qualifier must name a valid Cursor model ID.",
   },
   binary_missing: {
     status: 503, type: "api_error", event: CURSOR_EVENTS.binaryMissing, headers: NO_RETRY_HEADERS,

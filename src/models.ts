@@ -1,7 +1,7 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
+import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, isCursorModelId, resolveCursorModelId, splitCursorModelName } from "./cursor-models.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { AGY_ERRORS } from "./agy-errors.js";
@@ -100,7 +100,7 @@ export interface RoutingTable {
   readonly byQualified: ReadonlyMap<string, ResolvedModel>;
   /** Configured aliases and otherwise-unclaimed declared targets (own-property guarded). */
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
-  /** Unqualified alias keys local to the cursor: namespace. */
+  /** Unqualified alias keys local to the Cursor namespace. */
   readonly cursorAliases: ReadonlyMap<string, string>;
   /** Providers whose qualifier accepts only entries in the qualified lookup. */
   readonly closedQualifiers: ReadonlySet<ProviderId>;
@@ -529,6 +529,10 @@ const closedQualifierIn = (qualifiers: ReadonlySet<ProviderId>, name: string): P
   return undefined;
 };
 
+/** Return the provider that the qualifier of this name selects. The rest of the name is not checked. */
+export const providerOfQualifiedName = (name: string): ProviderId | undefined =>
+  splitCursorModelName(name) === undefined ? PROVIDER_IDS.find(id => name.startsWith(`${id}:`)) : "cursor";
+
 /** Return the closed provider whose qualifier starts this name or name head. */
 export const closedQualifierOf = (table: RoutingTable, name: string): ProviderId | undefined =>
   closedQualifierIn(table.closedQualifiers, name);
@@ -783,7 +787,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
     return { ...OLLAMA_ERRORS.invalid_qualifier, headers: {} };
   }
   if (provider === undefined) {
-    if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
+    if (name !== undefined && splitCursorModelName(name) !== undefined) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
     return INVALID_QUALIFIED_MODEL_ERRORS.together;
   }
   if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama") {
@@ -798,7 +802,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
  * The server uses this resolver when no model redirect matches.
  * The router accepts the result and does not match model names.
  *
- * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
+ * The two Cursor qualifiers own one namespace. It uses only Cursor aliases, one hop.
  * A Cursor family maps to its newest included version before the ID check.
  * The agy qualifier accepts only compiled tier IDs, family names and fixed-effort IDs.
  * The Ollama qualifier owns its namespace and does not consult the registry or aliases.
@@ -817,10 +821,10 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
  * contains a colon (e.g. "llama3:8b") wins without ever reaching rule 3.
  */
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
-  if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
-    const typed = name.slice(CURSOR_MODEL_QUALIFIER.length);
-    if (!isCursorModelId(typed)) return { kind: "invalid_qualified" };
-    const id = resolveCursorModelId(table.cursorAliases.get(typed) ?? typed);
+  const cursorName = splitCursorModelName(name);
+  if (cursorName !== undefined) {
+    if (!isCursorModelId(cursorName.id)) return { kind: "invalid_qualified" };
+    const id = resolveCursorModelId(table.cursorAliases.get(cursorName.id) ?? cursorName.id);
     return { kind: "resolved", target: { id, provider: "cursor" } };
   }
 

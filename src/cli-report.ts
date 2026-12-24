@@ -1,5 +1,5 @@
 import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type LoadConfigResult, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
-import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
+import { CURSOR_ALIAS_QUALIFIER, CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
   type PrimaryRedirect, type RedirectTable, type redirectSummary,
@@ -164,6 +164,7 @@ export const modelRedirectRows = (config: Config) => {
 
 export const cursorPolicy = ({ providers: { cursor } }: Config) => ({
   qualifier: CURSOR_MODEL_QUALIFIER,
+  aliasQualifier: CURSOR_ALIAS_QUALIFIER,
   active: cursor.optedIn,
   allowPaidModels: cursor.allowPaidModels,
   basePool: [...CURSOR_POOL_MODEL_IDS],

@@ -2,7 +2,15 @@ import type { CursorChatOptions } from "./cursor-host-connection.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { compareGen } from "./model-gen.js";
 
-export const CURSOR_MODEL_QUALIFIER = "cursor:";
+/** Each prefix that selects the Cursor route. Printed model names use the first one. */
+const CURSOR_MODEL_QUALIFIERS = ["cursor:", "grok-build:"] as const;
+export const [CURSOR_MODEL_QUALIFIER, CURSOR_ALIAS_QUALIFIER] = CURSOR_MODEL_QUALIFIERS;
+
+/** Split a typed name that starts with a Cursor prefix. The ID is not checked, and it can be empty. */
+export const splitCursorModelName = (name: string): { readonly qualifier: string; readonly id: string } | undefined => {
+  const qualifier = CURSOR_MODEL_QUALIFIERS.find((prefix) => name.startsWith(prefix));
+  return qualifier === undefined ? undefined : { qualifier, id: name.slice(qualifier.length) };
+};
 
 const CURSOR_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 

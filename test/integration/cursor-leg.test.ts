@@ -154,7 +154,7 @@ test("refuses a simulated paid effort from a bare Cursor family with no use of t
 test("TP-123: auto Cursor refuses invalid and paid requests before two valid requests share one host start", async (t) => {
   const relay = await fixture(t, { cursor: null }, createFakeHost({ mute: ["hello"] }));
   for (const [body, text] of [
-    [{ ...request("bad id"), model: "cursor:bad id" }, "The cursor: qualifier must name a valid Cursor model ID."],
+    [{ ...request("bad id"), model: "cursor:bad id" }, "The cursor: or grok-build: qualifier must name a valid Cursor model ID."],
     [{ ...request("unknown id"), model: "cursor:fixture-unknown" }, "Subswitch has no verified billing for this Cursor model."],
     [{ ...request("bad body"), max_tokens: 0 }, "The request is not a valid Cursor Messages request."],
     [{ ...request("bad cap"), max_tokens: "9" }, "The request is not a valid Cursor Messages request."],
@@ -543,7 +543,7 @@ test("sends only declared SDK models for family, version and old Cursor pins", a
     assert.deepEqual((await messageOf(response)).content, [textBlock("reply")]);
   }
   await issue(await relay.post({ ...request("hello"), model: "cursor:-bad" }), 400,
-    "invalid_request_error", "The cursor: qualifier must name a valid Cursor model ID.");
+    "invalid_request_error", "The cursor: or grok-build: qualifier must name a valid Cursor model ID.");
   assert.deepEqual(relay.models(), ["grok-4.7 context=256k fast=false reasoning_effort=medium", "grok-4.7 context=256k fast=false reasoning_effort=medium",
     "grok-4.7 context=256k fast=false reasoning_effort=high", "grok-4.6 fast=false effort=high"]);
 });
@@ -575,6 +575,38 @@ test("refuses a tool result at a changed Cursor effort, and the held run still t
   assert.deepEqual([relay.count("answer"), relay.count("cancel")], [0, 0]);
   assert.deepEqual((await messageOf(await relay.resume(next, say("resumed"), END))).content, [textBlock("resumed")]);
   assert.equal(relay.count("create"), 1);
+});
+
+test("both Cursor qualifiers name one chat, one billing check and one usage model, and the log keeps the typed name", async (t) => {
+  const relay = await fixture(t, { cursor: { aliases: { quick: "grok" } } });
+  for (const [prompt, typed, next] of [
+    ["first", "cursor:grok", "grok-build:grok-4.7"], ["second", "grok-build:quick", "cursor:grok"],
+  ] as const) {
+    const first = { ...request(prompt), model: typed };
+    const { message } = await relay.hold(first, toolCall(1, 1, {}, "alpha"));
+    const result = { ...follow(first, message, [resultFor(message.content[0] ?? {}, "fixture")]), model: next };
+    // The same held run takes the result, so the chat key is the same.
+    assert.deepEqual((await messageOf(await relay.resume(result, say("resumed"), END))).content, [textBlock("resumed")]);
+  }
+  assert.deepEqual([relay.count("create"), relay.count("send"), relay.count("answer"), relay.count("cancel")], [2, 2, 2, 0]);
+  assert.deepEqual(new Set(relay.models()), new Set(["grok-4.7 context=256k fast=false reasoning_effort=high"]));
+
+  const paid = { ...request("paid"), model: "grok-build:claude-opus-5-5-high" };
+  await issue(await relay.post(paid), 400, "invalid_request_error", paidRefusal);
+  await issue(await relay.post({ ...paid, model: "grok-build:-bad" }), 400,
+    "invalid_request_error", "The cursor: or grok-build: qualifier must name a valid Cursor model ID.");
+  assert.equal((await relay.post({ ...request("count"), model: "grok-build:grok" }, "/v1/messages/count_tokens")).status, 200);
+  assert.equal(relay.upstream.requests.length, 0);
+
+  const done = relay.logs.map((row) => row as { event: string; fields?: Record<string, unknown> })
+    .filter(({ event }) => event === "request_complete").map(({ fields }) => [fields?.["model"], fields?.["route"]]);
+  assert.deepEqual(done, [
+    ["cursor:grok", "cursor:messages:grok-4.7"], ["grok-build:grok-4.7", "cursor:messages:grok-4.7"],
+    ["grok-build:quick", "cursor:messages:grok-4.7"], ["cursor:grok", "cursor:messages:grok-4.7"],
+    ["grok-build:claude-opus-5-5-high", "cursor:messages:claude-opus-5-5-high"], [undefined, "invalid_qualified"],
+    ["grok-build:grok", "cursor:count_tokens:grok-4.7"],
+  ]);
+  assert.deepEqual(new Set((await relay.usage()).map(({ model }) => model)), new Set(["grok-4.7-high"]));
 });
 
 /** Start a chat that stops at a tool search. Return the next request without its new tool list. */
