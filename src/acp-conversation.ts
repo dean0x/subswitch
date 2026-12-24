@@ -63,7 +63,7 @@ export interface AcpSession<E extends string = never, H = never, C extends AcpCa
   readonly rotation?: { readonly due: () => boolean; readonly carry: () => C };
   readonly usage?: {
     readonly reply: (estimate: AcpUsage) => AcpUsage;
-    /** Read the counts after the prompt ends or stop completes. */
+    /** Read the counts after the prompt ends, after the stop, or when the stop passes its bound. */
     readonly final: (estimate: AcpUsage) => AcpSessionUsage;
   };
 }
@@ -424,15 +424,15 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       const waitMs = error === "relay_shutting_down" ? SHUTDOWN_USAGE_WAIT_MS : STOP_USAGE_WAIT_MS;
       slot.cleanup = new Promise<void>((resolve) => {
         let waiting = true;
-        const finish = (finished?: Session): void => {
+        const finish = (): void => {
           if (!waiting) return;
           waiting = false;
           disarm();
-          record(slot, turn, outcome, finished);
+          record(slot, turn, outcome, session);
           resolve();
         };
-        const disarm = schedule(waitMs, () => { finish(); });
-        void Promise.resolve(stopped).then(() => { finish(session); releaseSession(); }, () => { finish(); stopFailed(); });
+        const disarm = schedule(waitMs, finish);
+        void Promise.resolve(stopped).then(() => { finish(); releaseSession(); }, () => { finish(); stopFailed(); });
       });
     } else slot.cleanup = Promise.resolve(stopped).then(releaseSession, stopFailed);
     if (error !== undefined) {

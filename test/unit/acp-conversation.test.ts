@@ -45,9 +45,11 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
   let rotationDue = false;
   let carry = { tokens: 0 };
   const rotation = { due: () => rotationDue, carry: () => carry };
-  const usage = {
-    reply: () => ({ inputTokens: 30, outputTokens: 6, source: "estimate" as const }),
-    final: () => ({ inputTokens: 20, outputTokens: 7, cacheReadTokens: 9, cacheWriteTokens: 4, source: "acp" as const }),
+  type Usage = NonNullable<AcpSession["usage"]>;
+  let final: Usage["final"] = () => ({ inputTokens: 20, outputTokens: 7, cacheReadTokens: 9, cacheWriteTokens: 4, source: "acp" });
+  const usage: Usage = {
+    reply: () => ({ inputTokens: 30, outputTokens: 6, source: "estimate" }),
+    final: (estimate) => final(estimate),
   };
   const session: AcpSession<"sample_error", never, Carry> = {
     rotation, usage,
@@ -69,6 +71,7 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
   return { session, context, operations, prompts, update, call, answers,
     setRotation: (due: boolean, next: Carry) => { rotationDue = due; carry = next; },
     setCleanup: (promise: Promise<void>) => { cleanup = promise; },
+    setFinal: (next: Usage["final"]) => { final = next; },
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
     end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
@@ -298,16 +301,17 @@ it("records a cancelled run once after cleanup even if the reply cannot write", 
   assert.deepEqual(p.operations, ["cancel", "stop"]);
 });
 
-it("uses one estimate if final counts do not arrive within the cleanup bound", async () => {
+it("records the counts that the session has if the cleanup passes its bound", async () => {
   const h = rig({ usageSource: "session" }, oneSlot);
   const { peer: p } = await begin(h);
   const gate = deferred<void>();
   p.setCleanup(gate.promise);
+  p.setFinal((estimate) => ({ ...estimate, inputTokens: estimate.inputTokens + 100 }));
   p.context.onFailure("sample_error");
   h.advance(4_999);
   assert.deepEqual(h.usage, []);
   h.advance(1);
-  assert.deepEqual(h.usage, [{ model: "sample", inputTokens: 28, outputTokens: 0, source: "estimate", outcome: "error" }]);
+  assert.deepEqual(h.usage, [{ model: "sample", inputTokens: 128, outputTokens: 0, source: "estimate", outcome: "error" }]);
   assert.deepEqual(h.submit([user("new chat")]).submitted, err("conversation_cap"));
   gate.resolve();
   await tick();
