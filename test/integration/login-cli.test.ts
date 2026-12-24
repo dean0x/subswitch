@@ -23,14 +23,17 @@ it("lists login and refuses unknown names, extra arguments and invalid flags wit
   const help = await runCliChild(folders, ["--help"]);
   assert.equal(help.code, 0);
   for (const name of ["zai", "agy"]) assert.ok(help.stdout.includes(`  login ${name} [--accept-terms]\n`), name);
-  for (const args of [["never-echo-name"], ["zai", "never-echo-extra"], ["zai", "--never-echo-flag"], ["agy", "--never-echo-flag"]]) {
+  assert.ok(help.stdout.includes("  login cursor\n"));
+  const refused = [["never-echo-name"], ["zai", "never-echo-extra"], ["zai", "--never-echo-flag"], ["agy", "--never-echo-flag"],
+    ["cursor", "never-echo-extra"], ["cursor", "--accept-terms"]];
+  for (const args of refused) {
     const result = await runCliChild(folders, ["login", ...args]);
     assert.equal(result.code, 1);
-    assert.match(result.stderr, /Accepted login commands: subswitch login zai \[--accept-terms\]; subswitch login agy \[--accept-terms\]\./);
+    assert.match(result.stderr, /Accepted login commands: subswitch login zai \[--accept-terms\]; subswitch login agy \[--accept-terms\]; subswitch login cursor\./);
     assert.doesNotMatch(result.stderr + result.stdout, /never-echo/);
   }
   assert.equal(await readFile(folders.configFile, "utf8"), "{}");
-  assert.deepEqual(await readExecLog(folders), Array.from({ length: 5 }, () => "preload"));
+  assert.deepEqual(await readExecLog(folders), Array.from({ length: refused.length + 1 }, () => "preload"));
 });
 
 it("requires explicit terms consent on non-TTY input and saves only the opt-in", async t => {
@@ -89,7 +92,8 @@ it("routes agy:neon from the config that login writes after explicit consent", a
   const noKeychain = async () => assert.fail("The agy login must not use Keychain");
   assert.equal(await runLogin(command.value, { platform: "darwin", cwd: home, env, isTTY: false, fs: makeRealFsDeps({ privateTarget: true }),
     prompts: async () => assert.fail("The flag must not prompt"), serviceConfigPath: () => undefined, validateConfig: () => true,
-    store: noKeychain, readBack: noKeychain, checkAgyVersion: () => fake.runner.checkVersion(home), write: () => {},
+    store: noKeychain, readBack: noKeychain, withCursorHost: async () => assert.fail("The agy login must not start the Cursor host"),
+    checkAgyVersion: () => fake.runner.checkVersion(home), write: () => {},
   }), 0);
   assert.deepEqual(JSON.parse(await readFile(configFile, "utf8")), { providers: { agy: { enabled: true } } });
   const tracePath = join(home, "trace.jsonl");

@@ -11,7 +11,7 @@ import { isPrivateFolder } from "./routing/state-dir.js";
 /** The one permitted service of a stored key. This value is only compared. */
 const KEY_BACKEND = "https://api2.cursor.sh";
 const MAX_AUTH_FILE_BYTES = 64 * 1024;
-const LOGIN_LIMIT_MS = 25 * 60_000;
+export const CURSOR_LOGIN_LIMIT_MS = 25 * 60_000;
 
 type PathFault = "signed_out" | "auth_file_unavailable" | "auth_file_unsafe";
 export type CursorSignInFault = PathFault | "key_refused";
@@ -67,7 +67,7 @@ export const signInToCursor = async (
   const folders = checkPaths(authFolders(home));
   if (!folders.ok && folders.error !== "signed_out") return folders.error;
   const refused = new AbortController();
-  const signal = AbortSignal.any([stopped, refused.signal, AbortSignal.timeout(LOGIN_LIMIT_MS)]);
+  const signal = AbortSignal.any([stopped, refused.signal, AbortSignal.timeout(CURSOR_LOGIN_LIMIT_MS)]);
   try {
     if (signal.aborted) return "login_failed";
     // The result holds the key. Do not read it.

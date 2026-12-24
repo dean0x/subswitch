@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 const settings = JSON.parse(process.env.FAKE_CURSOR_SDK ?? "{}");
-const SECRET = "sdk-secret-text";
+const SECRET = settings.errorText ?? "sdk-secret-text";
 const record = (kind, value) => appendFileSync("sdk-record.jsonl", `${JSON.stringify({ kind, value })}\n`);
 
 class CursorSdkError extends Error {
@@ -223,6 +223,7 @@ export class Cursor {
   static models = {
     async list(options) {
       record("models", options);
+      if (settings.modelsFail !== undefined) throw sdkError(settings.modelsFail);
       return settings.models ?? [];
     },
   };
@@ -230,11 +231,12 @@ export class Cursor {
     async login({ onLoginUrl, store, signal, ...rest }) {
       record("login", { ...rest, path: store.path });
       onLoginUrl(settings.loginUrl ?? "https://sign-in.example.test/login?flow=1");
+      if (settings.loginWaits) await new Promise((resolve) => { signal.addEventListener("abort", resolve, { once: true }); });
       await new Promise((resolve) => { setTimeout(resolve, 20); });
       if (signal.aborted || settings.loginFails) throw sdkError({ name: "AuthenticationError" });
       if (!existsSync(dirname(store.path))) mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
       writeFileSync(store.path, JSON.stringify(settings.stored), { mode: settings.storedMode ?? 0o600 });
-      return { apiKey: settings.stored.apiKey, email: "person@example.test" };
+      return { ...settings.stored };
     },
   };
 }

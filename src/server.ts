@@ -589,6 +589,13 @@ const liveCursorSdkDeps = (env: Readonly<NodeJS.ProcessEnv> = process.env, home 
   clock: liveCursorClock,
 });
 
+/**
+ * The one maker of the host client of a command. The folders of a command are apart from those of each relay.
+ * There is no sweep, because another command can run at the same time. Each command removes its own store.
+ */
+export const liveCursorCommandHost = (): CursorHost =>
+  liveCursorSdkDeps().createHost({ scope: "commands", sweep: () => false, modelCatalog: CURSOR_SDK_CATALOG_JSON });
+
 const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean, logger: Logger,
   { createHost, stateDir, clock }: CursorSdkDeps) => {
   let runtime: { readonly host: CursorHost; readonly usage: CursorUsageRecorder } | undefined;

@@ -37,6 +37,7 @@ const fixture = async (t: TestContext) => {
     write: line => { steps.push("out"); lines.push(line); },
     prompts: answers(" yEs "), store: noKeychain, readBack: noKeychain,
     serviceConfigPath: () => undefined, validateConfig: () => true,
+    withCursorHost: async () => assert.fail("The agy login must not start the Cursor host"),
     checkAgyVersion: async path => {
       steps.push(`check:${path ?? "PATH"}`);
       return ok({ layout: "native", binaryPath: "/mock/bin/agy", version: "1.6.1" });

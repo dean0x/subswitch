@@ -1,5 +1,6 @@
 import type { AcpConversationError } from "./acp-conversation.js";
 import { CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS } from "./cursor-contract.js";
+import type { CursorHostFault } from "./cursor-host.js";
 import { CURSOR_CHANNEL_LIMITS } from "./cursor-host-protocol.js";
 import { CURSOR_SDK_ERRORS } from "./cursor-sdk-loader.js";
 import type { CursorSessionError } from "./cursor-session.js";
@@ -197,7 +198,7 @@ type CursorSessionErrorEntry = Omit<CursorErrorEntry, "headers"> & {
 const AFTER_START_DELAY = { "retry-after": String(CURSOR_START_RETRY_DELAY_MS / 1000) } as const;
 const SEND_AGAIN = "Send the message again.";
 const CONTINUE_HINT = "Send a new message to continue.";
-const LOGIN_COMMAND = "`subswitch login cursor`";
+export const CURSOR_LOGIN_COMMAND = "`subswitch login cursor`";
 
 const CHAT_BUSY = {
   status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.busyChat, headers: NO_RETRY_HEADERS,
@@ -250,20 +251,20 @@ export const CURSOR_SESSION_ERRORS = {
   },
   signed_out: {
     status: 401, type: "authentication_error", event: CURSOR_EVENTS.signedOut, headers: NO_RETRY_HEADERS,
-    text: `Subswitch has no valid Cursor sign-in. Run ${LOGIN_COMMAND} in your own Terminal, or set CURSOR_API_KEY and start Subswitch again. `
+    text: `Subswitch has no valid Cursor sign-in. Run ${CURSOR_LOGIN_COMMAND} in your own Terminal, or set CURSOR_API_KEY and start Subswitch again. `
       + `Subswitch can need up to ${CURSOR_START_RETRY_DELAY_MS / 1000} seconds to see the new sign-in.`,
   },
   key_refused: {
     status: 401, type: "authentication_error", event: CURSOR_EVENTS.keyRefused, headers: NO_RETRY_HEADERS,
-    text: `Cursor refused the key, or the form of the key is wrong. Check CURSOR_API_KEY, or run ${LOGIN_COMMAND} to sign in again.`,
+    text: `Cursor refused the key, or the form of the key is wrong. Check CURSOR_API_KEY, or run ${CURSOR_LOGIN_COMMAND} to sign in again.`,
   },
   auth_file_unavailable: {
     status: 503, type: "api_error", event: CURSOR_EVENTS.authFileUnavailable, headers: NO_RETRY_HEADERS,
-    text: `Subswitch could not read the stored Cursor sign-in. Run ${LOGIN_COMMAND} to sign in again.`,
+    text: `Subswitch could not read the stored Cursor sign-in. Run ${CURSOR_LOGIN_COMMAND} to sign in again.`,
   },
   auth_file_unsafe: {
     status: 503, type: "api_error", event: CURSOR_EVENTS.authFileUnsafe, headers: NO_RETRY_HEADERS,
-    text: `The stored Cursor sign-in is not private, so Subswitch did not use it. Run ${LOGIN_COMMAND} to check it.`,
+    text: `The stored Cursor sign-in is not private, so Subswitch did not use it. Run ${CURSOR_LOGIN_COMMAND} to check it.`,
   },
   rate_limited: {
     status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.rateLimited, headers: NO_RETRY_HEADERS,
@@ -409,3 +410,27 @@ export const CURSOR_SESSION_ERRORS = {
   document_unsupported: CURSOR_ERRORS.document_unsupported,
   relay_shutting_down: CURSOR_ERRORS.relay_shutting_down,
 } as const satisfies Readonly<Record<CursorSessionError | AcpConversationError, CursorSessionErrorEntry>>;
+
+const NO_HOST_ANSWER = "The Cursor host gave no usable answer. Run the command again.";
+
+/** One fixed row for each host fault in the output of a command. The rows above are for a request. */
+export const CURSOR_COMMAND_ERRORS = {
+  ...CURSOR_SDK_ERRORS,
+  host_start_failed: "Subswitch could not start the Cursor host. Run the command again. If it fails again, reinstall Subswitch.",
+  state_folder: CURSOR_SESSION_ERRORS.state_folder.text,
+  state_in_repository: "The Subswitch state folder is inside a git repository. Move it out of the repository, then run the command again.",
+  signed_out: `Subswitch has no valid Cursor sign-in. Run ${CURSOR_LOGIN_COMMAND}, or set CURSOR_API_KEY.`,
+  key_refused: CURSOR_SESSION_ERRORS.key_refused.text,
+  auth_file_unavailable: CURSOR_SESSION_ERRORS.auth_file_unavailable.text,
+  auth_file_unsafe: CURSOR_SESSION_ERRORS.auth_file_unsafe.text,
+  rate_limited: "Cursor limits the number of requests at this time. Wait, then run the command again.",
+  usage_limit: CURSOR_SESSION_ERRORS.usage_limit.text,
+  plan_no_sdk: CURSOR_SESSION_ERRORS.plan_no_sdk.text,
+  network_error: "The connection to Cursor failed. Check your network, then run the command again.",
+  run_failed: NO_HOST_ANSWER,
+  host_stopped: NO_HOST_ANSWER,
+  chat_ended: NO_HOST_ANSWER,
+  chat_busy: NO_HOST_ANSWER,
+  message_refused: NO_HOST_ANSWER,
+  relay_shutting_down: NO_HOST_ANSWER,
+} as const satisfies Readonly<Record<CursorHostFault, string>>;
