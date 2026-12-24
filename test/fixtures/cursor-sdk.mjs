@@ -1,0 +1,208 @@
+// A fake Cursor SDK. The helper cursor-fake-sdk.ts installs it as the entry of a package that the loader accepts.
+// It has no network and reads no key. The prompt of a run is a JSON list of steps, see "steps" below.
+// It writes what it got to files in the working folder, because the host must not send that to the relay.
+import * as cp from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+
+const settings = JSON.parse(process.env.FAKE_CURSOR_SDK ?? "{}");
+const SECRET = "sdk-secret-text";
+const record = (kind, value) => appendFileSync("sdk-record.jsonl", `${JSON.stringify({ kind, value })}\n`);
+
+class CursorSdkError extends Error {
+  constructor(message, code) {
+    super(message);
+    if (code !== undefined) this.code = code;
+  }
+}
+export class AuthenticationError extends CursorSdkError {}
+export class RateLimitError extends CursorSdkError {}
+export class NetworkError extends CursorSdkError {}
+export class RunLimitReachedError extends CursorSdkError {}
+const CLASSES = { AuthenticationError, RateLimitError, NetworkError, RunLimitReachedError, CursorSdkError };
+const sdkError = ({ name = "CursorSdkError", code, message = SECRET }) => new CLASSES[name](message, code);
+
+const captured = { execFile, spawn, spawnSync, later: promisify(execFile) };
+
+/** Try each way to start a program. Give the error code of each one. */
+const tryPrograms = async () => {
+  const marker = settings.marker;
+  const event = (child) => new Promise((resolve) => {
+    child.once("error", resolve);
+    child.once("exit", () => resolve(new Error("started")));
+  });
+  const callback = (start) => new Promise((resolve) => { start((error) => resolve(error)); });
+  const promise = (start) => start().then(() => undefined, (error) => error);
+  const sync = (start) => { try { return start()?.error; } catch (error) { return error; } };
+  const direct = () => {
+    const child = new cp.ChildProcess();
+    const failed = event(child);
+    child.spawn({ file: marker, args: [marker], stdio: "ignore" });
+    return failed;
+  };
+  const forms = {
+    direct,
+    capturedSpawn: () => event(captured.spawn(marker)),
+    capturedExecFile: () => callback((done) => captured.execFile(marker, done)),
+    capturedPromise: () => promise(() => captured.later(marker)),
+    capturedSync: () => sync(() => captured.spawnSync(marker)),
+  };
+  for (const [name, api] of [["esm", cp], ["cjs", createRequire(import.meta.url)("node:child_process")]]) {
+    Object.assign(forms, {
+      [`${name}.spawn`]: () => event(api.spawn(marker, [], { stdio: "ignore" })),
+      [`${name}.spawnShell`]: () => event(api.spawn(marker, { shell: true })),
+      [`${name}.fork`]: () => event(api.fork(marker, [], { execPath: marker })),
+      [`${name}.exec`]: () => callback((done) => api.exec(marker, done)),
+      [`${name}.execOptions`]: () => callback((done) => api.exec(marker, { shell: "/bin/sh" }, done)),
+      [`${name}.execEvent`]: () => event(api.exec(marker)),
+      [`${name}.execPromise`]: () => promise(() => promisify(api.exec)(marker)),
+      [`${name}.execFile`]: () => callback((done) => api.execFile(marker, ["x"], done)),
+      [`${name}.execFileShell`]: () => callback((done) => api.execFile(marker, ["x"], { shell: true }, done)),
+      [`${name}.execFilePromise`]: () => promise(() => promisify(api.execFile)(marker, ["x"], { shell: true })),
+      [`${name}.spawnSync`]: () => sync(() => api.spawnSync(marker)),
+      [`${name}.spawnSyncShell`]: () => sync(() => api.spawnSync(marker, { shell: true })),
+      [`${name}.execFileSync`]: () => sync(() => api.execFileSync(marker, ["x"], { shell: true })),
+      [`${name}.execSync`]: () => sync(() => api.execSync(marker)),
+    });
+  }
+  const codes = {};
+  for (const [name, start] of Object.entries(forms)) {
+    const error = await start();
+    const passedOn = JSON.stringify({ ...error, text: error?.message }).includes(marker);
+    codes[name] = passedOn ? "passed on" : error?.code ?? error?.message ?? "no error";
+  }
+  return codes;
+};
+
+if (settings.programsAtImport) record("programs", await tryPrograms());
+if (settings.failImport) throw new Error(SECRET);
+
+export const emptyFs = () => ({ empty: true });
+export const tool = (value) => value;
+
+export class JsonlLocalAgentStore {
+  constructor(folder) { this.folder = folder; }
+}
+
+export class FileCredentialStore {
+  constructor(path) { this.path = path; }
+  async load() {
+    record("load", this.path);
+    try { return JSON.parse(readFileSync(this.path, "utf8")); } catch { return undefined; }
+  }
+}
+
+const COUNTS = { inputTokens: 100, outputTokens: 10, cacheReadTokens: 40, cacheWriteTokens: 5, totalTokens: 110 };
+
+class FakeRun {
+  id = `run-${SECRET}`;
+  constructor(agent, prompt, options) {
+    Object.assign(this, { agent, options, status: "running", messages: [], wake: () => {}, pending: [], abort: new AbortController() });
+    this.cancelled = new Promise((resolve) => { this.abort.signal.addEventListener("abort", resolve, { once: true }); });
+    this.finished = Promise.race([this.play(JSON.parse(prompt)), this.cancelled.then(() => ({ status: "cancelled", usage: COUNTS }))])
+      .finally(() => { this.ended = true; this.wake(); });
+    this.finished.catch(() => {});
+  }
+  async play(script) {
+    let result = { status: "finished", usage: COUNTS };
+    for (const [step, ...args] of script) {
+      if (this.abort.signal.aborted) break;
+      result = await this.steps[step].apply(this, args) ?? result;
+    }
+    return result;
+  }
+  update(update) { this.options.onDelta({ update }); }
+  steps = {
+    update(update) { this.update(update); },
+    message(message) { this.messages.push(message); this.wake(); },
+    /** Call a tool as the SDK does. Do not wait for its result. */
+    call(name, input, context) {
+      const { execute } = this.options.local.customTools[name];
+      const own = { sessionId: this.agent.agentId, signal: this.abort.signal };
+      this.pending.push(execute(input, { ...own, ...context }));
+    },
+    abortedCall(name, context) {
+      const { execute } = this.options.local.customTools[name];
+      this.pending.push(execute({}, { sessionId: this.agent.agentId, signal: AbortSignal.abort(), ...context }));
+    },
+    /** Wait for each result, and give them back as text. */
+    async results() {
+      const results = await Promise.all(this.pending);
+      record("results", results);
+      this.update({ type: "text-delta", text: JSON.stringify(results) });
+    },
+    async programs() { this.update({ type: "text-delta", text: JSON.stringify(await tryPrograms()) }); },
+    async sleep(ms) { await new Promise((resolve) => { setTimeout(resolve, ms); }); },
+    async hang() { await new Promise(() => {}); },
+    repeat(times, update) { for (let i = 0; i < times; i++) this.update(update); },
+    end(result) { return result; },
+    reject(error) { throw sdkError(error); },
+    stuckCancel() { this.stuck = true; },
+    print() { console.log(SECRET, this.agent.key); console.error(SECRET, this.agent.key); process.stderr.write(this.agent.key); },
+    crash() { setTimeout(() => { throw new Error(`${SECRET} ${this.agent.key}`); }, 0); },
+  };
+  async *stream() {
+    for (let next = 0; ;) {
+      while (next < this.messages.length) yield this.messages[next++];
+      if (this.ended) return;
+      await new Promise((resolve) => { this.wake = resolve; });
+    }
+  }
+  wait() { return this.finished; }
+  async cancel() {
+    record("cancel", this.agent.chat);
+    if (this.stuck) await new Promise(() => {});
+    this.status = "cancelled";
+    this.abort.abort();
+  }
+}
+
+export class Agent {
+  static async create(options) {
+    record("create", options);
+    const failure = options.model.params.find(({ id }) => id === "fail");
+    if (failure !== undefined) throw sdkError(JSON.parse(failure.value));
+    writeFileSync(join(options.local.store.folder, "agents.ndjson"), "{}\n");
+    return {
+      agentId: `agent-${randomUUID()}`, key: options.apiKey, chat: options.local.store.folder,
+      async send(prompt, sendOptions) {
+        const { signal, ...rest } = sendOptions;
+        record("send", { ...rest, promptBytes: Buffer.byteLength(prompt), signal: signal instanceof AbortSignal });
+        const script = JSON.parse(prompt);
+        const [first, value] = script[0] ?? [];
+        // A step for the time before the run exists.
+        if (first === "rejectSend") throw sdkError(value);
+        if (first === "slowSend") {
+          await new Promise((_resolve, reject) => { signal.addEventListener("abort", () => reject(signal.reason), { once: true }); });
+        }
+        return new FakeRun(this, prompt, sendOptions);
+      },
+      close() { record("close", options.local.store.folder); },
+    };
+  }
+  static async disposeLocalStores() { record("dispose", true); }
+}
+
+export class Cursor {
+  static models = {
+    async list(options) {
+      record("models", options);
+      return settings.models ?? [];
+    },
+  };
+  static auth = {
+    async login({ onLoginUrl, store, signal, ...rest }) {
+      record("login", { ...rest, path: store.path });
+      onLoginUrl(settings.loginUrl ?? "https://sign-in.example.test/login?flow=1");
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      if (signal.aborted || settings.loginFails) throw sdkError({ name: "AuthenticationError" });
+      if (!existsSync(dirname(store.path))) mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
+      writeFileSync(store.path, JSON.stringify(settings.stored), { mode: settings.storedMode ?? 0o600 });
+      return { apiKey: settings.stored.apiKey, email: "person@example.test" };
+    },
+  };
+}
