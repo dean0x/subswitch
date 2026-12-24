@@ -3,7 +3,7 @@ import { createAgyConversations, type AgyConversationDeps, type AgyConversationR
 import type { AgyToolUse } from "../../src/agy-history.js";
 import type { AgyMcpCall } from "../../src/agy-mcp.js";
 import { object } from "../../src/plain-object.js";
-import { ok } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { fakeAgyInMemory, type FakeAgyScenario } from "../../test/helpers/agy-fake-acp.js";
 import type { checkResults as CheckResults, createLedger, Evidence, Run } from "./agy-live-check.js";
 import { createReadFixture } from "./live-check-shared.js";
@@ -123,7 +123,8 @@ export async function fakeRun(run: Run, ledger: ReturnType<typeof createLedger>,
       const opened = await acp.open({ cwd: `/fixture/${run}`, model: ctx.model, timeoutMs: LIMITS.startTimeoutMs,
         server: { type: "http", name: BRIDGE, url: "http://127.0.0.1:1/fixture", headers: [] } });
       if (!opened.ok) { child.value.killGroup(); return opened; }
-      return ok({ bridgeName: BRIDGE, checkControls: async () => ok(undefined), prompt: (text, ms) => acp.prompt([{ type: "text", text }], ms),
+      return ok({ bridgeName: BRIDGE, checkControls: async () => ok(undefined),
+        prompt: async (text, ms) => ms === undefined ? err("acp_protocol") : acp.prompt([{ type: "text", text }], ms),
         hookEvidence: () => run === "builtin" ? "deny_present" : "no_deny_record",
         cancel: acp.cancel, revoke: () => {}, stop: async () => { child.value.stdin.end(); await child.value.exited; } });
     },
