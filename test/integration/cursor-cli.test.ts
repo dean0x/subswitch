@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { link, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { textDelta } from "../fixtures/cursor-sdk-events.js";
+import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+import { installCursorServe } from "../helpers/cursor-fake-sdk.js";
+import { HOST_KEY } from "../helpers/cursor-host-child.js";
+import { messageOf, request, script, textBlock } from "../helpers/cursor-leg-fixture.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 
 const scenario = {
@@ -58,11 +64,14 @@ for (const command of ["doctor", "models"] as const) {
   });
 }
 
-it("serve waits for a valid Cursor turn before lookup and folder setup", async () => {
+it("serve waits for a valid Cursor turn before the folder setup and the host start", async (t) => {
+  const install = installCursorServe();
+  cleanUp(t, () => install.remove());
   for (const active of [false, true]) {
+    const earlier = install.hosts().length;
     const relay = await startRelayChild({
-      config: { providers: active ? { cursor: {} } : {} },
-      env: (folders) => options(folders.cacheHome, folders.cacheHome).env,
+      install, config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: active ? { cursor: {} } : {} },
+      env: (folders) => ({ ...options(folders.cacheHome, folders.cacheHome).env, CURSOR_API_KEY: HOST_KEY }),
       recordFsUnder: "xdg-cache",
       prepare: async (folders) => {
         await mkdir(folders.cacheHome);
@@ -71,9 +80,9 @@ it("serve waits for a valid Cursor turn before lookup and folder setup", async (
     });
     try {
       await relay.waitFor("run `subswitch doctor`");
-      const send = (path: string, model: string) => fetch(`http://127.0.0.1:${relay.port}${path}`, {
+      const send = (path: string, model: string, body: object = request("Fixture")) => fetch(`http://127.0.0.1:${relay.port}${path}`, {
         method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(3000),
-        body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "Fixture" }] }),
+        body: JSON.stringify({ ...body, model }),
       });
       const health = await fetch(`http://127.0.0.1:${relay.port}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
       assert.equal(health.status, 200);
@@ -86,19 +95,16 @@ it("serve waits for a valid Cursor turn before lookup and folder setup", async (
       assert.match(await paid.text(), /not in the Cursor base pool/);
 
       const discovery = `fs.lstatSync ${join(relay.folders.cacheHome, "agent")}`;
-      const workspace = `fs/promises.mkdir ${join(relay.folders.cacheHome, "subswitch", "cursor-cwd")}`;
+      const hostFolder = join(relay.folders.cacheHome, "subswitch", "cursor-sdk");
       const before = await readExecLog(relay.folders);
-      assert.ok(!before.includes(discovery));
-      assert.ok(!before.includes(workspace));
       assert.ok(before.every((line) => !line.includes("spawn ")));
+      assert.deepEqual([existsSync(hostFolder), install.hosts().length], [false, earlier]);
 
-      const firstTurn = await send("/v1/messages", "cursor:composer-2.5");
-      // The preload never starts the hard link. Only lookup and folder setup can succeed.
-      assert.equal(firstTurn.status, 503);
-      await firstTurn.text();
-      const after = await readExecLog(relay.folders);
-      assert.ok(after.includes(discovery));
-      assert.ok(after.includes(workspace));
+      const firstTurn = await send("/v1/messages", "cursor:composer-2.5", request(script(["update", textDelta("ready")])));
+      assert.deepEqual((await messageOf(firstTurn)).content, [textBlock("ready")]);
+      assert.deepEqual([existsSync(hostFolder), install.hosts().length], [true, earlier + 1]);
+      // The route never looks for a Cursor program.
+      assert.ok(!(await readExecLog(relay.folders)).includes(discovery));
       assert.doesNotMatch(relay.stderr + relay.stdout, /cursor[^\n]*https?:\/\//i);
     } finally {
       await relay.cleanup();
