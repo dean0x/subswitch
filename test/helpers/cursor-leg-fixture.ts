@@ -63,15 +63,18 @@ interface RelayOptions {
   readonly providers?: Record<string, unknown>;
   readonly authFallbacks?: Readonly<Record<string, { readonly claudeModel: string }>>;
   readonly onSnapshot?: () => void;
+  /** Change the scratch home before the relay starts. */
+  readonly prepare?: (home: string) => Promise<unknown>;
 }
 
 /** The real relay with the given Cursor deps. Its other providers have a local address or no sign-in. */
-const startRelay = async (t: TestContext, { cursor = {}, providers = {}, authFallbacks, onSnapshot }: RelayOptions,
+const startRelay = async (t: TestContext, { cursor = {}, providers = {}, authFallbacks, onSnapshot, prepare }: RelayOptions,
   depsFor: (home: string) => CursorSdkDeps) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), "cursor-leg-")));
   cleanUp(t, () => rm(home, { recursive: true, force: true, maxRetries: 3 }));
   const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
   cleanUp(t, () => upstream.close());
+  await prepare?.(home);
   const { createHost, ...rest } = depsFor(home);
   await mkdir(rest.stateDir, { recursive: true, mode: 0o700 });
   const hosts: Parameters<CursorSdkDeps["createHost"]>[0][] = [];
@@ -172,11 +175,11 @@ export const fixture = async (t: TestContext, options: RelayOptions = {}, fake =
 };
 export type CursorRelay = Awaited<ReturnType<typeof fixture>>;
 
-/** The live deps with the host of this install, the fixture key and a private state folder. The end of the test kills each host. */
-export const realHostDeps = (t: TestContext, install: FakeSdkInstall, home: string, cacheHome: string) => {
+/** The live deps with the host of this install, a key in the env and a private state folder. The end of the test kills each host. */
+export const realHostDeps = (t: TestContext, install: FakeSdkInstall, home: string, cacheHome: string, key: string | null = HOST_KEY) => {
   const children: ChildProcess[] = [];
   cleanUp(t, () => { for (const child of children) child.kill("SIGKILL"); });
-  const env = { ...process.env, XDG_CACHE_HOME: cacheHome, CURSOR_API_KEY: HOST_KEY };
+  const env = { ...process.env, XDG_CACHE_HOME: cacheHome, CURSOR_API_KEY: key ?? undefined };
   const deps: CursorSdkDeps = {
     clock: liveCursorHostDeps({ scope: "commands", sweep: () => false, modelCatalog: "[]" }).clock, stateDir: join(cacheHome, "subswitch"),
     createHost: (options) => {
@@ -193,10 +196,10 @@ export const realHostDeps = (t: TestContext, install: FakeSdkInstall, home: stri
 };
 
 /** The relay with the real host process, the real client and the fake SDK. The text of the last message is the list of steps. */
-export const realHostFixture = async (t: TestContext, install: FakeSdkInstall, options: RelayOptions = {}) => {
+export const realHostFixture = async (t: TestContext, install: FakeSdkInstall, options: RelayOptions & { readonly signedOut?: boolean } = {}) => {
   let children: readonly ChildProcess[] = [];
   const relay = await startRelay(t, options, (home) => {
-    const host = realHostDeps(t, install, home, join(home, "cache"));
+    const host = realHostDeps(t, install, home, join(home, "cache"), options.signedOut ? null : HOST_KEY);
     children = host.children;
     return host.deps;
   });
