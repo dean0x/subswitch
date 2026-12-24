@@ -631,8 +631,8 @@ The service starts at login and restarts after an unsuccessful exit.
 Use a regular config file that you own. The file must have one link and no group or other write bits.
 Use parent folders that you or root own. These folders must have no symbolic links or group or other write bits.
 The service checks the file and its parent folders on each start.
-The default file is `~/.config/subswitch/config.json`. An empty JSON object uses defaults.
-Use `--config <path>` to select a different absolute path.
+The default file is `~/.config/subswitch/config.json`. If it is absent, install makes it with an empty JSON object, which uses the defaults.
+Use `--config <path>` to select a different absolute path. That file must exist.
 Install ignores the project config and does not use `SUBSWITCH_CONFIG` to select the file.
 Use `--port <n>` to override the config port.
 Install can stop a verified foreground or detached relay on that port.

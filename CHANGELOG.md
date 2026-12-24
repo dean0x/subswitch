@@ -79,6 +79,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `subswitch service install` works for a new user. If `~/.config/subswitch/config.json` is absent, the command makes it with the default settings and prints its path.
+  Before, the command stopped. A file that you select with `--config` must still exist.
 - A session continues after a tool search of Claude Code 2.1.355 on the Cursor, `agy`, Together, Codex, Ollama, Kimi and Z.ai routes, and on a configured routing group.
   The model gets the name of each found tool as text. The route offers a tool on demand only after a search found it.
   If the tool list grows by a found tool, the Cursor and `agy` routes start a new chat with the full conversation. This uses input tokens again.
