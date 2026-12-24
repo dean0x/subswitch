@@ -447,10 +447,13 @@ test("does not take a slot or start a host for an already closed response", asyn
     if (closed === "ended") res.end();
     else res.destroy();
     const input = request("bad");
-    await relay.handler.handleMessages(req, res, Buffer.from(JSON.stringify(input)), input, "composer-2.5");
-    await setImmediate();
+    for (const id of ["composer-2.5", "claude-opus-5-5-high"]) {
+      await relay.handler.handleMessages(req, res, Buffer.from(JSON.stringify(input)), input, id);
+      await setImmediate();
+    }
     noHost(relay);
   }
+  assert.deepEqual(relay.events(), []);
   assert.equal((await relay.run(request("good"), say("good"), END)).status, 200);
 });
 

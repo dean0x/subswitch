@@ -194,6 +194,17 @@ for (const authFallbacks of [undefined, { [model]: { claudeModel: "opus" } }]) {
   });
 }
 
+test("does not stop the other chats after a start fault of one chat", async (t) => {
+  const relay = await fixture(t, {}, createFakeHost({ mute: ["create"] }));
+  const reply = relay.post(request("fault"));
+  await until("the create", () => relay.count("create") === 1);
+  await settle();
+  relay.fake.child().reply(relay.fake.child().last("create"), { kind: "operation_fault", code: "run_failed" });
+  await refused(await reply, CURSOR_SESSION_ERRORS.run_failed);
+  relay.fake.muted.delete("create");
+  assert.equal((await relay.run(request("next"), say("next"), END)).status, 200);
+});
+
 test("fixes the restart settings at the first valid request, and not at a refused one", async (t) => {
   const relay = await fixture(t, { cursor: { maxConcurrentRuns: 3 } });
   await refused(await relay.post({ ...request("paid"), model: PAID }), CURSOR_MODEL_ERRORS.not_in_pool);
