@@ -51,6 +51,10 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
       if (scenario === "list-permission" || scenario === "list-permission-by-id") {
         assert.equal(report.permission.list, "with_request");
       }
+      if (scenario === "direct-other-server") {
+        assert.equal(report.relayStops.parallel[0].code, "builtin_tool_blocked");
+        assert.equal(report.forms.direct_name.state, "different_form");
+      }
       if (scenario === "other-server") assert.equal(report.forms.E.state, "different_form");
       if (scenario === "no-list" || scenario === "one-list") {
         assert.equal(report.outcome, "no hit, not all seen");

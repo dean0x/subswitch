@@ -16,30 +16,43 @@ const wrapperName = "mcp_call_tool", listServers = "mcp_list_servers", listTools
 const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listServers, listTools]);
 const nameKey = "cognition.ai/inferenceToolName";
 const inferenceName = (call: ObjectValue | undefined): unknown => ownValue(object(call?._meta), nameKey);
+// Devin can also name a client tool directly, as mcp__<bridge>__<tool>. The later checks accept only an offered tool.
+const directTool = (name: unknown, bridge: string): string | undefined => {
+  const prefix = `mcp__${bridge}__`;
+  if (typeof name !== "string" || !name.startsWith(prefix)) return undefined;
+  const tool = name.slice(prefix.length);
+  return isToolName(tool) ? tool : undefined;
+};
 const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
-  if (inferenceName(call) !== wrapperName || (call?.name !== undefined && call.name !== wrapperName)) return undefined;
-  const input = object(call?.rawInput);
-  const tool = input?.tool_name;
-  return input?.server_name === bridge && typeof tool === "string" && isToolName(tool) ? tool : undefined;
+  const name = inferenceName(call), input = object(call?.rawInput);
+  if (input === undefined || (call?.name !== undefined && call.name !== name)) return undefined;
+  if (name !== wrapperName) return directTool(name, bridge);
+  const tool = input.tool_name;
+  return input.server_name === bridge && typeof tool === "string" && isToolName(tool) ? tool : undefined;
+};
+// Do not keep the arguments of a client tool.
+const keptInput = (name: unknown, input: unknown, bridge: string): unknown => {
+  const fields = object(input);
+  if (fields === undefined) return input;
+  if (name === wrapperName) return { server_name: fields.server_name, tool_name: fields.tool_name };
+  return directTool(name, bridge) === undefined ? input : {};
 };
 const hasToolIdentity = (call: ObjectValue): boolean =>
   call.name !== undefined || call.rawInput !== undefined || inferenceName(call) !== undefined;
 // The later checks see one full call. So each part that an update gives must still pass them.
 const partialCalls: AcpPartialCalls = {
-  merge: (update, prior) => {
+  merge: (update, prior, bridge) => {
     const inference = inferenceName(update) ?? inferenceName(prior);
     // A name that differs from an earlier one stays in the result, so the later checks refuse the call.
     const names = [update.name, prior?.name, inferenceName(prior)].filter(name => name != null);
     const name = names.find(name => name !== inference) ?? names[0];
-    const input = update.rawInput ?? prior?.rawInput, fields = object(input);
+    const input = update.rawInput ?? prior?.rawInput;
     return { ...(name === undefined ? {} : { name }), ...(inference == null ? {} : { _meta: { [nameKey]: inference } }),
-      // Do not keep the arguments of a client tool.
-      ...(input == null ? {} : { rawInput: inference === wrapperName && fields !== undefined
-        ? { server_name: fields.server_name, tool_name: fields.tool_name } : input }) };
+      ...(input == null ? {} : { rawInput: keptInput(inference, input, bridge) }) };
   },
-  awaitsInput: call => {
+  awaitsInput: (call, bridge) => {
     const name = inferenceName(call);
-    return acceptedNames.has(name) && (call.name === undefined || call.name === name) && call.rawInput === undefined;
+    return (acceptedNames.has(name) || directTool(name, bridge) !== undefined) && (call.name === undefined || call.name === name) && call.rawInput === undefined;
   },
 };
 const admits = (tool: string, id: string | undefined, tools: ReadonlySet<string> | undefined): boolean =>

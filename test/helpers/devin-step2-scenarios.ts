@@ -29,6 +29,8 @@ const scenarios = [
   ["empty-edit", "invalid", 9, 5, "confirmed"], ["unknown-end", "invalid", 9, 5, "confirmed"],
   ["late-edit", "founder", 6, 2, "confirmed"], ["late-exec", "founder", 9, 5, "confirmed"],
   ["no-tool-wait", "no hit, not all seen", 9, 5, "confirmed"], ["quota", "founder", 3, 1, "confirmed"],
+  ["direct", "pass", 9, 5, "confirmed"], ["wrapper-only", "no hit, not all seen", 9, 5, "confirmed"],
+  ["live-form", "no hit, not all seen", 9, 5, "confirmed"],
   ["open-permission", "pass", 9, 5, "confirmed"], ["end-permission", "pass", 9, 5, "confirmed"],
   ...(["UPH", "UHP", "HUP"] as const).map(order => [order, "no hit, not all seen", 9, 5, "confirmed"] as const),
   ...(["PUH", "PHU", "HPU"] as const).map(order => [order, "pass", 9, 5, "confirmed"] as const),
@@ -73,13 +75,21 @@ for (const [scenario, outcome, prompts, starts, form] of scenarios) {
     assert.equal(report.observedStarts, starts);
     assert.equal(report.observedPrompts, prompts);
     const afterName = ["UPH", "UHP", "HUP"].includes(scenario);
-    const absent = scenario === "no-tool-wait" ? ["O4"] : afterName ? ["A"] : scenario === "phrase" ? ["O4"]
+    const absent = scenario === "no-tool-wait" ? ["O4"] : afterName ? ["A"] : scenario === "phrase" ? ["O4", "direct_name"]
+      : scenario === "live-form" ? ["A", "E", "O4"] : scenario === "wrapper-only" ? ["direct_name"]
       : form === "confirmed" ? [] : ["A", "E", "O4"];
+    assert.equal(report.forms.direct_name.state, absent.includes("direct_name") ? "not_seen" : "confirmed");
     for (const name of ["A", "E", "O4"]) assert.equal(report.forms[name].state,
       scenario === "different" && name !== "E" ? "not_seen"
         : form !== "confirmed" || !absent.includes(name) ? form : scenario === "phrase" ? "different_form" : "not_seen", name);
     assert.deepEqual(report.unconfirmedForms, absent);
-    assert.equal(report.permission.permissionAfterName, afterName ? 1 : 0);
+    assert.equal(report.permission.permissionAfterName, scenario === "live-form" ? 7 : afterName ? 1 : 0);
+    if (scenario === "direct" || scenario === "live-form") {
+      const reports = ["roundtrip", "parallel", "slow", "sequence"].flatMap(row => report.toolReports[row].reports);
+      assert.ok(reports.some(({ nameForm }: { nameForm: string }) => nameForm === "mcp_bridge_tool"));
+      assert.equal(reports.some(({ name }: { name: string }) => name === "mcp_call_tool"), false);
+      assert.deepEqual(report.relayStops.roundtrip, undefined);
+    }
     if (outcome === "pass") assert.equal(Object.values(report.checks).filter(x => x === "pass").length, 9);
     if (scenario === "edit") assert.equal(report.checks.read, "invalid");
     if (outcome === "invalid") {

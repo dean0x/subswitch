@@ -197,8 +197,11 @@ const manager = (t: TestContext, script: Script = {}) => {
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const report = (fields: object = tool) => update("tool_call", fields);
 
-for (const [order, unnamed] of devinFakeOrders.flatMap(order => [[order, false], [order, true]] as const)) {
-  it(`TP-94: admits the ${unnamed ? "ID-only" : "named"} call once in order ${order}`, async t => {
+const directCall = { toolCallId: "call", _meta: { "cognition.ai/inferenceToolName": `mcp__${bridgeName}__Read` },
+  rawInput: { server_name: "argument", path: "secret-value" } };
+for (const [order, unnamed, form, call] of devinFakeOrders.flatMap(order => [["wrapped", tool], ["direct", directCall]].flatMap(([form, call]) =>
+  [[order, false, form, call], [order, true, form, call]] as [typeof order, boolean, string, typeof tool][]))) {
+  it(`TP-94: admits the ${unnamed ? "ID-only" : "named"} ${form} call once in order ${order}`, async t => {
     const f = manager(t);
     assert.ok(f.submit().ok);
     await tick();
@@ -206,8 +209,8 @@ for (const [order, unnamed] of devinFakeOrders.flatMap(order => [[order, false],
     const context = f.contexts[0];
     assert.ok(context);
     let answers = 0;
-    playDevinFakeOrder(order, { sessionId: created.sessionId, toolCall: tool, options: [allowOnce, rejectOnce],
-      permissionCall: unnamed ? { toolCallId: tool.toolCallId } : tool,
+    playDevinFakeOrder(order, { sessionId: created.sessionId, toolCall: call, options: [allowOnce, rejectOnce],
+      permissionCall: unnamed ? { toolCallId: call.toolCallId } : call,
       send: client.send, httpCall: () => assert.ok(context.currentTurn()?.hold({ name: "Read", input: {}, session: {}, requestId: 1,
         isOpen: () => answers === 0, answer: () => { answers++; return true; } }).ok) });
     f.closeWindow();
@@ -460,7 +463,8 @@ const named = (name: string, fields: object = {}) => ({ toolCallId: "call", _met
 const otherServer = "ssbcdefghijklmnop";
 
 // The order of the reports in live run 2.
-for (const name of ["Read", `mcp__${bridgeName}__Read`, "shell_command"]) it(`accepts the full list call, then stops on a call named ${name}`, async t => {
+const directName = `mcp__${bridgeName}__Read`;
+for (const [name, accepted] of [["Read", false], ["shell_command", false], [directName, true]] as const) it(`accepts the full list call, then ${accepted ? "accepts" : "stops on"} a call named ${name}`, async t => {
   const f = manager(t);
   assert.ok(f.submit().ok);
   await tick();
@@ -470,7 +474,103 @@ for (const name of ["Read", `mcp__${bridgeName}__Read`, "shell_command"]) it(`ac
   await tick();
   assert.deepEqual([f.failures, f.stopped()], [[], 0]);
   client.send(report(named(name, { rawInput: {} })));
-  assert.deepEqual([f.failures, f.uses, f.stopped()], [["builtin_tool_blocked"], [], 1]);
+  assert.deepEqual([f.failures, f.uses, f.stopped()], accepted ? [[], [], 0] : [["builtin_tool_blocked"], [], 1]);
+  if (!accepted) return;
+  client.permission({ toolCallId: "call" });
+  assert.deepEqual(client.answer(), selected("yes"));
+  holdRead(f, {}, 1);
+  f.closeWindow();
+  await tick();
+  assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
+});
+
+for (const [label, name] of [
+  ["another bridge", `mcp__${otherServer}__Read`], ["a longer bridge name", `mcp__${bridgeName}x__Read`],
+  ["a tool that is not offered", `mcp__${bridgeName}__Write`], ["a tool in other letters", `mcp__${bridgeName}__read`],
+  ["a bridge in other letters", `mcp__${bridgeName.toUpperCase()}__Read`], ["a prefix in other letters", `MCP__${bridgeName}__Read`],
+  ["one more part", `${directName}__extra`], ["one more part before the tool", `mcp__${bridgeName}__other__Read`],
+  ["an empty tool", `mcp__${bridgeName}__`], ["no tool part", `mcp__${bridgeName}`], ["one more underscore", `mcp__${bridgeName}___Read`],
+  ["a space before the name", ` ${directName}`], ["a space after the name", `${directName} `], ["a line end after the name", `${directName}\n`],
+  ["a list tool behind our bridge", `mcp__${bridgeName}__mcp_list_tools`], ["a built-in tool behind our bridge", `mcp__${bridgeName}__exec`],
+  ["a built-in name", "exec"], ["only the tool name", "Read"], ["only the bridge and the tool", `${bridgeName}__Read`],
+] as const) {
+  for (const permission of [false, true]) {
+    it(`stops on a direct ${permission ? "permission" : "report"} with ${label}`, async t => {
+      const { f, client } = await opened(t);
+      const call = named(name, { rawInput: {} });
+      if (permission) {
+        client.permission(call);
+        assert.deepEqual(client.answer(), selected("no"));
+      } else client.send(report(call));
+      assert.deepEqual([f.failures, f.uses, f.stopped()], [["builtin_tool_blocked"], [], 1]);
+    });
+  }
+}
+
+it("accepts the direct name of an offered tool whose own name has more parts", async t => {
+  const f = manager(t), offered = "mcp__files__open";
+  assert.ok(f.submit({ ...request, tools: [{ name: offered, input_schema: { type: "object" } }] }).ok);
+  await tick();
+  f.client().permission(named(`mcp__${bridgeName}__${offered}`, { rawInput: {} }));
+  assert.deepEqual(f.client().answer(), selected("yes"));
+  assert.deepEqual(f.failures, []);
+});
+
+for (const [label, later, stops] of [
+  ["only the name", named(directName), false], ["other arguments", { toolCallId: "call", rawInput: { path: "other" } }, false],
+  ["null parts", { toolCallId: "call", name: null, _meta: null, rawInput: null }, false],
+  ["the wrapped form", tool, true], ["another tool", named(`mcp__${bridgeName}__Write`), true],
+  ["another bridge", named(`mcp__${otherServer}__Read`), true], ["a built-in name", named("exec"), true],
+  ["a built-in name in the name field", { toolCallId: "call", name: "exec" }, true],
+  ["an input that is not an object", { toolCallId: "call", rawInput: "text" }, true],
+] as const) {
+  for (const finished of [false, true]) {
+    it(`${stops ? "stops on" : "accepts"} an update of ${finished ? "a finished" : "an open"} direct call with ${label}`, async t => {
+      const { f, client, next } = finished ? await answered(t, directCall) : await opened(t);
+      if (finished) { assert.ok(next().ok); await tick(); } else client.send(report(directCall));
+      client.send(update("tool_call_update", { ...later, status: "in_progress" }));
+      assert.deepEqual([f.failures, f.stopped()], stops ? [["builtin_tool_blocked"], 1] : [[], 0]);
+    });
+  }
+}
+
+it("gives the client no direct call before its input arrives", async t => {
+  const { f, client } = await opened(t);
+  client.send(report(named(directName)));
+  holdRead(f, {}, 1);
+  f.closeWindow();
+  await tick();
+  assert.deepEqual([f.uses, f.failures], [[], []]);
+  client.send(update("tool_call_update", { toolCallId: "call", rawInput: {} }));
+  f.closeWindow();
+  await tick();
+  assert.deepEqual(f.uses.map(uses => uses.map(use => use.name)), [["Read"]]);
+});
+
+for (const [label, later] of [["a built-in name", named("exec", { rawInput: {} })], ["no input in 2 seconds", undefined]] as const) {
+  it(`stops a direct call that waits for its input on ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report(named(directName)));
+    if (later === undefined) f.expireReports(); else client.send(update("tool_call_update", later));
+    assert.deepEqual([f.failures, f.uses, f.stopped()], [["builtin_tool_blocked"], [], 1]);
+  });
+}
+
+it("counts direct and wrapped calls against the same limit", async t => {
+  const { f, client } = await opened(t);
+  for (let i = 0; i < 256; i++) client.send(report({ ...(i % 2 === 0 ? directCall : tool), toolCallId: `call-${i}` }));
+  assert.deepEqual(f.failures, []);
+  client.send(report({ ...directCall, toolCallId: "last" }));
+  assert.deepEqual([f.failures, f.stopped()], [["too_many_tool_calls"], 1]);
+});
+
+it("reads no tool from a direct name with an empty tool", () => {
+  assert.equal(devinProfile.client.bridgeTool(named(`mcp__${bridgeName}__`, { rawInput: {} }), bridgeName), undefined);
+});
+
+it("keeps no argument of a direct call", () => {
+  const kept = devinProfile.client.partialCalls.merge(directCall, undefined, bridgeName);
+  assert.deepEqual(kept, { _meta: directCall._meta, rawInput: {} });
 });
 const acceptedCalls = [
   ["mcp_call_tool", { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "Write" }],

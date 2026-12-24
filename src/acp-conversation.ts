@@ -503,7 +503,7 @@ export const createAcpConversations = <E extends string, H = never>(
     const finished = slot.finishedCalls?.get(id);
     const known = turn?.reportedCalls.get(id);
     const pending = turn?.pendingReports?.get(id);
-    const parts = policy.partialCalls?.merge(update, updateOnly ? (finished ?? known ?? pending)?.parts : undefined) ?? update;
+    const parts = policy.partialCalls?.merge(update, updateOnly ? (finished ?? known ?? pending)?.parts : undefined, bridge) ?? update;
     const freeTool = policy.freeCalls?.identify(parts, bridge);
     const free = freeTool !== undefined;
     const tool = freeTool ?? policy.bridgeTool(parts, bridge);
@@ -522,7 +522,7 @@ export const createAcpConversations = <E extends string, H = never>(
       // After a cancel, accept only these status updates without content or output.
       if (omitted && turn.pendingAtCancel?.has(id) && update.content === undefined && update.rawOutput === undefined
         && (update.status === undefined || update.status === "pending" || update.status === "failed" || update.status === "cancelled")) return;
-      if (tool === undefined && policy.waitForToolIdentity === true && (!hasIdentity || policy.partialCalls?.awaitsInput(parts) === true)
+      if (tool === undefined && policy.waitForToolIdentity === true && (!hasIdentity || policy.partialCalls?.awaitsInput(parts, bridge) === true)
         && turn.started && active(slot.state) && slot.state.type !== "closing"
         && (update.status === undefined || update.status === "pending")) {
         if (updateOnly && pending !== undefined) { pending.parts = parts; return; }

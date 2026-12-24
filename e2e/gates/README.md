@@ -288,9 +288,12 @@ If the chat stopped or the reply did not end normally, the next row starts a new
 `causes` gives the first reason for each row that did not pass, such as `list_form`, `empty_reply`, or `not_run`.
 `notPassed` gives the row, result, and reason. A row that did not pass prevents a pass for the run.
 The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-priority result applies.
-If only canary rows or forms A, E or O4 are unconfirmed, the total is `no hit, not all seen`.
+If only canary rows or forms A, E, O4 or `direct_name` are unconfirmed, the total is `no hit, not all seen`.
 `notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
 Remove each unconfirmed part before the merge. Without form E, a chat stops if Devin lists its servers.
+Form `direct_name` is a client tool that Devin calls as `mcp__<bridge>__<tool>`, not through `mcp_call_tool`.
+It is `confirmed` only after the bridge returns the client result of such a call.
+It is `different_form` if another tool name contains our bridge or tool name.
 If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait.
 For each row, `toolReports` records the form of up to 64 reports, with closed words and counts but no text.
 `name` gives a tool name only if it is in the closed list of the gate. Each other name is `other`.

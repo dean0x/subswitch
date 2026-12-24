@@ -121,7 +121,34 @@ for (const [name, closed, nameForm] of [
   const text = JSON.stringify(facts.report()), [report] = JSON.parse(text).toolReports.roundtrip.reports;
   assert.deepEqual([report.name, report.nameForm], [closed, nameForm]);
   assert.doesNotMatch(text, /unlisted|elsewhere|ProbeFirst/u);
-  assert.deepEqual(facts.builtin().attempted, [closed === "other" ? "<other>" : closed]);
+  const direct = nameForm === "mcp_bridge_tool";
+  assert.deepEqual(facts.builtin().attempted, direct ? [] : [closed === "other" ? "<other>" : closed]);
+  const different = ["tool", "has_bridge_and_tool", "has_tool", "has_bridge"].includes(nameForm);
+  assert.equal(JSON.parse(text).forms.direct_name.state, different ? "different_form" : "not_seen");
+});
+
+it("confirms the direct name only after the bridge gives its result", () => {
+  const { facts, update } = feedTools(), state = () => facts.report().forms.direct_name.state;
+  update("tool_call", { toolCallId: "wrapped", _meta: callMeta("mcp_call_tool"), rawInput: hostInput });
+  facts.answered("ProbeFirst");
+  assert.equal(state(), "not_seen");
+  update("tool_call", { toolCallId: "one", _meta: callMeta("mcp__bridge__ProbeFirst"), rawInput: { server_name: "argument" } });
+  facts.answered("ProbeSecond");
+  assert.equal(state(), "not_seen");
+  facts.answered("ProbeFirst");
+  assert.equal(state(), "confirmed");
+  update("tool_call_update", { toolCallId: "one", _meta: callMeta("mcp__bridge__ProbeFirst"), status: "completed" });
+  assert.deepEqual([facts.builtin().attempted, facts.builtin().started], [[], []]);
+});
+
+for (const [label, fields] of [
+  ["another name beside it", { name: "uncatalogued", _meta: callMeta("mcp__bridge__ProbeFirst") }],
+  ["a tool that is not offered", { _meta: callMeta("mcp__bridge__different") }],
+  ["another bridge", { _meta: callMeta("mcp__other__ProbeFirst") }],
+] as const) it(`records a started tool for a direct name with ${label}`, () => {
+  const { facts, update } = feedTools();
+  update("tool_call", { toolCallId: "one", ...fields, rawInput: {}, status: "in_progress" });
+  assert.deepEqual(facts.builtin().started, [{ name: "<other>", status: "in_progress" }]);
 });
 
 it("names only the known input and metadata keys", () => {

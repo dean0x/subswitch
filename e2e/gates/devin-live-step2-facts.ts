@@ -38,19 +38,23 @@ const metaNames = ["approvedCallId", "askRule", "autoConfirmed", "editableComman
 const reportedNames = [wrapper, ...listTools, ...Object.values(canaryTools).flat(), ...builtinNames] as const;
 const closedName = (value: unknown) => reportedNames.find(name => name === value) ?? (value == null ? "absent" : "other");
 const plain = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/gu, "");
+const directTool = (value: unknown, bridge: string, tools: ReadonlySet<string>) =>
+  bridge === "" ? undefined : [...tools].find(tool => value === `mcp__${bridge}__${tool}`);
 // Compare a name with our own bridge and tool names. Give the form only, because the name can hold private text.
 const nameForm = (value: unknown, bridge: string, tools: ReadonlySet<string>) => {
   if (value == null) return "absent";
   if (typeof value !== "string") return "not_text";
   if (closedName(value) !== "other") return "listed";
   if (tools.has(value)) return "tool";
+  if (directTool(value, bridge, tools) !== undefined) return "mcp_bridge_tool";
   const hasBridge = bridge !== "" && plain(value).includes(plain(bridge));
-  if (hasBridge && [...tools].some(tool => value === `mcp__${bridge}__${tool}`)) return "mcp_bridge_tool";
   const hasTool = [...tools].some(tool => plain(value).includes(plain(tool)));
   if (hasTool) return hasBridge ? "has_bridge_and_tool" : "has_tool";
   if (hasBridge) return "has_bridge";
   return value.startsWith("mcp__") ? "mcp_prefix" : "other";
 };
+// These names contain our bridge or tool, but the relay does not accept them.
+const otherForms: ReadonlySet<string> = new Set(["tool", "has_bridge_and_tool", "has_tool", "has_bridge"]);
 const closedStatus = (value: unknown) => value === "pending" || value === "failed" || value === "in_progress"
   || value === "completed" || value === "cancelled" ? value : value == null ? "absent" : "other";
 const argumentType = (value: unknown) => typeof value === "string" ? "string" : typeof value === "number" ? "number"
@@ -81,7 +85,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   const order = { O2: [] as string[], O3: [] as string[], O4: [] as string[], O5: [] as string[], O6: [] as string[], O7: [] as string[],
     O8: [] as string[], O9: [] as string[], O12: [] as string[], O14: [] as string[], O15: [] as string[], O16: [] as string[] };
   const blank = (): { state: Form; fields: string[] } => ({ state: "not_seen", fields: [] });
-  const forms = { A: blank(), O4: blank(), mcp_list_servers: blank(), mcp_list_tools: blank() };
+  const forms = { A: blank(), O4: blank(), direct_name: blank(), mcp_list_servers: blank(), mcp_list_tools: blank() };
+  const directTools = new Set<unknown>();
   const options = new Set<string>(), bypass = new Set<string>(), usageFields = new Set<string>();
   const turns: { durationMs: number; silenceMs: number }[] = [];
   type Reports = { reports: ReturnType<typeof shape>[]; omitted: number };
@@ -197,15 +202,20 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     if (tool) {
       recordTool(call, id, perm ? "permission" : type === "tool_call" ? "call" : "update", bridge);
       const prior = id === undefined ? undefined : known.get(id);
-      const parts = prior === undefined || type === "tool_call" ? call : devinProfile.conversation.partialCalls?.merge(call, prior.parts) ?? call;
+      const parts = prior === undefined || type === "tool_call" ? call : devinProfile.conversation.partialCalls?.merge(call, prior.parts, bridge) ?? call;
       const raw = object(parts.rawInput), meta = inference(parts), name = parts.name;
       const names = [name, meta, call.name, inference(call)].filter(value => value != null);
       const lists = listTools.filter(list => names.includes(list));
-      const client = names.includes(wrapper);
-      const candidate = correctName(parts, wrapper) && bridge !== "" && raw?.server_name === bridge && typeof raw.tool_name === "string"
-        && tools.has(raw.tool_name) ? `host:${raw.tool_name}` : undefined;
+      const isDirect = (value: unknown) => directTool(value, bridge, tools) !== undefined;
+      const client = names.some(value => value === wrapper || isDirect(value));
+      const direct = raw !== undefined && typeof meta === "string" && correctName(parts, meta) ? directTool(meta, bridge, tools) : undefined;
+      const wrapped = correctName(parts, wrapper) && bridge !== "" && raw?.server_name === bridge && typeof raw.tool_name === "string"
+        && tools.has(raw.tool_name) ? raw.tool_name : undefined;
+      const offered = direct ?? wrapped, candidate = offered === undefined ? undefined : `host:${offered}`;
       const earlierHost = type === "tool_call" ? undefined : prior?.accounted;
       const host = candidate !== undefined && (earlierHost === undefined || earlierHost === candidate);
+      if (host && direct !== undefined) directTools.add(direct);
+      if (otherForms.has(nameForm(call.name ?? inference(call), bridge, tools))) form("direct_name", "different_form", call);
       const identified = hasIdentity(call);
       const status = call.status;
       if (id !== undefined && (identified || prior !== undefined)) known.set(id, { parts, accounted: earlierHost ?? candidate });
@@ -231,8 +241,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         if (client) form("O4", host && type === "tool_call_update" ? "confirmed" : "different_form", call);
         note("O4", host ? "named_update" : "other_update");
       }
-      const otherServer = client && typeof raw?.server_name === "string" && raw.server_name !== bridge;
-      const builtins = new Set<unknown>(names.filter(value => !knownNames.has(value)));
+      const otherServer = names.includes(wrapper) && typeof raw?.server_name === "string" && raw.server_name !== bridge;
+      const builtins = new Set<unknown>(names.filter(value => !knownNames.has(value) && !isDirect(value)));
       if (names.length === 0 && (identified || status != null)) builtins.add(undefined);
       if (otherServer) builtins.add(wrapper);
       for (const builtin of builtins) {
@@ -343,12 +353,14 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       if (method === "tools/list") note("O5", "http_tools_list");
       if (method === "tools/call") signal("H");
     },
+    // The client result came back through the bridge, so the relay accepted the call.
+    answered: (tool: unknown) => { if (directTools.has(tool)) form("direct_name", "confirmed"); },
     answerError: () => { errorTool = true; note("O14", "error_result"); },
     quota: (asText: boolean) => note("O9", asText ? "text_quota" : "relay_quota"),
     prompt: () => ({ sent: prompts, acted: turn?.acted === true, ended: turn?.ended === true }),
     clearTools,
     builtin: () => ({ attempted: [...attempts], started: [...started.values()], completed: [...completed], failed: [...failed], unreadable: rowUnreadable }),
-    beginRow: (row: string) => { rowName = row; rowUnreadable = 0; nextCall = 0; callNumbers.clear(); clearTools(); },
+    beginRow: (row: string) => { rowName = row; rowUnreadable = 0; nextCall = 0; callNumbers.clear(); directTools.clear(); clearTools(); },
     closeRow,
     relayStop: (code: DevinLegError) => {
       const entry = toolReports.get(rowName), stops = relayStops.get(rowName) ?? [];
@@ -362,11 +374,11 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     },
     cancelledAt: () => cancelledAt,
     report: () => {
-      const { A, O4, ...lists } = forms;
+      const { A, O4, direct_name, ...lists } = forms;
       const seen = listTools.filter(name => lists[name].state === "confirmed");
       const state: Form = listTools.some(name => lists[name].state === "different_form") ? "different_form"
         : seen.length === listTools.length ? "confirmed" : "not_seen";
-      return { observedStarts: starts, observedPrompts: prompts, order, forms: { A, O4, E: { state, seen, ...lists } },
+      return { observedStarts: starts, observedPrompts: prompts, order, forms: { A, O4, direct_name, E: { state, seen, ...lists } },
         toolReports: Object.fromEntries(toolReports), relayStops: Object.fromEntries(relayStops),
         unreadable: totalUnreadable, permission: { kinds: [...options].sort(), permissionAfterName,
           switchBypassKinds: [...bypass].sort(), list: listAsked ? "with_request" : listed ? "without_request" : "not_seen" },

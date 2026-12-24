@@ -138,8 +138,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   const waiting = new Map<RpcId, WaitingPermission>();
   const identities = profile.pendingIdentity === undefined ? undefined
     : new Map<string, { readonly tool: string | null | undefined; readonly parts: ObjectValue; readonly reported: boolean }>();
-  const merge = (call: ObjectValue, prior: ObjectValue | undefined): ObjectValue => profile.partialCalls?.merge(call, prior) ?? call;
-  const isPending = (call: ObjectValue): boolean => profile.pendingIdentity?.(call) === true || profile.partialCalls?.awaitsInput(call) === true;
+  const merge = (call: ObjectValue, prior: ObjectValue | undefined): ObjectValue => profile.partialCalls?.merge(call, prior, deps.bridgeName) ?? call;
+  const awaitsInput = (call: ObjectValue): boolean => profile.partialCalls?.awaitsInput(call, deps.bridgeName) === true;
+  const isPending = (call: ObjectValue): boolean => profile.pendingIdentity?.(call) === true || awaitsInput(call);
   const line = Buffer.alloc(ACP_FIXED_LIMITS.maxAcpLineBytes);
   let lineLength = 0;
   let total = 0;
@@ -232,7 +233,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     let tool = profile.bridgeTool(parts, deps.bridgeName);
     // A request with a name but no input can wait only for a call that has a report.
     if (tool === undefined && parts !== undefined && callId && acceptsPermission(request?.sessionId)
-      && (profile.pendingIdentity?.(parts) === true || (known !== undefined && profile.partialCalls?.awaitsInput(parts) === true))) {
+      && (profile.pendingIdentity?.(parts) === true || (known !== undefined && awaitsInput(parts)))) {
       if (known?.tool === undefined) { waitForIdentity(id, callId, request?.options); return; }
       tool = known.tool ?? undefined;
     }
@@ -249,7 +250,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (!callId) return;
     const known = identities.get(callId);
     const parts = merge(update, known?.parts), pending = isPending(parts);
-    if (pending && profile.partialCalls?.awaitsInput(parts) !== true) return;
+    if (pending && !awaitsInput(parts)) return;
     const tool = pending ? undefined : profile.bridgeTool(parts, deps.bridgeName) ?? null;
     if (known === undefined ? identities.size >= MAX_CALL_IDENTITIES : known.tool !== undefined && known.tool !== tool) { fail("acp_protocol"); return; }
     identities.set(callId, { tool, parts: profile.partialCalls === undefined ? {} : parts, reported: true });

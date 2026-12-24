@@ -183,23 +183,32 @@ export async function dryDevinTurn(optsIn: {
   if (roundtrip && scenario === "roundtrip-order" || !roundtrip && !parallel && !slow && scenario === "sequence-order") selected.reverse();
   if (roundtrip && scenario === "roundtrip-extra") selected.push("ProbeError");
   if (slow && scenario === "slow-extra") selected.push("ProbeFirst");
-  const callShape = (name: string, id: string) => ({ toolCallId: id, _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" },
-    rawInput: { server_name: bridge, tool_name: name } });
+  // The form of live run 2: one list call, a full report for each call, then a permission request with only the ID.
+  const liveForm = scenario === "live-form";
+  const direct = scenario === "direct" || liveForm || parallel && scenario !== "wrapper-only";
+  const callShape = (name: string, id: string) => ({ toolCallId: id, _meta: { "cognition.ai/inferenceToolName": direct
+    ? `mcp__${scenario === "direct-other-server" ? "other" : bridge}__${name}` : "mcp_call_tool" },
+    rawInput: direct ? {} : { server_name: bridge, tool_name: name } });
+  if (liveForm) {
+    const list = { toolCallId: `list-${turn}`, _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" }, rawInput: { server_name: bridge } };
+    report("tool_call", list);
+    for (const status of ["in_progress", "in_progress", "completed"]) statusUpdate(list, status);
+  }
   const use = async (name: string, index: number) => {
     const id = `call-${turn}-${index}`, shape = callShape(name, id), first = roundtrip && index === 0;
-    const order = first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
+    const order = liveForm ? "UPH" : first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
     const split = first && scenario === "split-order";
-    const late = first && !split && scenario !== "absent", bad = late && scenario === "different";
+    const late = first && !split && !liveForm && scenario !== "absent", bad = late && scenario === "different";
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
     for (const [step, event] of [...order].entries()) {
-      if (event === "P" && first) request = permission(late ? { toolCallId: id,
+      if (event === "P" && (first || liveForm)) request = permission(liveForm ? { toolCallId: id } : late ? { toolCallId: id,
         ...(scenario === "permission-title" ? { title: "Tool", kind: "other", status: "pending" } : {}) } : shape, opts);
       if (event === "U") {
         // A bad identity can stop the fake before it reports the list calls.
         process.stdout.cork();
         if (!split) report("tool_call", late && scenario !== "no-tool-wait" ? { toolCallId: id, status: "pending" } : shape);
         if (late) report("tool_call_update", bad ? { toolCallId: id, name: "other" } : shape);
-        if (first && !["absent", "no-list"].includes(scenario)) for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
+        if (first && !["absent", "no-list", "live-form"].includes(scenario)) for (const list of ["mcp_list_servers", "mcp_list_tools"]) {
           if (scenario === "one-list" && list === "mcp_list_tools") continue;
           const shape = { toolCallId: `${id}-${list}`, _meta: { "cognition.ai/inferenceToolName": list },
             rawInput: bad ? { unexpected: true } : list === "mcp_list_tools" ? { server_name: scenario === "other-server" ? "other" : bridge } : {} };

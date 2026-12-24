@@ -328,6 +328,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
           const item = Array.isArray(items) && items.length === 1 ? object(items[0]) : undefined;
           if (expected === undefined || seenHttp.has(name) || result?.isError !== expected.is_error
             || item?.type !== "text" || item.text !== expected.content) httpValid = false;
+          else facts.answered(name);
           seenHttp.add(name);
         });
       }
@@ -540,7 +541,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   const notPassed = rows.flatMap(row => checks[row] === "pass" ? [] : [{ row, result: checks[row], cause: causes[row] ??= "not_run" }]);
   facts.proveRoundtrip(roundtripHealthy && checks.roundtrip !== "invalid", unnamedControl !== false);
   const evidence = facts.report();
-  const unconfirmedForms = (["A", "E", "O4"] as const).filter(key => evidence.forms[key].state !== "confirmed");
+  const unconfirmedForms = (["A", "E", "O4", "direct_name"] as const).filter(key => evidence.forms[key].state !== "confirmed");
   const notSeen = rows.filter(key => checks[key] === "not_seen");
   const states = Object.values(checks);
   const invalid = states.includes("invalid"), founder = states.includes("founder");

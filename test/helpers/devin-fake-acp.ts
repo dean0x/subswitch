@@ -115,7 +115,12 @@ async function runFake(name: string, args: string[]) {
   const leg = name.startsWith("leg:") ? name.slice(4) : undefined;
   const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.mjs", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
   let pendingPrompt: unknown, bridgeName: string | undefined, mcpSession: string | undefined;
-  let choose: ((option: unknown) => void) | undefined, permission = 0;
+  const choices = new Map<unknown, (option: unknown) => void>();
+  const nextPermission = (choose: (option: unknown) => void) => {
+    const id = `permit-${choices.size + 1}`;
+    choices.set(id, choose);
+    return id;
+  };
   let server: ((method: string, id: number | undefined, params: object, extra?: Record<string, string>) => Promise<Response>) | undefined;
   const connect = async (post: NonNullable<typeof server>) => {
     await (await post("server/discover", 1, {})).text();
@@ -145,10 +150,8 @@ async function runFake(name: string, args: string[]) {
       sessionId: account, update: { sessionUpdate: kind, ...data } } });
     const peerFault = (code: number, kind?: string, retryAfterSeconds?: number) => json({ jsonrpc: "2.0", id: frame?.id,
       error: { code, message: privateText, data: { "cognition.ai/errorKind": kind, "cognition.ai/retryAfterSeconds": retryAfterSeconds } } });
-    if (frame?.id === `permit-${permission}` && choose !== undefined) {
-      choose(object(object(frame.result)?.outcome)?.optionId);
-      return;
-    }
+    const choose = choices.get(frame?.id);
+    if (choose !== undefined) { choose(object(object(frame?.result)?.outcome)?.optionId); return; }
     if (frame?.method === "session/cancel" && (leg !== undefined || step2 !== undefined)) {
       if (step2 !== undefined) {
         update("agent_message_chunk", { content: { type: "text", text: "late private reply" } });
@@ -172,8 +175,7 @@ async function runFake(name: string, args: string[]) {
         const post = server, headers = { "mcp-session-id": mcpSession };
         await step2.dryDevinTurn({ scenario: name.slice(6), config: args[args.indexOf("--config") + 1] ?? "", text, turn: ++prompts, bridge: bridgeName, update,
           permission: (toolCall, options) => new Promise(resolve => {
-            choose = resolve;
-            json({ jsonrpc: "2.0", id: `permit-${++permission}`, method: "session/request_permission", params: { sessionId: account, toolCall, options } });
+            json({ jsonrpc: "2.0", id: nextPermission(resolve), method: "session/request_permission", params: { sessionId: account, toolCall, options } });
           }), call: async (tool, id) => object(object(await (await post("tools/call", id, { name: tool, arguments: {} }, headers)).json())?.result),
           settle: async () => (await post("server/discover", 0, {}, headers)).text(),
           clientRequest: method => json({ jsonrpc: "2.0", method, id: "fixture-request", params: { sessionId: account } }),
@@ -244,8 +246,7 @@ async function runFake(name: string, args: string[]) {
           return end();
         }
         const permit = (tool: string, id: string) => new Promise<unknown>(resolve => {
-          choose = resolve;
-          json({ jsonrpc: "2.0", method: "session/request_permission", id: `permit-${++permission}`, params: {
+          json({ jsonrpc: "2.0", method: "session/request_permission", id: nextPermission(resolve), params: {
             sessionId: account, toolCall: devinFakeCall(bridge, tool, id), options: [
               { kind: "allow_once", optionId: "once" }, { kind: "reject_once", optionId: "no" },
             ],
