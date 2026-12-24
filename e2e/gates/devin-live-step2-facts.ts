@@ -227,7 +227,8 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         if (id !== undefined) pendingLists.delete(id);
         if (!perm) note("O5", listTool);
         const exactName = correctName(parts, listTool);
-        const exact = exactName && raw !== undefined && Object.keys(raw).length === 1 && bridge !== "" && raw.server_name === bridge;
+        const count = raw === undefined ? -1 : Object.keys(raw).length;
+        const exact = exactName && (count === 0 || count === 1 && bridge !== "" && raw?.server_name === bridge);
         if (!perm && id !== undefined && exactName && parts.rawInput == null && (status == null || status === "pending")) pendingLists.set(id, call);
         else if (!exact || id === undefined) { form(listTool, "different_form", call); surprise("list_form"); }
         else if (!perm) form(listTool, "confirmed", call);

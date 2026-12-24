@@ -127,6 +127,15 @@ for (const [label, fields, ran, completed] of [
   assert.equal(facts.builtin().completed.length, Number(completed));
 });
 
+it("confirms a tool list with empty input", () => {
+  const { causes, facts, update } = feedTools();
+  const list = { toolCallId: "list", _meta: callMeta("mcp_list_tools") };
+  update("tool_call", { ...list, rawInput: {} });
+  update("tool_call_update", { ...list, status: "completed" });
+  assert.deepEqual(causes, []);
+  assert.equal(facts.report().forms.mcp_list_tools.state, "confirmed");
+});
+
 it("does not reuse list input on a new call report with the same ID", () => {
   const { facts, update } = feedTools();
   const list = { toolCallId: "list", _meta: callMeta("mcp_list_tools") };
