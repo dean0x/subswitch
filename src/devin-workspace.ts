@@ -71,6 +71,7 @@ const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 
 // The hook pattern has no lookahead. So list each point at which a name can differ from our MCP names.
 // No name here is the start of another one, and each name has only letters, digits and "_".
+// The pattern covers the full name, so it also works if Devin compares the full name.
 const otherToolNames = (bridge: string): string => {
   const names = ["mcp_call_tool", "mcp_list_tools", "mcp_list_servers"], tools = `mcp__${bridge}__`;
   const next = new Map<string, Set<string>>();
@@ -79,7 +80,7 @@ const otherToolNames = (bridge: string): string => {
     next.set(start, (next.get(start) ?? new Set()).add(name.charAt(i)));
   }
   const different = [...next].map(([start, letters]) => `${start}($|[^${[...letters].join("")}])`);
-  return `^(${[...different, ...names.map(name => `${name}[\\s\\S]`)].join("|")})`;
+  return `^(${[...different, ...names.map(name => `${name}[\\s\\S]`)].join("|")})[\\s\\S]*$`;
 };
 
 // Use only commands that each shell has. A failed record must not change exit code 2, which blocks the tool.
@@ -107,7 +108,7 @@ const pinnedConfig = (workspace: DevinWorkspace) => ({
   hooks: pinnedHooks(workspace),
 });
 
-const compactLength = (text: string): number => text.replace(/[ \t\r\n]/gu, "").length;
+const compact = (text: string): string => text.replace(/[ \t\r\n]/gu, "");
 // The CLI rewrites its config at session start and adds one format version. Refuse each other change.
 const acceptConfigRewrite = (pinned: object) => (data: Buffer): boolean => {
   try {
@@ -115,9 +116,9 @@ const acceptConfigRewrite = (pinned: object) => (data: Buffer): boolean => {
     const parsed = object(JSON.parse(text));
     if (parsed === undefined) return false;
     const { version, ...controls } = parsed;
-    // With no white space on each side, a different length shows a repeated key.
+    // With no white space on each side, a different text shows a repeated key.
     return typeof version === "number" && Number.isSafeInteger(version) && version >= 0
-      && compactLength(JSON.stringify(parsed)) === compactLength(text) && isDeepStrictEqual(controls, pinned);
+      && compact(JSON.stringify(parsed)) === compact(text) && isDeepStrictEqual(controls, pinned);
   } catch { return false; }
 };
 

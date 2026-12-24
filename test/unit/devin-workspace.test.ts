@@ -79,13 +79,17 @@ it("pins the private config with only the two list tools allowed", async (t) => 
 
 it("blocks each tool name that is not one of our MCP names", async (t) => {
   const folders = await create(await prepare(await stateFor(t)));
-  const blocks = new RegExp(hooksOf(await readFile(configPath(folders), "utf8")).matcher, "u");
+  const { matcher } = hooksOf(await readFile(configPath(folders), "utf8"));
+  // It is not known if Devin searches in the name or compares the full name. The result must be the same.
+  const search = new RegExp(matcher, "u"), full = new RegExp(`^(?:${matcher})$`, "u");
   const own = `mcp__${folders.bridgeName}__`, permitted = ["mcp_call_tool", "mcp_list_tools", "mcp_list_servers"];
-  for (const name of [...permitted, `${own}Read`, `${own}exec`]) assert.equal(blocks.test(name), false, name);
+  for (const name of [...permitted, `${own}Read`, `${own}exec`]) {
+    assert.deepEqual([search.test(name), full.test(name)], [false, false], name);
+  }
   for (const name of ["", "m", "mcp", "mcp_", "mcp__", own.slice(0, -1), `mcp__other__Read`, `x${own}Read`, own.toUpperCase(),
     ...permitted.flatMap(value => [value.slice(0, -1), `${value}2`, `${value}\n`, `x${value}`, ` ${value}`, value.toUpperCase()]),
     ...pinned("", { start: "", matcher: "", block: "" }).disabled_tools, "new_tool", "Read", "exec\n", "\nmcp_call_tool"]) {
-    assert.equal(blocks.test(name), true, JSON.stringify(name));
+    assert.deepEqual([search.test(name), full.test(name)], [true, true], JSON.stringify(name));
   }
 });
 
@@ -248,6 +252,7 @@ for (const [label, change, fileMode, expected] of [
   ["too much data", (text: string) => rewritten(text) + " ".repeat(2_048), 0o600, changed],
   ["invalid JSON", () => "{", 0o600, changed],
   ["a mode for other users", rewritten, 0o644, unsafe],
+  ["a repeated key behind a short form of the version", (text: string) => text.replace("{", '{"version":1e14,"hooks":{},'), 0o600, changed],
   ["the format version in the read-only file", rewritten, 0o400, changed],
 ] as const) it(`checks a config that the CLI wrote again: ${label}`, async (t) => {
   const maker = await prepare(await stateFor(t));
