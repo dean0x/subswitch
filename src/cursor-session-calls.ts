@@ -51,8 +51,6 @@ export const createCursorSessionCalls = <E extends string>(deps: CallDeps<E>) =>
     held.add(id);
     usage.visible(toolInputBytes(event));
     deps.update({ sessionUpdate: "tool_call", toolCallId: id, name: event.name, status: "pending" });
-    // The engine can stop the run in each of its functions.
-    if (closed) return;
     const result = deps.turn.hold(bridge);
     if (!result.ok) deps.fail(result.error);
   };

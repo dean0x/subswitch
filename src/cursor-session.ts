@@ -54,7 +54,7 @@ interface ActiveRun {
 const toError = (code: HostCode): CursorSessionError => code === "provider_refusal" ? "provider_refused" : code;
 
 /** The SDK gets each client name with no change. "task" is a tool of the SDK, and the host stops a run for that name. */
-const isSdkToolName = (name: string): boolean => /^[A-Za-z0-9_-]{1,128}$/u.exec(name)?.[0] === name && name !== "task";
+const isSdkToolName = (name: string): boolean => /^[A-Za-z0-9_-]{1,128}$/u.test(name) && name !== "task";
 const sdkTools = (tools: readonly McpTool[]): CursorChatOptions["tools"] => tools.map(({ name, description, inputSchema }) => ({
   // The channel codec checks each value of the schema.
   name, ...(description === undefined ? {} : { description }), inputSchema: inputSchema as CursorJsonObject,
@@ -159,7 +159,7 @@ export const startCursorSession = async (
       CURSOR_SESSION_LIMITS.rotateOutputTokens + options.maxRunOutputTokens, CURSOR_SESSION_LIMITS.runOutputTokens);
     try {
       const sent = await host.send(chat, text, maxOutputTokens);
-      // The JSON form of a prompt can be too large for one line of the channel.
+      // The channel takes 4 MiB of text, and its JSON form must fit in one line. It never shortens a prompt.
       if (!sent.ok) return err(run.failure ?? (sent.error === "message_refused" ? "prompt_too_large" : toError(sent.error)));
       const end = await readRun(run, sent.value);
       usage.endRun(end.kind === "run_end" && end.outcome === "completed", end.counts);
@@ -190,7 +190,6 @@ export const startCursorSession = async (
   const session: CursorSession = {
     bridgeName: "cursor",
     async checkControls(phase) {
-      if (stopped !== undefined) return err("chat_ended");
       if (typeof phase !== "string") {
         // The engine asks with the tool names at the moment when it closes the call window.
         active?.calls.finishStep();
@@ -203,11 +202,9 @@ export const startCursorSession = async (
     },
     async prompt(text) {
       const turn = context.currentTurn();
-      if (stopped !== undefined || turn === undefined) return err("chat_ended");
+      if (turn === undefined) return err("chat_ended");
       if (active !== undefined) return err("chat_busy");
-      const bytes = Buffer.byteLength(text);
-      if (bytes > CURSOR_CHANNEL_LIMITS.promptBytes) return err("prompt_too_large");
-      usage.startRun(bytes);
+      usage.startRun(Buffer.byteLength(text));
       replyBytes = 0;
       active = makeRun(turn);
       playing = play(active, text);
