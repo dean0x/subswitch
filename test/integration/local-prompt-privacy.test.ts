@@ -507,18 +507,21 @@ test("keeps the prompt of a Cursor run out of each log, each error and the usage
   };
   const body = (system = mark()) => ({ ...cursorRequest(mark()), system });
   const first = body();
-  const { message } = await relay.hold(first, toolCall(1, 1, {}, "alpha"));
+  const { message } = await relay.hold(first, toolCall(1, 1, { path: mark() }, "alpha"));
   const answer = follow(first, message, [resultFor(message.content[0] ?? {}, mark())]);
   await read(await relay.resume(answer, say("fixture reply"), END), 200);
   const second = body();
-  const { message: open } = await relay.hold(second, toolCall(1, 1, {}, "alpha"));
+  const { message: open } = await relay.hold(second, toolCall(1, 1, { path: mark() }, "alpha"));
   await read(await relay.post({ ...follow(second, open, [resultFor(open.content[0] ?? {}, mark())]), system: mark() }), 409);
   await read(await relay.run(body(), cursorFault("run_failed")), 502);
   await read(await relay.run(body(), cursorFault("provider_refusal")), 409);
   await read(await relay.run({ ...body(), stream: true }, say("visible"), cursorFault("run_failed")), 200);
   await read(await relay.post({ ...body(), max_tokens: 0 }), 400);
-  // The marks did reach the host, so the search below can find them.
-  assert.ok(relay.prompts()[0]?.includes(marks[1] ?? ""));
+  // The first four marks did go through the relay, so the search below can find them.
+  const [system = "", prompt = "", input = "", result = ""] = marks;
+  assert.ok([system, prompt].every(text => relay.prompts()[0]?.includes(text)));
+  assert.ok(JSON.stringify(message).includes(input));
+  assert.ok(JSON.stringify(relay.commands("answer")[0]).includes(result));
   await relay.usage();
   const usage = await readFile(join(relay.stateDir, "cursor-usage", String(relay.port), "cursor-usage.jsonl"), "utf8");
   assert.ok(relay.logs.length > 0 && usage.length > 0);

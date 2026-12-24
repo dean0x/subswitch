@@ -10,8 +10,10 @@ import { createFakeHost, FIXTURE_KEY, settle } from "../helpers/cursor-fake-host
 import { installCursorHost, type FakeSdkInstall } from "../helpers/cursor-fake-sdk.js";
 import { writeSignIn } from "../helpers/cursor-host-child.js";
 import {
-  END, fixture, issue, messageOf, model, realHostFixture, request, say, script, textBlock, until, type CursorRelay,
+  END, errorBody, fixture, follow, issue, messageOf, model, realHostFixture, request, resultFor, say, script, textBlock, until,
+  type CursorRelay,
 } from "../helpers/cursor-leg-fixture.js";
+import { toolCall } from "../helpers/cursor-session-rig.js";
 
 let install: FakeSdkInstall;
 before(() => { install = installCursorHost(); });
@@ -62,6 +64,20 @@ for (const [kind, reply, codes] of [
   }
 }
 
+test("keeps the start_fault host_start_failed of the host local, also with a fallback row", async (t) => {
+  const relay = await fixture(t, { authFallbacks }, createFakeHost({ mute: ["hello"] }));
+  const reply = relay.post(request("local"));
+  await until("the command hello", () => relay.count("hello") === 1);
+  await settle();
+  const child = relay.fake.child();
+  child.reply(child.last("hello"), { kind: "start_fault", code: "host_start_failed" });
+  const response = await reply;
+  const { status, type, text } = CURSOR_SESSION_ERRORS.host_start_failed;
+  // The client can send this one again after the start delay.
+  assert.deepEqual([response.status, response.headers.get("retry-after"), await response.json()], [status, "30", errorBody(type, text)]);
+  staysLocal(relay, "host_start_failed");
+});
+
 test("stops a host that does not create a chat in 65 s, and starts a new one for the next request", async (t) => {
   const relay = await fixture(t, { authFallbacks }, createFakeHost({ mute: ["create"] }));
   let status: number | undefined;
@@ -91,6 +107,20 @@ test("checks the sign-in for each new chat, with no new host after a new sign-in
   signedIn = true;
   assert.equal((await relay.run(request("third"), say("third"), END)).status, 200);
   assert.equal(relay.fake.children.length, 1);
+});
+
+test("lets an open chat go on after a sign-out, because its agent has its own key", async (t) => {
+  let signedIn = true;
+  const relay = await fixture(t, { authFallbacks }, createFakeHost({
+    auth: () => signedIn ? ok({ source: "env", key: FIXTURE_KEY }) : err("signed_out"),
+  }));
+  const first = request("first");
+  const { message } = await relay.hold(first, toolCall(1, 1, {}, "alpha"));
+  signedIn = false;
+  const answer = follow(first, message, [resultFor(message.content[0] ?? {}, "result")]);
+  assert.deepEqual((await messageOf(await relay.resume(answer, say("done"), END))).content, [textBlock("done")]);
+  await refused(await relay.post(request("second")), "signed_out");
+  assert.deepEqual([relay.count("create"), relay.count("answer"), relay.upstream.requests.length], [1, 1, 0]);
 });
 
 test("gives a refusal in the text of the model to the client unchanged", async (t) => {
