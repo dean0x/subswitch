@@ -6,10 +6,10 @@ import { blockPrograms } from "./cursor-program-block.js";
 import {
   classifyCursorHostMessage, cursorHostToParent, cursorParentToHost, type CursorHostToParent, type CursorParentToHost,
 } from "./cursor-host-protocol.js";
-import { sweepCursorStores } from "./cursor-sdk-chats.js";
 import { createCursorCommands, type CursorCommands } from "./cursor-sdk-commands.js";
 import { loadCursorSdk } from "./cursor-sdk-loader.js";
 import { readCursorSignIn } from "./cursor-sdk-sign-in.js";
+import { sweepCursorStores } from "./cursor-sdk-stores.js";
 import { isPrivateFolder } from "./routing/state-dir.js";
 
 /** The entry of the child process that holds the SDK. The relay starts it with a private channel on this descriptor. */

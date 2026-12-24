@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { CursorHostToParent, CursorParentToHost } from "./cursor-host-protocol.js";
 import { attempt, within } from "./cursor-sdk-bounded.js";
@@ -8,7 +8,6 @@ import type { CursorSdk } from "./cursor-sdk-loader.js";
 import { customTools, isSdkAgent, startCursorRun, type CursorRun, type CursorTool, type SdkAgent } from "./cursor-sdk-run.js";
 import type { CursorSignInFault } from "./cursor-sdk-sign-in.js";
 import { err, ok, type Result } from "./result.js";
-import { isPrivateFolder } from "./routing/state-dir.js";
 
 const MAX_CHATS = 256;
 const CREATE_MS = 60_000;
@@ -31,17 +30,6 @@ interface ChatDeps {
   readonly write: (message: CursorHostToParent) => boolean;
   readonly cancelLost: () => void;
 }
-
-/** Remove the stores of old hosts. Return false if the folder is not a private folder. */
-export const sweepCursorStores = (store: string): boolean => {
-  try {
-    if (!isPrivateFolder(lstatSync(store))) return false;
-    for (const name of readdirSync(store)) rmSync(join(store, name), { recursive: true });
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 const headerOf = ({ generation, operationId }: CommandHeader): CommandHeader => ({ generation, operationId });
 
