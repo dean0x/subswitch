@@ -1482,6 +1482,7 @@ Claude Code runs its own tools with its own permissions. The bridge can return r
 The relay stops the turn at the first Devin tool call outside the allowed set that it sees.
 If Devin reports that a client tool call failed before it started, the chat continues. The relay runs nothing for such a report.
 The relay accepts only the name `mcp_call_tool` or the exact name of an offered tool, with no input, no output and at most an error text.
+A failed report with the name `mcp_call_tool` gives no server name. So the chat also continues after a failed call to a different server.
 The chat stops if the relay gave a permission for that call, or if a tool call came through with no report that accounts for it.
 The two channels have no common call ID. So the relay can not prove that a failed call did not run, or that it does not come later.
 Only an offered client tool can run in that case, with the permissions of Claude Code. Then an action can occur twice.
