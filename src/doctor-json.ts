@@ -4,7 +4,7 @@ import { abortable } from "./abortable.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
-import { credentialKeyProvider, directProviderState, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
+import { credentialKeyProvider, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
   type LoadConfigResult, type OllamaProviderConfig } from "./config.js";
 import { formatOllamaAddress, parseOllamaAddress } from "./ollama-address.js";
 import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollama-http.js";
@@ -214,9 +214,6 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
   ollama: async (config, deps, enabled, budget) => signIn((await inspectOllama(config.providers.ollama, deps.ollama, enabled, budget)).state),
 };
 
-// Auto sign-in checks do not imply that Kimi or Cursor is enabled in the report.
-const diagnosticsInAuto: ReadonlySet<ProviderId> = new Set(["ollama"]);
-
 const withDeadline = async <T>(ms: number, run: (budget: OllamaHttpBudget) => Promise<T>): Promise<T> => {
   const controller = new AbortController();
   const deadline = Date.now() + ms;
@@ -239,7 +236,7 @@ export const runDoctorJson = async (
   if (checkedAt === undefined) return err("invalid_clock");
   const providers = await withDeadline(TOTAL_MS, (total) => Promise.all(PROVIDER_IDS.map((id) =>
     withDeadline(PROBE_MS, async (probe) => {
-      const enabled = diagnosticsInAuto.has(id) ? directProviderState(config, id).requestable : id === "codex" || configuredProviders.has(id);
+      const enabled = id === "codex" || configuredProviders.has(id);
       const signals = [total.signal, probe.signal];
       if (cancel !== undefined) signals.push(cancel);
       const budget = { deadline: Math.min(total.deadline, probe.deadline), signal: AbortSignal.any(signals) };

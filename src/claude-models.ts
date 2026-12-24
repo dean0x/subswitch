@@ -6,7 +6,7 @@ export const CLAUDE_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"
 /**
  * One Claude destination. Every capability field is REQUIRED, so a new model
  * cannot be catalogued without deciding each one.
- * Values come from platform.claude.com (latest additions checked 2026-11-18).
+ * Values come from platform.claude.com (latest additions checked 2026-12-25).
  */
 interface ClaudeModel {
   readonly id: string;
@@ -21,6 +21,26 @@ interface ClaudeModel {
 }
 
 export const CLAUDE_MODELS: readonly ClaudeModel[] = [
+  // Released 2026-12-21. https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+  // `disabled` thinking and forced tool choice are rejected.
+  {
+    id: "claude-opus-5-6",
+    family: "opus",
+    gen: [5, 6],
+    maxOutputTokens: 128_000,
+    thinkingAlwaysOn: true,
+    forcedToolChoice: false,
+  },
+  // Released 2026-12-21. https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide
+  // `disabled` thinking and forced tool choice are rejected.
+  {
+    id: "claude-sonnet-5-6",
+    family: "sonnet",
+    gen: [5, 6],
+    maxOutputTokens: 128_000,
+    thinkingAlwaysOn: true,
+    forcedToolChoice: false,
+  },
   // Released 2026-11-09. https://platform.claude.com/docs/en/models/fable-5-2/overview
   // Always-on thinking; forced tool use (`any` and `tool`) returns a 400.
   {
