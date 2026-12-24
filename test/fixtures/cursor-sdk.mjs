@@ -1,11 +1,13 @@
 // A fake Cursor SDK. The helper cursor-fake-sdk.ts installs it as the entry of a package that the loader accepts.
-// It has no network and reads no key. The prompt of a run is a JSON list of steps, see "steps" below.
+// It uses the network only in the steps "connect" and "lookup", and it reads no key. The prompt of a run is a JSON list of steps, see "steps" below.
 // It writes what it got to files in the working folder, because the host must not send that to the relay.
 import * as cp from "node:child_process";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lookup } from "node:dns/promises";
 import { createRequire } from "node:module";
+import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
@@ -141,6 +143,18 @@ class FakeRun {
       this.update({ type: "text-delta", text: JSON.stringify(results) });
     },
     async programs() { this.update({ type: "text-delta", text: JSON.stringify(await tryPrograms()) }); },
+    /** Hide each network fault, as a real SDK can do. */
+    async connect(port, host) {
+      const socket = connect(port, host);
+      const seen = await new Promise((resolve) => { socket.once("connect", () => resolve("connected")).once("error", ({ code }) => resolve(code)); });
+      socket.destroy();
+      this.update({ type: "text-delta", text: `${seen} ` });
+    },
+    async lookup(name) {
+      let seen = "found";
+      try { await lookup(name); } catch ({ code }) { seen = code; }
+      this.update({ type: "text-delta", text: `${seen} ` });
+    },
     async sleep(ms) { await new Promise((resolve) => { setTimeout(resolve, ms); }); },
     async hang() { await new Promise(() => {}); },
     repeat(times, update) { for (let i = 0; i < times; i++) this.update(update); },

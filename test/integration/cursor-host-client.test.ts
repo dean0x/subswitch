@@ -21,12 +21,15 @@ const PROBE = fileURLToPath(new URL("../fixtures/cursor-host-probe.mjs", import.
 const CHAT = { model: MODEL, tools: [READ_TOOL] };
 
 /** The real client, folders and process start, with the host entry next to the fake SDK. The end of the test kills each host. */
-const startClient = (t: TestContext, options: { readonly hostEntry?: string; readonly env?: Readonly<Record<string, string>> } = {}) => {
-  const base = mkdtempSync(join(install.base, "client-"));
+const startClient = (t: TestContext, options: {
+  readonly hostEntry?: string; readonly env?: Readonly<Record<string, string>>; readonly install?: FakeSdkInstall;
+} = {}) => {
+  const { base: folder, entry, roots } = options.install ?? install;
+  const base = mkdtempSync(join(folder, "client-"));
   const deps = liveCursorHostDeps({
-    scope: 4141, sweep: () => true, modelCatalog: "[]", home: base, hostEntry: options.hostEntry ?? install.entry,
+    scope: 4141, sweep: () => true, modelCatalog: "[]", home: base, hostEntry: options.hostEntry ?? entry,
     env: { ...process.env, XDG_CACHE_HOME: join(base, "cache"), CURSOR_API_KEY: HOST_KEY, ...options.env },
-    locate: () => ok({ root: install.roots[0] ?? "", entryUrl: pathToFileURL(install.entry), version: "1.6.1" }),
+    locate: () => ok({ root: roots[0] ?? "", entryUrl: pathToFileURL(entry), version: "1.6.1" }),
   });
   const children: ChildProcess[] = [];
   const host = createCursorHost({ ...deps, spawn: (folders) => {
@@ -95,6 +98,17 @@ it("stops a real host with a held call in less than 3 s, gives the counts and le
   assert.ok(performance.now() - started < 3_000);
   assert.deepEqual(await read(run), { text: "", end: "cancelled", counts: CHANNEL_COUNTS });
   assert.deepEqual([children.map(isGone), stores()], [[true], []]);
+});
+
+it("fails the test file if a real host of the relay tries to leave this machine", async (t) => {
+  const own = installCursorHost();
+  // The second call of remove finds no record.
+  cleanUp(t, () => own.remove());
+  const { host } = startClient(t, { install: own });
+  const run = await play(host, valueOf(await host.create(CHAT)), ["connect", 8080, "192.0.2.1"], ["lookup", "fixture.invalid"]);
+  assert.deepEqual(await read(run), { text: "ENETUNREACH ENETUNREACH ", end: "completed", counts: CHANNEL_COUNTS });
+  await host.stop();
+  assert.throws(() => own.remove(), /refused: connect 192\.0\.2\.1\nNetwork call refused: dns\.lookup fixture\.invalid\n$/);
 });
 
 it("gives a real host only its env, its entry and the channel", async (t) => {

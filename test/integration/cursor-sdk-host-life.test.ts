@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { after, before, it } from "node:test";
 import { cursorParentToHost, type CursorParentToHost } from "../../src/cursor-host-protocol.js";
 import { SDK_CALL, textDelta, toolEvent } from "../fixtures/cursor-sdk-events.js";
+import { cleanUp } from "../helpers/clean-up.js";
 import { installCursorHost, type FakeSdkInstall } from "../helpers/cursor-fake-sdk.js";
 import { HOST_KEY, MODEL, READ_TOOL, startHost, STORED_KEY, storedSignIn, writeSignIn, type HostFolders } from "../helpers/cursor-host-child.js";
 
@@ -18,6 +20,32 @@ const encode = (message: CursorParentToHost): Buffer => {
   assert.ok(line.ok);
   return Buffer.from(line.value);
 };
+
+for (const { title, step, text, refused } of [
+  { title: "a connection to another machine", step: ["connect", 8080, "192.0.2.1"], text: "ENETUNREACH ", refused: "connect 192.0.2.1" },
+  { title: "a name query", step: ["lookup", "fixture.invalid"], text: "ENETUNREACH ", refused: "dns.lookup fixture.invalid" },
+  { title: "a connection to this machine", step: ["connect", "local", "127.0.0.1"], text: "connected ", refused: undefined },
+] as const) {
+  it(`checks the network use of the host child at the end: ${title}`, async (t) => {
+    const own = installCursorHost();
+    cleanUp(t, () => own.remove());
+    const server = createServer((socket) => { socket.destroy(); }).listen(0, "127.0.0.1");
+    cleanUp(t, () => { server.close(); });
+    await new Promise((resolve) => { server.once("listening", resolve); });
+    const { port } = server.address() as AddressInfo;
+    const host = startHost(t, own);
+    await host.ready();
+    const [name, ...args] = step;
+    const run = host.run(await host.chat(), [name, ...args.map((arg) => arg === "local" ? port : arg)]);
+    assert.equal((await host.end(run)).kind, "run_end");
+    assert.equal(host.text(run), text);
+    host.kill("SIGKILL");
+    await host.exit;
+    if (refused === undefined) assert.doesNotThrow(() => own.remove());
+    else assert.throws(() => own.remove(), { message: `The host child left this machine. Network call refused: ${refused}\n` });
+    assert.equal(host.output(), refused === undefined ? "" : `Network call refused: ${refused}\n`);
+  });
+}
 
 it("gives the SDK only the isolation options, the explicit key and the custom tools", async (t) => {
   const host = startHost(t, install);

@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -11,10 +11,11 @@ const PACKAGE_IMPORT = /\bfrom\s*"([a-z][a-z-]*)"/g;
 const MAX_FILES = 200;
 
 export interface FakeSdkInstall {
-  /** The host entry in an install tree of npm, next to a fake SDK that the real loader accepts. */
+  /** Loads the network guard and then the host, in an install tree of npm, next to a fake SDK that the real loader accepts. */
   readonly entry: string;
   readonly roots: readonly string[];
   readonly base: string;
+  /** Delete the install. Throw if a host tried to leave this machine: the relay ignores the stderr and the exit code of a host. */
   remove(): void;
 }
 
@@ -53,8 +54,20 @@ export const installCursorHost = (): FakeSdkInstall => {
     writeFileSync(target, code);
   }
   for (const name of packages) symlinkSync(join(REPO, "node_modules", name), join(modules, name));
+  const refusals = join(base, "network-refusals.txt");
+  const entry = join(root, "dist/guarded-host.js");
+  // The product start has no preload. The dynamic imports keep this order.
+  writeFileSync(entry, [
+    `globalThis[Symbol.for("subswitch.test.networkRecord")] = ${JSON.stringify(refusals)};`,
+    `await import(${JSON.stringify(import.meta.resolve("./network-guard.mjs"))});`,
+    `await import("./${ENTRY.replace(/\.ts$/, ".js")}");`, "",
+  ].join("\n"));
   return {
-    entry: join(root, "dist", ENTRY.replace(/\.ts$/, ".js")), roots: [modules], base,
-    remove: () => rmSync(base, { recursive: true, force: true }),
+    entry, roots: [modules], base,
+    remove: () => {
+      const refused = existsSync(refusals) ? readFileSync(refusals, "utf8").slice(0, 1000) : "";
+      rmSync(base, { recursive: true, force: true });
+      if (refused !== "") throw new Error(`The host child left this machine. ${refused}`);
+    },
   };
 };

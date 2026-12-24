@@ -12,6 +12,7 @@ import { CursorRegistry, registeredRunner } from "../../src/cursor-registry.js";
 import type { CursorArgv, CursorProcess, WorkspaceDir } from "../../src/cursor-runner.js";
 import { liveCursorDeps } from "../../src/server.js";
 import { ok } from "../../src/result.js";
+import { cleanUp } from "../helpers/clean-up.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 import { installCursorHost } from "../helpers/cursor-fake-sdk.js";
 import { startHost } from "../helpers/cursor-host-child.js";
@@ -191,7 +192,7 @@ it("stops a surviving group member after the leader closes normally", { timeout:
 
 it("starts no program from the SDK host in any form, before and after the SDK import", { timeout: 5000 }, async (t) => {
   const install = installCursorHost();
-  t.after(() => install.remove());
+  cleanUp(t, () => install.remove());
   const marker = join(install.base, "marker");
   const started = `${marker}-started`;
   writeFileSync(marker, `#!/bin/sh\n: > "${started}"\n`);

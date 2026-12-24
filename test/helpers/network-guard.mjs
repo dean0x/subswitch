@@ -1,7 +1,7 @@
 // Refuse each connection of a test process that does not stay on this machine, and fail the run.
 // Keep this preload in plain JavaScript. Node loads it again in worker threads, without tsx.
 // In a worker, a refusal sets the exit code of the worker only. A worker from source text does not load it.
-import { writeSync } from "node:fs";
+import { appendFileSync, writeSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 
 // Node uses "localhost" for a connection that names no host.
@@ -16,6 +16,8 @@ const targetHost = (args) => {
   return typeof second === "string" ? second : "localhost";
 };
 
+// A parent can ignore the stderr and the exit code of a child. The entry of that child names a file for each refusal.
+const RECORD = Symbol.for("subswitch.test.networkRecord");
 const INSTALLED = Symbol.for("subswitch.test.networkGuard");
 if (!Object.hasOwn(globalThis, INSTALLED)) {
   const require = createRequire(import.meta.url);
@@ -30,6 +32,7 @@ if (!Object.hasOwn(globalThis, INSTALLED)) {
     process.exitCode = 1;
     const message = `Network call refused: ${call} ${String(host)}`;
     writeSync(2, `${message}\n`);
+    if (globalThis[RECORD] !== undefined) appendFileSync(globalThis[RECORD], `${message}\n`);
     return Object.assign(new Error(message), { code: "ENETUNREACH" });
   };
 
