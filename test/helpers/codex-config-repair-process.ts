@@ -11,7 +11,7 @@ const childFile = fileURLToPath(new URL("./codex-config-repair-child.mjs", impor
 export const original = 'openai_base_url = "http://127.0.0.1:4321/codex/v1"\nmodel = "native"\n';
 export const repaired = 'model = "native"\n';
 export const backupName = (n: number) => `config.toml.subswitch-backup-${n}`;
-const maxCasesPerSweep = 48;
+const maxCasesPerSweep = 40;
 const base = fs.realpathSync(tmpdir());
 
 function scratch(t: TestContext): string {
@@ -156,7 +156,24 @@ function assertRecovery(stopped: NonNullable<Awaited<ReturnType<typeof stopAt>>>
   return row;
 }
 
-export async function runCrashSweep(t: TestContext, part: "look" | "copy" | "publish"): Promise<void> {
+function sweepRanges(calls: readonly string[]) {
+  const cuts = [
+    { part: "look", last: index(calls, "fchmodSync:copy") - 8, rows: [1] },
+    { part: "copy-write", last: index(calls, "fsyncSync:copy") + 1, rows: [1, 2, 3] },
+    { part: "stage", last: index(calls, "openSync:stage") + 7, rows: [3, 4] },
+    { part: "publish-checks", last: calls.lastIndexOf("lstatSync:parent") + 1, rows: [4] },
+    { part: "publish", last: calls.length + 1, rows: [0, 4, 5] },
+  ] as const;
+  return cuts.map((cut, i) => {
+    const first = (cuts[i - 1]?.last ?? 0) + 1;
+    assert.ok(first <= cut.last, `Empty or out-of-order range for ${cut.part}`);
+    return { ...cut, first };
+  });
+}
+
+type SweepPart = ReturnType<typeof sweepRanges>[number]["part"];
+
+export async function runCrashSweep(t: TestContext, part: SweepPart): Promise<void> {
   const root = scratch(t);
   function makeCase(number: number) {
     const home = join(root, `case-${number}`);
@@ -167,17 +184,12 @@ export async function runCrashSweep(t: TestContext, part: "look" | "copy" | "pub
   const report = await normal(control);
   assertChanged(report, control, 1);
   const calls = report.recorded;
-  const firstCut = index(calls, "fchmodSync:copy") - 8;
-  const secondCut = index(calls, "openSync:stage") + 7;
-  const ranges = {
-    look: [1, firstCut, [1]],
-    copy: [firstCut + 1, secondCut, [1, 2, 3, 4]],
-    publish: [secondCut + 1, calls.length + 1, [0, 4, 5]],
-  } as const;
-  const [first, last, requiredRows] = ranges[part];
-  assert.ok(first <= last);
+  const range = sweepRanges(calls).find(range => range.part === part);
+  assert.ok(range);
+  const { first, last, rows: requiredRows } = range;
+  const hasPartial = part === "copy-write";
   // Folder depth affects the total call count. Bound each test file, with its extra partial write.
-  const cases = last - first + 1 + (part === "copy" ? 1 : 0);
+  const cases = last - first + 1 + (hasPartial ? 1 : 0);
   assert.ok(cases <= maxCasesPerSweep, "Sweep did not fit its fixed bound");
   const stops: NonNullable<Awaited<ReturnType<typeof stopAt>>>[] = [];
   const rows = new Set<number>();
@@ -191,10 +203,13 @@ export async function runCrashSweep(t: TestContext, part: "look" | "copy" | "pub
     }
   }
   assert.deepEqual([...rows].sort(), requiredRows);
-  if (part === "copy") {
-    const partial = await stopAt(makeCase(stops.length + 1), calls, index(calls, "writeSync:copy") + 1, true);
+  if (hasPartial) {
+    const partialCall = index(calls, "writeSync:copy") + 1;
+    assert.ok(first <= partialCall && partialCall <= last);
+    const partial = await stopAt(makeCase(stops.length + 1), calls, partialCall, true);
     assert.equal(partial?.row, 2);
     stops.push(partial);
+    t.diagnostic(`Extra partial write at call ${partialCall}.`);
   }
   const recovered = await runChild<readonly Report[]>(control, "recover", String(stops.length));
   assert.equal(recovered.signal, null);

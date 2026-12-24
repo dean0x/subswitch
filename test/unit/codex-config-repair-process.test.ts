@@ -2,11 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { assertChanged, backupName, fixture, launch, normal, original, repaired, runCrashSweep, state } from "../helpers/codex-config-repair-process.js";
-
-test("recovers after a real stop during copy or stage creation", async t => {
-  await runCrashSweep(t, "copy");
-});
+import { assertChanged, backupName, fixture, launch, normal, original, repaired, state } from "../helpers/codex-config-repair-process.js";
 
 test("two processes reach copy creation together without losing the old config", async t => {
   const f = fixture(t);
