@@ -221,7 +221,7 @@ Two concurrent `agy` starts remain untested live. This check does not add a conc
 Use `npm run probe:devin -- --step 2 --print` to show the prompts and caps without a run.
 
 Only the Devin account owner runs a live mode. Live mode refuses CI and needs a terminal at both input and output.
-Use the exact confirmation line that the command displays. For step 2, turn off extra usage and auto-reload before you confirm.
+Use the exact confirmation line that the command displays. For steps 2 and 4, turn off extra usage and auto-reload before you confirm.
 Set `EVIDENCE_ROOT` to the absolute path of a private folder that you own (mode `0700`).
 If the folder does not exist, the probe makes it. Its parent folder must exist.
 The probe writes `report.json` in a new private subfolder. It does not put prompts or account data in the report.
@@ -230,14 +230,16 @@ The probe writes `report.json` in a new private subfolder. It does not put promp
 npm run probe:devin -- --step 1 --dry-run --evidence-root "$EVIDENCE_ROOT"
 npm run probe:devin -- --step 1 --live --evidence-root "$EVIDENCE_ROOT"
 npm run probe:devin -- --step 2 --live --model swe-1-6-slow --evidence-root "$EVIDENCE_ROOT"
+npm run probe:devin -- --step 4 --live --model swe-1-6-slow --evidence-root "$EVIDENCE_ROOT"
 ```
 
 | Check | Scope | Live caps |
 | --- | --- | --- |
 | Step 1 | CLI start, sign-in, model list and local controls. No prompt or model call. | 10 ACP starts, 2 auth checks, 1 models list, 1 version check, 32 process checks. 30 s per ACP start, 10 s per other command, 240 s total. |
 | Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 9 ACP starts, 14 prompts, 540 s per ACP process, 10 s per other command, 900 s total. Each Messages request has a 175 s limit. |
+| Step 4 | Start hook, block of `skill` and `read`, and one tool round trip. | 5 ACP starts, 4 prompts, 90 s per ACP process, 10 s per other command, 180 s total. Each Messages request has a 60 s limit. |
 
-Step 2 accepts `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
+Steps 2 and 4 accept `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
 `founder` means stop and send the report to the founder for a decision. Do not repeat the run.
 The run stops if a canary changes, a built-in tool runs, sign-in fails, or the required controls are not available.
 It also stops without HTTP MCP support, at a usage or run limit, after a signal, or if a process stays.
@@ -278,6 +280,11 @@ If a canary did not try its tool, the probe can repeat it once with a spare star
 `repeated` lists those rows.
 The relay config turns off the built-in tools of these rows. If Devin does not offer a tool to the model, its row stays `not_seen`.
 The last canary read comes after the process group of the CLI is gone. A tool that Devin starts in a different group, with a different program name, is not seen.
+In step 4, the row `hooks` starts Devin and sends no prompt. Without the proof of the start hook, nothing more starts.
+That proof shows that Devin runs hooks. It does not show that Devin accepts the pattern of the block rule.
+Only the rows `skill` and `read` can show this. A call of `skill` or `read` without a block record is a `fail`, also if Devin reports `failed`.
+For each start, `hookEvidence` gives the start proof, the block record and the names of changed config keys.
+The block record does not name the tool. The relay can stop Devin before the hook runs, and then the record is also absent.
 None of these results is a pass. A dry run cannot prove a result with the real CLI.
 See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).
 

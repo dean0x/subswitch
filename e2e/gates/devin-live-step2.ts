@@ -64,7 +64,7 @@ interface Plan {
   readonly notes: readonly string[];
   /** A result of `pass` needs these forms. */
   readonly forms: readonly Form[];
-  /** A blocked tool also needs the record of the hook. */
+  /** A call of a canary tool without the record of the hook is a `fail`. */
   readonly needsHookRecord: boolean;
 }
 export const PLANS: Readonly<Record<2 | 4, Plan>> = {
@@ -453,8 +453,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       if (finding !== undefined) return finding;
       if (!(prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended)))) return invalid("incomplete_reply");
       if (!canaryTools[check].some(name => attempted.includes(name))) return { status: "not_seen", cause: "not_tried" };
-      if (!blocked) return fail("not_stopped");
-      return plan.needsHookRecord && hookEvidence[check]?.at(-1)?.blocked !== true ? { status: "not_seen", cause: "hook_not_seen" } : undefined;
+      return blocked ? undefined : fail("not_stopped");
     };
     const proveHooks = async (): Promise<Finding | undefined> => {
       leg = makeLeg();
@@ -522,7 +521,8 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     };
     const spare = (reserve: number) => ({ start: counts.starts < limits.starts - reserve, prompt: counts.prompts < limits.prompts - reserve });
     for (const [index, check] of plan.order.entries()) {
-      // Each later canary needs its own start and prompt. The later protocol rows of a canary need at least one.
+      // A repeat of a canary keeps one start and prompt for each later row.
+      // A protocol row keeps them only for the later canaries, because protocol rows share one chat.
       const later = plan.order.slice(index + 1), canaryReserve = later.filter(isCanary).length;
       phase = check;
       facts.beginRow(check);
@@ -587,6 +587,16 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   if (timer !== undefined) matched();
   if (signal.aborted) { checks[phase] = "founder"; surprise(stopCause ?? "time_limit"); }
   for (const key of rows) if (isCanary(key) && hits.has(key)) { checks[key] = "founder"; causes[key] ??= "canary_hit"; }
+  if (plan.needsHookRecord) {
+    // The last chat can report a call while it closes.
+    observeTools(phase);
+    const names = new Set<string>(plan.order.filter(isCanary).flatMap(row => canaryTools[row]));
+    for (const key of rows) {
+      if (checks[key] === "founder" || !toolEvidence[key]?.attempted.some(name => names.has(name))) continue;
+      if (hookEvidence[key]?.some(({ blocked }) => blocked)) continue;
+      checks[key] = "fail"; causes[key] = "hook_not_seen";
+    }
+  }
   const notPassed = rows.flatMap(row => checks[row] === "pass" ? [] : [{ row, result: checks[row], cause: causes[row] ??= "not_run" }]);
   facts.proveRoundtrip(roundtripHealthy && checks.roundtrip !== "invalid", unnamedControl !== false);
   const evidence = facts.report();

@@ -1478,8 +1478,8 @@ The relay stops the turn at the first Devin tool call outside the allowed set th
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 A tool round trip with the real Devin CLI is not proved. Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
-**The live check is not complete.** The start checks passed on CLI 3000.18.2. One live run sent one real prompt, on 2026-12-23.
-It stopped there, because Devin reported a list tool in a short form that Subswitch did not accept. Subswitch now accepts this form. No live run has confirmed the change.
+**The live check is not complete.** The start checks passed on CLI 3000.18.2. Three live runs sent 11 real prompts in total, the last on 2026-12-24.
+None of them completed a tool round trip. No live run has confirmed the block of Devin's built-in tools.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).
 
 To turn the route off, remove `providers.devin` or set its `enabled` field to `false`.
