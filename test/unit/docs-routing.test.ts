@@ -284,8 +284,9 @@ for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", poli
     for (const claim of ["If Devin reports that a client tool call failed before it started, the chat continues. The relay runs nothing for such a report.",
       "So the chat also continues after a failed call to a different server.",
       "So the relay can not prove that a failed call did not run, or that it does not come later.",
-      "The chat stops if the relay gave a permission for that call, or if a tool call came through with no report that accounts for it.",
-      "Each later report for that call ID stops the chat. No live run has confirmed this behavior."]) {
+      "This rule is only for a report with no input.", "A failed report with input gets the same checks as the start of a tool call.",
+      "With this rule, the chat stops if the relay gave a permission for that call. It also stops if a call of that tool came through with no report that accounts for it.",
+      "With this rule, each later report for that call ID stops the chat. No live run has confirmed this behavior."]) {
       assert.ok(text.includes(claim), `${doc}: missing ${claim}`);
     }
   });
