@@ -7,7 +7,7 @@ type RequestDigests = Pick<AcpRequest, "toolDigest" | "systemDigest">;
 const requestKey = (key: AcpHistoryKey, { toolDigest, systemDigest }: RequestDigests): string =>
   `${key} ${toolDigest} ${systemDigest}`;
 
-/** Keep the errors that went out in an open stream. The oldest is first. */
+/** Keep failures for equal requests. The oldest is first. */
 export const createAcpFailures = <E extends string>(max: number, now: () => number, repeat: "non_stream" | "any") => {
   const failures = new Map<string, { readonly until: number; readonly failure: Failure<E> }>();
   const record = (history: AcpHistoryKey, digests: RequestDigests, failure: Failure<E>): void => {

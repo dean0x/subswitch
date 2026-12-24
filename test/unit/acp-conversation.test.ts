@@ -27,7 +27,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
   usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", rotation: false, usageSource: "engine", maxTurnCalls: 8,
-  lostResults: () => "refuse", unmatchedResults: "keep",
+  lostResults: () => "refuse", unmatchedResults: "keep", rememberFailure: () => false,
   reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
@@ -347,6 +347,33 @@ it("rejects an unknown result and stops the held run in strict mode", async () =
   const next = h.submit([...history, user([result(`${toolIdPrefix}unknown`)])]);
   assert.deepEqual(next.submitted, err("tool_results_mismatch"));
   assert.deepEqual(p.operations, ["cancel", "stop"]);
+});
+
+for (const remember of [false, true]) {
+  it(`remembers a selected refusal before headers only when configured: ${remember}`, async () => {
+    const h = rig({ repeat: "any", rememberFailure: (error: string) => remember && error === "sample_error" }, oneSlot);
+    const { peer: p, reply, history } = await begin(h, { stream: true });
+    p.context.onFailure("sample_error", "fixed refusal");
+    assert.deepEqual(reply.errors, [["sample_error", "fixed refusal"]]);
+    await tick();
+    const expected = { ...err("sample_error"), detail: "fixed refusal", repeat: true };
+    assert.deepEqual(h.submit(history).submitted, remember ? expected : ok(undefined));
+    if (remember) assert.deepEqual(h.submit(history, { stream: true }).submitted, expected);
+    await tick();
+    assert.equal(h.peers.length, remember ? 1 : 2);
+  });
+}
+
+it("only remembers selected failures from a non-stream reply", async () => {
+  const h = rig({ repeat: "any", rememberFailure: (error: string) => error === "sample_error" }, oneSlot);
+  const first = await begin(h, {}, "first");
+  first.peer.context.onFailure("sample_error");
+  await tick();
+  assert.deepEqual(h.submit(first.history).submitted, { ...err("sample_error"), repeat: true });
+  const other = await begin(h, {}, "other");
+  other.peer.context.onFailure("stream_idle");
+  await tick();
+  assert.ok(h.submit(other.history).submitted.ok);
 });
 
 it("restarts the idle timer on a hidden thought", async () => {

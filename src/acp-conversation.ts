@@ -129,6 +129,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly usageSource: "engine" | "session";
   readonly unmatchedResults: "keep" | "end";
   readonly repeat: "non_stream" | "any";
+  readonly rememberFailure: (error: E | AcpConversationError) => boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
   readonly lostResults: (context: LostResultsContext) => "refuse" | "restart";
@@ -440,7 +441,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       }
       deps.report(error);
       const reply = replyError ? replyOf(prior) : undefined;
-      if (turn !== undefined && reply?.streamOpen?.() === true) {
+      if (turn !== undefined && reply !== undefined && (reply.streamOpen?.() === true || policy.rememberFailure(error))) {
         lateFailures.record(turn.segment.key, { toolDigest: slot.tools.digest, systemDigest: slot.systemDigest }, failure);
       }
       reply?.fail(error, detail);
