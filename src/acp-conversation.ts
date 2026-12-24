@@ -127,6 +127,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly fullSlots: "refuse" | "release_oldest_held";
   readonly rotation: boolean;
   readonly usageSource: "engine" | "session";
+  readonly unmatchedResults: "keep" | "end";
   readonly repeat: "non_stream" | "any";
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
@@ -192,6 +193,18 @@ const userText = (tail: readonly AcpHistoryMessage[]): string | undefined => {
     }
   }
   return parts.join("\n");
+};
+
+const matchesAssistantCalls = (last: AcpHistoryMessage | undefined, tail: readonly AcpHistoryMessage[]): boolean => {
+  const expected = last?.role === "assistant" ? last.blocks.flatMap((block) => block.type === "tool_use" ? [block.id] : []) : [];
+  const remaining = new Set(expected);
+  if (remaining.size !== expected.length) return false;
+  for (const { blocks } of tail) {
+    for (const item of blocks) {
+      if (item.type === "tool_result" && !remaining.delete(item.tool_use_id)) return false;
+    }
+  }
+  return remaining.size === 0;
 };
 
 const prepareResults = (entries: readonly Entry[], tail: readonly AcpHistoryMessage[], maxBytes: number,
@@ -935,7 +948,8 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     const matches = [...slots].filter(({ state }) => (state.type === "held" || state.type === "idle") && priorKey.ok && state.key === priorKey.value);
     const held = matches.find(({ state }) => state.type === "held");
     if (matches.length > 1) {
-      const error = resultIds.length > 0 ? "result_not_used" : "conversation_busy";
+      const error = policy.unmatchedResults === "end" && (hasResults || held !== undefined) ? "tool_results_mismatch"
+        : resultIds.length > 0 ? "result_not_used" : "conversation_busy";
       for (const slot of matches) stop(slot, error, true, false);
       return err(error);
     }
@@ -943,7 +957,17 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       const owner = liveIds.get(id);
       return owner !== undefined && owner !== held;
     });
+    const lostTail = policy.unmatchedResults === "end" && held === undefined ? readAcpHistory(suffix) : undefined;
+    if (lostTail !== undefined && prior.ok) {
+      const mismatch = hasForeign || (lostTail.ok ? !matchesAssistantCalls(prior.value.at(-1), lostTail.value)
+        : hasResults && lostTail.error === "invalid_request");
+      if (mismatch) {
+        const match = matches[0];
+        return match === undefined ? err("tool_results_mismatch") : refuse(match, "tool_results_mismatch");
+      }
+    }
     if (lostIds.length > 0 || hasForeign) {
+      if (policy.unmatchedResults === "end" && held !== undefined) return refuse(held, "tool_results_mismatch");
       const decision = policy.lostResults({ suffix, lostIds, matchedHeld: held !== undefined, hasForeign });
       if (decision !== "restart" || hasForeign || held !== undefined) {
         if (held !== undefined) stop(held, "result_not_used", true, false);
@@ -951,11 +975,13 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       }
     }
     if (!priorKey.ok) return err(priorKey.error);
-    if (held !== undefined && !hasResults) return err("conversation_busy");
+    if (held !== undefined && !hasResults) {
+      return policy.unmatchedResults === "end" ? refuse(held, "tool_results_mismatch") : err("conversation_busy");
+    }
     const parsed = prepareAcpRequest(envelope.value);
     if (!parsed.ok) return held === undefined ? parsed : refuse(held, "tool_results_mismatch");
     const body = parsed.value;
-    const tail = readAcpHistory(suffix);
+    const tail = lostTail ?? readAcpHistory(suffix);
     if (!tail.ok) {
       if (held !== undefined) return refuse(held, tail.error === "invalid_request" ? "tool_results_mismatch" : tail.error);
       return tail;

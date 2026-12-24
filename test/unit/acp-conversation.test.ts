@@ -27,7 +27,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
   usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", rotation: false, usageSource: "engine", maxTurnCalls: 8,
-  lostResults: () => "refuse",
+  lostResults: () => "refuse", unmatchedResults: "keep",
   reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
@@ -313,6 +313,40 @@ it("uses one estimate if final counts do not arrive within the cleanup bound", a
   await tick();
   assert.equal(h.usage.length, 1);
   assert.ok(h.submit([user("new chat")]).submitted.ok);
+});
+
+for (const unmatchedResults of ["keep", "end"] as const) {
+  it(`handles a user message without results after a held call: ${unmatchedResults}`, async () => {
+    const h = rig({ unmatchedResults }, oneSlot);
+    const { history, peer: p } = await held(h);
+    const next = h.submit([...history, user("no result")]);
+    assert.deepEqual(next.submitted, err(unmatchedResults === "keep" ? "conversation_busy" : "tool_results_mismatch"));
+    assert.deepEqual(p.operations, unmatchedResults === "keep" ? [] : ["cancel", "stop"]);
+  });
+
+  it(`checks lost results against the last assistant message only in strict mode: ${unmatchedResults}`, async () => {
+    const h = rig({ unmatchedResults, lostResults: () => "restart" }, oneSlot);
+    const one = { type: "tool_use", id: `${toolIdPrefix}one`, name: tool.name, input: {} };
+    const two = { ...one, id: `${toolIdPrefix}two` };
+    const history = [user("start"), assistant([one, two])];
+    const duplicate = h.submit([...history, user([result(one.id), result(one.id)])]);
+    assert.deepEqual(duplicate.submitted, unmatchedResults === "keep" ? ok(undefined) : err("tool_results_mismatch"));
+    if (unmatchedResults === "keep") return;
+    assert.deepEqual(h.submit([...history, user([result(one.id)])]).submitted, err("tool_results_mismatch"));
+    assert.deepEqual(h.submit([...history, user([result(one.id), result("toolu_unknown")])]).submitted, err("tool_results_mismatch"));
+    assert.deepEqual(h.submit([...history, user("no result")]).submitted, err("tool_results_mismatch"));
+    assert.ok(h.submit([...history, user([result(two.id), result(one.id)])]).submitted.ok);
+    await tick();
+    assert.equal(h.peers.length, 1);
+  });
+}
+
+it("rejects an unknown result and stops the held run in strict mode", async () => {
+  const h = rig({ unmatchedResults: "end" }, oneSlot);
+  const { history, peer: p } = await held(h);
+  const next = h.submit([...history, user([result(`${toolIdPrefix}unknown`)])]);
+  assert.deepEqual(next.submitted, err("tool_results_mismatch"));
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
 });
 
 it("restarts the idle timer on a hidden thought", async () => {
