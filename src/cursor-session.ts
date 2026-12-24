@@ -8,6 +8,7 @@ import { CURSOR_CALL_LIMITS, createCursorSessionCalls, toolInputBytes, type Curs
 import { createCursorSessionUsage } from "./cursor-session-usage.js";
 import type { Logger } from "./logger.js";
 import type { ObjectValue } from "./plain-object.js";
+import { CURSOR_EVENTS } from "./provider-events.js";
 import { err, ok } from "./result.js";
 
 const MIB = 1024 * 1024;
@@ -20,7 +21,6 @@ export const CURSOR_SESSION_LIMITS = {
   /** The cost of an event with no text and no tool input. */
   eventBytes: 256,
 } as const;
-const SUMMARY_EVENT = "cursor_summary_started";
 
 type HostCode = CursorHostFault | Extract<CursorHostRunEnd, { kind: "run_fault" }>["code"];
 /** Closed codes only. The engine adds its own codes. */
@@ -128,7 +128,7 @@ export const startCursorSession = async (
       case "usage":
         usage.counted(event.modelStep, event.counts);
         break;
-      case "summary_started": return logger.log("info", SUMMARY_EVENT);
+      case "summary_started": return logger.log("info", CURSOR_EVENTS.summaryStarted);
       default: {
         const unreachable: never = event;
         return unreachable;

@@ -22,8 +22,8 @@ const PLATFORM_PACKAGES = new Set([
 ]);
 
 export const CURSOR_SDK_ERRORS = {
-  sdk_missing: "The Cursor SDK is missing. Reinstall Subswitch with optional dependencies.",
-  sdk_incompatible: `The Cursor SDK is not compatible. Subswitch supports version ${REVIEWED_VERSIONS.join(", ")}.`,
+  sdk_missing: "The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.",
+  sdk_incompatible: `The Cursor SDK is not compatible. Subswitch supports version ${REVIEWED_VERSIONS.join(", ")}. Reinstall Subswitch with optional dependencies.`,
 } as const;
 export type CursorSdkFault = keyof typeof CURSOR_SDK_ERRORS;
 

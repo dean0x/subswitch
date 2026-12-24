@@ -1,4 +1,8 @@
+import type { AcpConversationError } from "./acp-conversation.js";
 import { CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS } from "./cursor-contract.js";
+import { CURSOR_CHANNEL_LIMITS } from "./cursor-host-protocol.js";
+import { CURSOR_SDK_ERRORS } from "./cursor-sdk-loader.js";
+import type { CursorSessionError } from "./cursor-session.js";
 import { NO_RETRY_HEADERS, type AnthropicError } from "./errors.js";
 import { CURSOR_EVENTS } from "./provider-events.js";
 
@@ -174,3 +178,234 @@ export const isRetryableCursorStart = (code: CursorErrorCode): code is keyof typ
 
 export const cursorStartupReply = (code: CursorErrorCode): CursorReply =>
   isRetryableCursorStart(code) ? RETRYABLE_START_ERRORS[code] : CURSOR_ERRORS[code];
+
+/** The rows of the model and billing checks of the SDK route. */
+export const CURSOR_MODEL_ERRORS = {
+  not_in_pool: CURSOR_ERRORS.not_in_pool,
+  paid_family_needs_pin: {
+    ...CURSOR_ERRORS.paid_family_needs_pin, text: "To use this paid Cursor model, select a specific version or model ID.",
+  },
+  unverified_billing: CURSOR_UNVERIFIED_BILLING,
+} as const;
+export type CursorModelError = keyof typeof CURSOR_MODEL_ERRORS;
+export type CursorModelReply = (typeof CURSOR_MODEL_ERRORS)[CursorModelError];
+
+type CursorSessionErrorEntry = Omit<CursorErrorEntry, "headers"> & {
+  readonly headers: typeof NO_RETRY_HEADERS | { readonly "retry-after": string };
+};
+
+const AFTER_START_DELAY = { "retry-after": String(CURSOR_START_RETRY_DELAY_MS / 1000) } as const;
+const SEND_AGAIN = "Send the message again.";
+const CONTINUE_HINT = "Send a new message to continue.";
+const LOGIN_COMMAND = "`subswitch login cursor`";
+
+const CHAT_BUSY = {
+  status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.busyChat, headers: NO_RETRY_HEADERS,
+  text: "This Cursor conversation already has a request in progress. Wait until it ends, then try again.",
+} as const;
+const CONVERSATION_CAP = {
+  status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.conversationCap, headers: NO_RETRY_HEADERS,
+  text: "Subswitch has reached the providers.cursor.maxConversations limit. Wait until a conversation ends, or increase the limit.",
+} as const;
+const HOST_STOPPED = {
+  status: 502, type: "api_error", event: CURSOR_EVENTS.hostStopped, headers: NO_RETRY_HEADERS,
+  text: `The Cursor host of Subswitch stopped before the reply ended. ${SEND_AGAIN}`,
+} as const;
+// Claude Code sends a request again in other forms after a 400 or 422, and a form can start a second run.
+// So a fault that comes after a run started, and that the user must solve, has the status 409.
+const FOREIGN_TOOL = {
+  status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.toolNotAllowed, headers: NO_RETRY_HEADERS,
+  text: `Cursor tried to use a tool of its own, outside the allowed set. Subswitch stopped the run. ${CONTINUE_HINT}`,
+} as const;
+
+/** One fixed row for each code of the SDK session and of the shared engine. */
+export const CURSOR_SESSION_ERRORS = {
+  sdk_missing: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.sdkMissing, headers: NO_RETRY_HEADERS,
+    text: CURSOR_SDK_ERRORS.sdk_missing,
+  },
+  sdk_incompatible: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.sdkIncompatible, headers: NO_RETRY_HEADERS,
+    text: CURSOR_SDK_ERRORS.sdk_incompatible,
+  },
+  host_start_failed: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.hostStartFailed, headers: AFTER_START_DELAY,
+    text: `Subswitch could not start the Cursor host. ${START_RETRY_HINT}`,
+  },
+  start_failed: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.startFailed, headers: NO_RETRY_HEADERS,
+    text: `Subswitch could not start the Cursor conversation. ${SEND_AGAIN}`,
+  },
+  start_timeout: {
+    status: 504, type: "api_error", event: CURSOR_EVENTS.startupTimeout, headers: NO_RETRY_HEADERS,
+    text: `Subswitch timed out before the Cursor conversation was ready. ${SEND_AGAIN}`,
+  },
+  state_folder: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.stateFolder, headers: NO_RETRY_HEADERS,
+    text: "Subswitch could not use a private Cursor state folder. Check the owner and the permissions of the Subswitch state folder.",
+  },
+  state_in_repository: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.stateInRepository, headers: NO_RETRY_HEADERS,
+    text: "The Subswitch state folder is inside a git repository. Move it out of the repository, then start Subswitch again.",
+  },
+  signed_out: {
+    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signedOut, headers: NO_RETRY_HEADERS,
+    text: `Subswitch has no valid Cursor sign-in. Run ${LOGIN_COMMAND} in your own Terminal, or set CURSOR_API_KEY and start Subswitch again. `
+      + `Subswitch can need up to ${CURSOR_START_RETRY_DELAY_MS / 1000} seconds to see the new sign-in.`,
+  },
+  key_refused: {
+    status: 401, type: "authentication_error", event: CURSOR_EVENTS.keyRefused, headers: NO_RETRY_HEADERS,
+    text: `Cursor refused the key, or the form of the key is wrong. Check CURSOR_API_KEY, or run ${LOGIN_COMMAND} to sign in again.`,
+  },
+  auth_file_unavailable: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.authFileUnavailable, headers: NO_RETRY_HEADERS,
+    text: `Subswitch could not read the stored Cursor sign-in. Run ${LOGIN_COMMAND} to sign in again.`,
+  },
+  auth_file_unsafe: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.authFileUnsafe, headers: NO_RETRY_HEADERS,
+    text: `The stored Cursor sign-in is not private, so Subswitch did not use it. Run ${LOGIN_COMMAND} to check it.`,
+  },
+  rate_limited: {
+    status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.rateLimited, headers: NO_RETRY_HEADERS,
+    text: "Cursor limits the number of requests at this time. Wait, then send the message again.",
+  },
+  usage_limit: {
+    status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.usageLimit, headers: NO_RETRY_HEADERS,
+    text: "Your Cursor account has reached a usage limit. Check the usage in your Cursor account.",
+  },
+  plan_no_sdk: {
+    status: 403, type: "permission_error", event: CURSOR_EVENTS.planNoSdk, headers: NO_RETRY_HEADERS,
+    text: "Your Cursor plan does not permit this request through the Cursor SDK. Check the plan in your Cursor account.",
+  },
+  network_error: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.networkError, headers: NO_RETRY_HEADERS,
+    text: "The connection to Cursor failed. Check your network, then send the message again.",
+  },
+  provider_error: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.providerError, headers: NO_RETRY_HEADERS,
+    text: "The model provider did not complete the request.",
+  },
+  provider_refused: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.providerRefused, headers: NO_RETRY_HEADERS,
+    text: "The model provider refused this request under its usage guidelines. Subswitch did not send it again, did not change it and "
+      + "did not use another model. Change your message, start a new session or select another model.",
+  },
+  model_unavailable: {
+    status: 404, type: "not_found_error", event: CURSOR_EVENTS.unknownModel, headers: NO_RETRY_HEADERS,
+    text: "Cursor did not accept this model for this account. Select another Cursor model.",
+  },
+  run_failed: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.runFailed, headers: NO_RETRY_HEADERS,
+    text: `The Cursor run failed. ${SEND_AGAIN} If it fails again, check your Cursor account.`,
+  },
+  run_limit_reached: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.runLimitReached, headers: NO_RETRY_HEADERS,
+    text: `The Cursor run reached a limit and stopped. ${CONTINUE_HINT}`,
+  },
+  foreign_tool: FOREIGN_TOOL,
+  builtin_tool_blocked: FOREIGN_TOOL,
+  foreign_session: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.foreignSession, headers: NO_RETRY_HEADERS,
+    text: `Cursor made a tool call for a different session. Subswitch stopped the run. ${CONTINUE_HINT}`,
+  },
+  tool_event_timeout: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.toolEventTimeout, headers: NO_RETRY_HEADERS,
+    text: `Cursor did not report a tool call correctly in time. Subswitch stopped the run. ${CONTINUE_HINT}`,
+  },
+  tool_input_too_large: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.toolInputTooLarge, headers: NO_RETRY_HEADERS,
+    text: "The model made a tool call with too much input. Subswitch stopped the run. Ask for smaller steps.",
+  },
+  tool_call_lost: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.toolCallLost, headers: NO_RETRY_HEADERS,
+    text: `A Cursor tool call ended before it got its result. ${CONTINUE_HINT}`,
+  },
+  late_tool_call: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.lateToolCall, headers: NO_RETRY_HEADERS,
+    text: `Cursor made a tool call too late. Subswitch stopped the run. ${CONTINUE_HINT}`,
+  },
+  too_many_tool_calls: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.tooManyToolCalls, headers: NO_RETRY_HEADERS,
+    text: "The Cursor run reached its limit for tool calls. Subswitch stopped the run. Ask for smaller steps.",
+  },
+  tool_id_collision: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.toolIdCollision, headers: NO_RETRY_HEADERS,
+    text: `Subswitch could not give a unique ID to a Cursor tool call. ${CONTINUE_HINT}`,
+  },
+  permission_unanswerable: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.permissionUnanswerable, headers: NO_RETRY_HEADERS,
+    text: `Subswitch could not answer a permission request of Cursor. ${CONTINUE_HINT}`,
+  },
+  client_too_slow: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.clientTooSlow, headers: NO_RETRY_HEADERS,
+    text: `Subswitch stopped the Cursor run, because too much output waited for the reply. ${CONTINUE_HINT}`,
+  },
+  host_stopped: HOST_STOPPED,
+  process_exited: HOST_STOPPED,
+  chat_ended: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.chatEnded, headers: NO_RETRY_HEADERS,
+    text: `The Cursor host does not have this conversation now. ${SEND_AGAIN}`,
+  },
+  acp_protocol: {
+    status: 502, type: "api_error", event: CURSOR_EVENTS.acpProtocol, headers: NO_RETRY_HEADERS,
+    text: `Subswitch could not process the reply of Cursor. ${SEND_AGAIN}`,
+  },
+  controls_unavailable: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.controlsUnavailable, headers: NO_RETRY_HEADERS,
+    text: `Subswitch could not check the Cursor conversation. ${SEND_AGAIN}`,
+  },
+  chat_busy: CHAT_BUSY,
+  conversation_busy: CHAT_BUSY,
+  busy: {
+    status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.concurrentRunsExceeded, headers: NO_RETRY_HEADERS,
+    text: "Subswitch has reached the providers.cursor.maxConcurrentRuns limit. Wait until a run ends, or increase the limit.",
+  },
+  // The route has one limit for conversations and for live sessions.
+  conversation_cap: CONVERSATION_CAP,
+  process_cap: CONVERSATION_CAP,
+  eviction_pending: {
+    status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.evictionPending, headers: AFTER_START_DELAY,
+    text: `Subswitch did not start a Cursor conversation, because the stop of an older one did not finish. ${SEND_AGAIN}`,
+  },
+  turn_timeout: {
+    status: 504, type: "api_error", event: CURSOR_EVENTS.timeout, headers: NO_RETRY_HEADERS,
+    text: `The Cursor reply reached the providers.cursor.requestTimeoutMs limit. ${CONTINUE_HINT}`,
+  },
+  stream_idle: {
+    status: 504, type: "api_error", event: CURSOR_EVENTS.streamIdle, headers: NO_RETRY_HEADERS,
+    text: `Cursor sent no update before the providers.cursor.streamIdleTimeoutMs limit. ${CONTINUE_HINT}`,
+  },
+  conversation_tokens_exceeded: { ...CURSOR_ERRORS.conversation_tokens_exceeded, status: 409 },
+  prompt_too_large: {
+    status: 413, type: "request_too_large", event: CURSOR_EVENTS.promptTooLarge, headers: NO_RETRY_HEADERS,
+    text: `The conversation exceeds the Cursor prompt size limit. ${RESUME_HINT}`,
+  },
+  tool_result_too_large: {
+    status: 413, type: "request_too_large", event: CURSOR_EVENTS.toolResultTooLarge, headers: NO_RETRY_HEADERS,
+    text: "A tool result exceeds the Cursor tool result size limit. Ask for a smaller result.",
+  },
+  message_refused: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.messageRefused, headers: NO_RETRY_HEADERS,
+    text: `The tool list is too large for the Cursor route. It can have at most ${CURSOR_CHANNEL_LIMITS.tools} tools, `
+      + `and ${CURSOR_CHANNEL_LIMITS.toolDescriptionBytes / 1024} KiB for each description. A large tool schema can also pass the limit. `
+      + "Turn on tool search, or remove MCP servers.",
+  },
+  tool_name_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.toolNameUnsupported, headers: NO_RETRY_HEADERS,
+    text: "The Cursor route does not support a tool name in this request. Use 1 to 128 letters, digits, underscores or hyphens. "
+      + "The name task is reserved. Rename the tool, or remove its MCP server.",
+  },
+  result_not_used: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.resultNotUsed, headers: NO_RETRY_HEADERS,
+    text: `The Cursor conversation can not use this tool result. ${CONTINUE_HINT}`,
+  },
+  tool_results_mismatch: CURSOR_ERRORS.tool_results_mismatch,
+  system_text_changed: CURSOR_ERRORS.system_text_changed,
+  tool_list_changed: CURSOR_ERRORS.tool_list_changed,
+  invalid_request: CURSOR_ERRORS.invalid_request,
+  forced_tool_choice: CURSOR_ERRORS.forced_tool_choice,
+  stop_sequences_unsupported: CURSOR_ERRORS.stop_sequences_unsupported,
+  image_unsupported: CURSOR_ERRORS.image_unsupported,
+  document_unsupported: CURSOR_ERRORS.document_unsupported,
+  relay_shutting_down: CURSOR_ERRORS.relay_shutting_down,
+} as const satisfies Readonly<Record<CursorSessionError | AcpConversationError, CursorSessionErrorEntry>>;
