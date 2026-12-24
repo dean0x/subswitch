@@ -165,6 +165,17 @@ it("rejects a hot alias that conflicts with a restart-only route", () => {
   assert.deepEqual(lines, []);
 });
 
+it("gives no binaryPath warning for a reload that serve refuses", () => {
+  const { reload, lines } = fixture();
+  // The file is valid, but its redirect names a provider with no block.
+  const refused = reload({ providers: { cursor: { binaryPath: "/unused/fixture" } },
+    modelRedirects: { "claude-opus-5-5": { target: "kimi:kimi-for-coding" } } });
+  assert.deepEqual([refused.ok, refused.ok ? undefined : refused.error], [false, "schema"]);
+  assert.deepEqual(lines, []);
+  assert.equal(reload({ providers: { cursor: { binaryPath: "/unused/fixture" } } }).ok, true);
+  assert.deepEqual(lines, [ignoredPath]);
+});
+
 it("keeps the restart settings after the first Cursor start attempt", async t => {
   const { deps, reload, lines } = fixture({ providers: { cursor: { allowPaidModels: false, maxConcurrentRuns: 1 } } }, 22001,
     { providerDeps: { cursor: missingCursorSdkDeps() } });
