@@ -10,7 +10,6 @@ const START_MS = 120_000;
 const STOP_MS = 5_000;
 const LAST_MESSAGES_MS = 2_000;
 const RUN_MS = 24 * 60 * 60_000;
-const MAX_MODEL_STEPS = 256;
 
 export type CursorTool = Extract<CursorParentToHost, { kind: "create" }>["tools"][number];
 type RunTool = (name: string, input: unknown, context: unknown) => Promise<CursorToolResult>;
@@ -57,7 +56,7 @@ export interface CursorRun {
   readonly ended: Promise<void>;
 }
 
-export const startCursorRun = (deps: CursorRunDeps, prompt: string, maxOutputTokens: number): CursorRun => {
+export const startCursorRun = (deps: CursorRunDeps, prompt: string, limits: Extract<CursorParentToHost, { kind: "send" }>["limits"]): CursorRun => {
   const { agent, tools } = deps;
   const steps = new Map<string, number>();
   const counted = new Set<number>();
@@ -82,7 +81,7 @@ export const startCursorRun = (deps: CursorRunDeps, prompt: string, maxOutputTok
   const modelStep = (modelCallId: string): number | undefined => {
     const known = steps.get(modelCallId);
     if (known !== undefined) return known;
-    if (steps.size >= MAX_MODEL_STEPS) {
+    if (steps.size >= limits.maxSteps) {
       refuse("run_limit_reached");
       return undefined;
     }
@@ -125,7 +124,7 @@ export const startCursorRun = (deps: CursorRunDeps, prompt: string, maxOutputTok
     await Promise.resolve();
     beforeStart.signal.throwIfAborted();
     return agent.send(prompt, {
-      mcpServers: {}, limits: { maxSteps: MAX_MODEL_STEPS, maxOutputTokens }, signal: beforeStart.signal,
+      mcpServers: {}, limits, signal: beforeStart.signal,
       local: { fs: deps.fs, customTools: customTools(tools, calls.execute) },
       onDelta: ({ update }: { readonly update: unknown }) => accept(parseSdkUpdate(update)),
     });

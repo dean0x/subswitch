@@ -2,7 +2,7 @@ import type { CursorAuthFault } from "./cursor-auth.js";
 import { CURSOR_START_RETRY_DELAY_MS } from "./cursor-errors.js";
 import {
   createCursorConnection, type CursorChatOptions, type CursorConnection, type CursorHello, type CursorHostClock,
-  type CursorHostProcess, type CursorLoginStatus, type CursorModelList, type CursorOperationFault, type CursorSignInState,
+  type CursorHostProcess, type CursorLoginStatus, type CursorModelList, type CursorOperationFault, type CursorRunLimits, type CursorSignInState,
 } from "./cursor-host-connection.js";
 import type { CursorFolderFault, CursorHostFolders } from "./cursor-host-folders.js";
 import type { CursorHostRun } from "./cursor-host-run.js";
@@ -22,7 +22,7 @@ export interface CursorHost {
   /** Check before a new turn that the sign-in of the chat is still there. The answer is a fault after a sign-out or a new sign-in. */
   check(chat: number): Answer<void>;
   /** Start a run. Read its events with next(). A chat has one run at a time. */
-  send(chat: number, prompt: string, maxOutputTokens: number): Answer<CursorHostRun>;
+  send(chat: number, prompt: string, limits: CursorRunLimits): Answer<CursorHostRun>;
   answer(chat: number, call: number, result: ToolResult): Answer<void>;
   /** The promise ends when the run is stopped. Its end can come later. */
   cancel(chat: number): Promise<void>;
@@ -117,7 +117,7 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
       const auth = deps.auth();
       return auth.ok ? connection?.check(chat) ?? chatEnded : auth;
     },
-    send: async (chat, prompt, maxOutputTokens) => connection?.send(chat, prompt, maxOutputTokens) ?? chatEnded,
+    send: async (chat, prompt, limits) => connection?.send(chat, prompt, limits) ?? chatEnded,
     answer: async (chat, call, result) => connection?.answer(chat, call, result) ?? chatEnded,
     cancel: async (chat) => connection?.cancel(chat),
     close: async (chat) => connection?.close(chat),

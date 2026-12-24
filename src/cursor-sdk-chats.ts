@@ -130,7 +130,7 @@ export const createCursorChats = (deps: ChatDeps) => {
         agent: chat.agent, tools: chat.tools, fs: chat.fs, cancelLost: deps.cancelLost,
         classify: (fault) => classifySdkFault(sdk, fault),
         emit: (event, body) => write({ ...body, ...headerOf(command), chat: command.chat, event }),
-      }, command.prompt, command.maxOutputTokens);
+      }, command.prompt, command.limits);
       chat.run = { operationId: command.operationId, run };
       await run.ended;
       delete chat.run;

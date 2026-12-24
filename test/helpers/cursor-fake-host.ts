@@ -174,7 +174,7 @@ export const createFakeHost = (options: FakeOptions = {}) => {
   return {
     ...time, host, children, child, muted, released, places: () => places,
     chat: async (): Promise<number> => valueOf(await host.create({ model: MODEL, tools: [READ_TOOL] })),
-    run: async (chat: number) => valueOf(await host.send(chat, "prompt", 1000)),
+    run: async (chat: number) => valueOf(await host.send(chat, "prompt", { maxSteps: 256, maxOutputTokens: 1000 })),
   };
 };
 

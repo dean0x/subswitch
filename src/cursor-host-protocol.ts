@@ -27,7 +27,10 @@ const header = { generation: positiveId, operationId: positiveId };
 const chat = { chat: positiveId };
 // Run events use the operation ID of send, not an ID from the provider.
 const event = { ...chat, event: positiveId.max(CURSOR_CHANNEL_LIMITS.runEvents) };
-const modelStep = positiveId.max(256);
+/** The most model calls of one run. */
+export const CURSOR_RUN_STEPS = 256;
+const modelStep = positiveId.max(CURSOR_RUN_STEPS);
+const runLimits = z.strictObject({ maxSteps: modelStep, maxOutputTokens: positiveId.max(328_000) });
 const toolName = z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/);
 const modelId = z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/);
 const text = (maxBytes: number, minLength = 0) =>
@@ -68,7 +71,7 @@ const parentSchema = z.discriminatedUnion("kind", [
   message("hello", { auth, roots: z.array(absolutePath).min(1).max(8), store: absolutePath }),
   message("create", { ...chat, model: modelSelection, tools: z.array(tool).max(CURSOR_CHANNEL_LIMITS.tools) }),
   message("check", chat),
-  message("send", { ...chat, prompt: text(CURSOR_CHANNEL_LIMITS.promptBytes), maxOutputTokens: positiveId.max(328_000) }),
+  message("send", { ...chat, prompt: text(CURSOR_CHANNEL_LIMITS.promptBytes), limits: runLimits }),
   message("answer", { ...chat, call: positiveId, result }),
   message("cancel", { ...chat, runOperationId: positiveId }),
   message("close", chat),

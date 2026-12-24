@@ -10,6 +10,7 @@ import { MODEL, READ_TOOL } from "../helpers/cursor-host-child.js";
 const MiB = 1024 * 1024;
 const EVENT_BYTES = 256;
 const CHAT = { model: MODEL, tools: [READ_TOOL] };
+const LIMITS = { maxSteps: 256, maxOutputTokens: 1000 };
 const RESULT = { content: [{ type: "text" as const, text: "done" }], isError: false };
 const text = (value: string) => ({ kind: "text_delta", text: value });
 const CANCELLED = { kind: "run_end", outcome: "cancelled", counts: COUNTS };
@@ -132,27 +133,27 @@ it("gives the events of a run in order, then its end, and frees the chat only th
   const fake = createFakeHost();
   const chat = await fake.chat();
   const run = await fake.run(chat);
-  assert.equal(codeOf(await fake.host.send(chat, "x", 1)), "chat_busy");
+  assert.equal(codeOf(await fake.host.send(chat, "x", LIMITS)), "chat_busy");
   const waiting = run.next();
   fake.child().emit(chat, text("a"), { kind: "hidden_usage", bytes: 3 },
     { kind: "tool_call", call: 1, modelStep: 1, name: "read", input: { path: "x" } }, { kind: "usage", modelStep: 1, counts: COUNTS }, { kind: "summary_started" });
   const first = await waiting;
   assert.equal(first.kind === "text_delta" && first.text, "a");
   await settle();
-  assert.equal(codeOf(await fake.host.send(chat, "x", 1)), "chat_busy");
+  assert.equal(codeOf(await fake.host.send(chat, "x", LIMITS)), "chat_busy");
   fake.child().emit(chat, COMPLETED);
   assert.equal((await run.ended).kind, "run_end");
   assert.deepEqual(await read(run), { seen: ["hidden_usage", "tool_call", "usage", "summary_started"], bytes: 0, end: "completed", counts: COUNTS });
   assert.equal((await run.next()).kind, "run_end");
   await fake.run(chat);
-  const { prompt, maxOutputTokens } = fake.child().last("send");
-  assert.deepEqual([prompt, maxOutputTokens], ["prompt", 1000]);
+  const { prompt, limits } = fake.child().last("send");
+  assert.deepEqual([prompt, limits], ["prompt", LIMITS]);
 });
 
 it("gives a refused send as its fault and frees the chat", async () => {
   const fake = createFakeHost({ mute: ["send"] });
   const chat = await fake.chat();
-  const sent = fake.host.send(chat, "x", 1);
+  const sent = fake.host.send(chat, "x", LIMITS);
   await settle();
   fake.child().reply(fake.child().last("send"), { kind: "operation_fault", code: "run_failed" });
   assert.equal(codeOf(await sent), "run_failed");
@@ -206,7 +207,7 @@ it("cancels a run one time, and the chat stays busy until the end of the run", a
   assert.deepEqual([command.runOperationId, cancelled], [fake.child().last("send").operationId, []]);
   fake.child().reply(command, { kind: "ack" });
   await settle();
-  assert.deepEqual([cancelled, codeOf(await fake.host.send(chat, "x", 1))], [["stopped"], "chat_busy"]);
+  assert.deepEqual([cancelled, codeOf(await fake.host.send(chat, "x", LIMITS))], [["stopped"], "chat_busy"]);
   fake.child().emit(chat, CANCELLED);
   assert.deepEqual(await run.ended.then(({ kind, counts }) => ({ kind, counts })), { kind: "run_end", counts: COUNTS });
   await fake.run(chat);
@@ -243,7 +244,7 @@ it("stops a host that answers heartbeats but stalls an operation, and settles ea
   const run = await fake.run(chat);
   const next = track(run.next(), (event) => event.kind === "run_fault" ? event.code : event.kind);
   fake.muted.add("send").add("answer").add("create");
-  const waiters = [track(fake.host.send(other, "x", 1), codeOf)];
+  const waiters = [track(fake.host.send(other, "x", LIMITS), codeOf)];
   // The limit of the send comes first.
   await fake.advance(9_000);
   waiters.push(track(fake.host.answer(chat, 1, RESULT), codeOf), track(fake.host.create(CHAT), codeOf));
@@ -253,7 +254,7 @@ it("stops a host that answers heartbeats but stalls an operation, and settles ea
   fake.child(0).close();
   await fake.advance(60_000);
   assert.deepEqual([fake.child(0).kills(), waiters, next], [1, [["host_stopped"], ["host_stopped"], ["host_stopped"]], ["host_stopped"]]);
-  assert.deepEqual([codeOf(await fake.host.send(chat, "x", 1)), codeOf(await fake.host.answer(chat, 1, RESULT))], ["chat_ended", "chat_ended"]);
+  assert.deepEqual([codeOf(await fake.host.send(chat, "x", LIMITS)), codeOf(await fake.host.answer(chat, 1, RESULT))], ["chat_ended", "chat_ended"]);
   assert.deepEqual([fake.pending(), fake.released], [0, ["/fixture/store/1"]]);
   fake.muted.clear();
   assert.equal(await fake.chat(), 4);
@@ -379,7 +380,7 @@ it("starts a new host at once after a crash, and ends the old chats", async () =
   assert.deepEqual(await read(run), { seen: ["text_delta"], bytes: 6, end: "host_stopped", counts: undefined });
   assert.deepEqual([answered, fake.children.length], [["host_stopped"], 1]);
   const next = await fake.chat();
-  assert.deepEqual([fake.children.length, next, codeOf(await fake.host.send(chat, "x", 1))], [2, 2, "chat_ended"]);
+  assert.deepEqual([fake.children.length, next, codeOf(await fake.host.send(chat, "x", LIMITS))], [2, 2, "chat_ended"]);
   assert.notEqual(fake.child(0).folders.store, fake.child(1).folders.store);
   assert.ok(fake.child(1).last("hello").generation > fake.child(0).last("hello").generation);
   await fake.run(next);
@@ -454,7 +455,7 @@ it("closes a chat after its run stopped, and takes no new run in it", async () =
   const run = await fake.run(chat);
   const closed = track(fake.host.close(chat), () => "closed");
   await settle();
-  assert.deepEqual([fake.child().kinds().at(-1), codeOf(await fake.host.send(chat, "x", 1))], ["cancel", "chat_ended"]);
+  assert.deepEqual([fake.child().kinds().at(-1), codeOf(await fake.host.send(chat, "x", LIMITS))], ["cancel", "chat_ended"]);
   fake.child().reply(fake.child().last("cancel"), { kind: "ack" });
   fake.child().emit(chat, CANCELLED);
   await settle();
@@ -470,7 +471,7 @@ it("stops the host in order, gives the last counts and refuses each later reques
   const stopped = track(Promise.all([fake.host.stop(), fake.host.stop()]), () => "stopped");
   await settle();
   assert.deepEqual([fake.child().kinds().filter((kind) => kind === "shutdown").length, stopped, fake.child().kills()], [1, [], 0]);
-  assert.deepEqual([codeOf(await fake.host.create(CHAT)), codeOf(await fake.host.send(chat, "x", 1)), codeOf(await fake.host.answer(chat, 1, RESULT))],
+  assert.deepEqual([codeOf(await fake.host.create(CHAT)), codeOf(await fake.host.send(chat, "x", LIMITS)), codeOf(await fake.host.answer(chat, 1, RESULT))],
     ["relay_shutting_down", "chat_busy", "relay_shutting_down"]);
   const cancelled = track(fake.host.cancel(chat), () => "stopped");
   await settle();

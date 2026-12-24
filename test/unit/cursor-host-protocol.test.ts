@@ -8,6 +8,7 @@ import {
 import type { Result } from "../../src/result.js";
 
 const header = { generation: 1, operationId: 1 };
+const LIMITS = { maxSteps: 1, maxOutputTokens: 1 };
 const run = { ...header, chat: 2, event: 1 };
 const counts = { input: 9, output: 2, cacheRead: 3, cacheWrite: 1 };
 const paths = { roots: ["/opt/lib/node_modules/subswitch/node_modules"], store: "/state/cursor-sdk/4141/store" };
@@ -24,7 +25,7 @@ const parentMessages = [
   { ...header, kind: "hello", ...paths, auth: { source: "none" } },
   { ...header, kind: "create", chat: 2, model, tools: [{ name: "read", inputSchema: { type: "object" } }] },
   { ...header, kind: "check", chat: 2 },
-  { ...header, kind: "send", chat: 2, prompt: "hello", maxOutputTokens: 232_000 },
+  { ...header, kind: "send", chat: 2, prompt: "hello", limits: { maxSteps: 256, maxOutputTokens: 232_000 } },
   { ...header, kind: "answer", chat: 2, call: 3, result: { content: [{ type: "text", text: "error" }], isError: true } },
   { ...header, kind: "cancel", chat: 2, runOperationId: 1 },
   { ...header, kind: "close", chat: 2 },
@@ -99,7 +100,7 @@ it("rejects an extra key or SDK identifier at all closed levels", () => {
 });
 
 it("rejects a key on a parent command other than hello before encoding", () => {
-  const message = { ...header, kind: "send" as const, chat: 1, prompt: "hello", maxOutputTokens: 1, key: "marker" };
+  const message = { ...header, kind: "send" as const, chat: 1, prompt: "hello", limits: LIMITS, key: "marker" };
   assertRefused(cursorParentToHost.encode(message), "invalid_message");
 });
 
@@ -170,7 +171,7 @@ it("bounds arrays of tool definitions and account models", () => {
 });
 
 it("bounds a prompt by UTF-8 bytes and rejects a complete encoded line over 8 MiB", () => {
-  const prompt = { ...header, kind: "send" as const, chat: 1, maxOutputTokens: 1 };
+  const prompt = { ...header, kind: "send" as const, chat: 1, limits: LIMITS };
   assert.ok(cursorParentToHost.encode({ ...prompt, prompt: "é".repeat(2 * MiB) }).ok);
   assertRefused(cursorParentToHost.encode({ ...prompt, prompt: "é".repeat(2 * MiB) + "a" }), "invalid_message");
   assertRefused(cursorParentToHost.encode({ ...prompt, prompt: "\0".repeat(2 * MiB) }), "line_too_large");
@@ -191,8 +192,8 @@ it("counts the exact line size before it builds any JSON", (t) => {
   assert.equal(largest.value.length, 8 * MiB + 1);
   const tooLarge = [
     create(pad + 1),
-    { ...header, kind: "send", chat: 1, maxOutputTokens: 1, prompt: "\0".repeat(2 * MiB) },
-    { ...header, kind: "send", chat: 1, maxOutputTokens: 1, prompt: "a".repeat(9 * MiB) },
+    { ...header, kind: "send", chat: 1, limits: LIMITS, prompt: "\0".repeat(2 * MiB) },
+    { ...header, kind: "send", chat: 1, limits: LIMITS, prompt: "a".repeat(9 * MiB) },
   ] satisfies CursorParentToHost[];
   const stringify = t.mock.method(JSON, "stringify");
   const results = tooLarge.map(message => cursorParentToHost.encode(message));

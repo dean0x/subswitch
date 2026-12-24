@@ -46,7 +46,7 @@ const valueOf = <T>(result: Result<T, CursorHostFault>): T => {
   return result.value;
 };
 const play = async (host: ReturnType<typeof startClient>["host"], chat: number, ...steps: readonly (readonly [string, ...unknown[]])[]) =>
-  valueOf(await host.send(chat, JSON.stringify(steps), 1000));
+  valueOf(await host.send(chat, JSON.stringify(steps), { maxSteps: 256, maxOutputTokens: 1000 }));
 const read = async (run: CursorHostRun) => {
   let text = "";
   for (let i = 0; i < 100; i++) {

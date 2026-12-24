@@ -2,7 +2,7 @@ import type { AcpConversationDeps, AcpSession } from "./acp-conversation.js";
 import type { McpTool, McpToolResult } from "./acp-rpc.js";
 import type { CursorHost, CursorHostFault } from "./cursor-host.js";
 import type { CursorChatOptions, CursorHostClock } from "./cursor-host-connection.js";
-import { CURSOR_CHANNEL_LIMITS, type CursorJsonObject } from "./cursor-host-protocol.js";
+import { CURSOR_CHANNEL_LIMITS, CURSOR_RUN_STEPS, type CursorJsonObject } from "./cursor-host-protocol.js";
 import type { CursorHostEvent, CursorHostRun, CursorHostRunEnd } from "./cursor-host-run.js";
 import { CURSOR_CALL_LIMITS, createCursorSessionCalls, toolInputBytes, type CursorSessionCalls } from "./cursor-session-calls.js";
 import { createCursorSessionUsage } from "./cursor-session-usage.js";
@@ -157,7 +157,7 @@ export const startCursorSession = async (
   };
   const play = async (run: ActiveRun, text: string): Promise<PromptResult> => {
     try {
-      const sent = await host.send(chat, text, CURSOR_SESSION_LIMITS.runOutputTokens);
+      const sent = await host.send(chat, text, { maxSteps: CURSOR_RUN_STEPS, maxOutputTokens: CURSOR_SESSION_LIMITS.runOutputTokens });
       // The channel takes 4 MiB of text, and its JSON form must fit in one line. It never shortens a prompt.
       if (!sent.ok) return err(run.failure ?? (sent.error === "message_refused" ? "prompt_too_large" : toError(sent.error)));
       const end = await readRun(run, sent.value);

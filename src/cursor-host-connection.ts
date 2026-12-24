@@ -36,6 +36,7 @@ type Command<K extends CursorParentToHost["kind"]> = Extract<CursorParentToHost,
 type Body<M> = M extends unknown ? Omit<M, "generation" | "operationId"> : never;
 export type CursorHello = Pick<Command<"hello">, "auth" | "roots" | "store">;
 export type CursorChatOptions = Pick<Command<"create">, "model" | "tools">;
+export type CursorRunLimits = Command<"send">["limits"];
 export type CursorSignInState = Message<"sign_in_state">["state"];
 export type CursorModelList = Message<"model_list">["models"];
 export type CursorLoginStatus = Message<"login_end">["status"];
@@ -190,7 +191,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     return run.cancelled;
   };
 
-  const send = (chat: number, prompt: string, maxOutputTokens: number): Answer<CursorHostRun> => new Promise((resolve) => {
+  const send = (chat: number, prompt: string, limits: CursorRunLimits): Answer<CursorHostRun> => new Promise((resolve) => {
     const state = chats.get(chat);
     if (state === undefined) return resolve(err("chat_ended"));
     if (state.run !== undefined) return resolve(err("chat_busy"));
@@ -202,7 +203,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
       operations.delete(operationId);
       state.run = undefined;
     };
-    const posted = post({ kind: "send", chat, prompt, maxOutputTokens }, {
+    const posted = post({ kind: "send", chat, prompt, limits }, {
       accept(message) {
         const { kind, operationId } = message;
         if (started) {

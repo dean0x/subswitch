@@ -23,7 +23,7 @@ interface SendOptions {
 }
 
 /** A run of the SDK in this process. The test controls each step. */
-const setup = async (sdk: { readonly cancel?: () => Promise<void>; readonly send?: () => Promise<unknown>; readonly lastMessage?: object } = {}) => {
+const setup = async (sdk: { readonly maxSteps?: number; readonly cancel?: () => Promise<void>; readonly send?: () => Promise<unknown>; readonly lastMessage?: object } = {}) => {
   const events: CursorRunEvent[] = [];
   let options: SendOptions | undefined;
   let finish = (_result: unknown): void => {};
@@ -47,7 +47,7 @@ const setup = async (sdk: { readonly cancel?: () => Promise<void>; readonly send
   const run = startCursorRun({
     agent, tools: [READ_TOOL], fs: {}, classify: () => "run_failed",
     emit: (_event, body) => { events.push(body); return true; }, cancelLost: () => { lost++; },
-  }, "prompt", 1000);
+  }, "prompt", { maxSteps: sdk.maxSteps ?? 256, maxOutputTokens: 1000 });
   await settle();
   const update = (value: unknown): void => options?.onDelta({ update: value });
   const execute = (toolCallId = SDK_CALL, context: object = {}) =>
@@ -186,6 +186,15 @@ it("bounds a send that never gives a run", async () => {
   assert.deepEqual(last(), { kind: "run_fault", code: "network_error" });
   await tick(5_000);
   assert.equal(lost(), 1);
+});
+
+it("gives the SDK a lower step limit of the caller, and stops a run that passes it", async () => {
+  const { events, update, last, options } = await setup({ maxSteps: 2 });
+  assert.deepEqual(options()?.limits, { maxSteps: 2, maxOutputTokens: 1000 });
+  for (const step of ["m1", "m2", "m3"]) update(modelCallCompleted(step));
+  await settle();
+  assert.deepEqual(last(), { kind: "run_fault", code: "run_limit_reached", counts: CHANNEL_COUNTS });
+  assert.equal(events.length, 3);
 });
 
 it("stops a run at 256 model steps and at 256 tool calls", async () => {

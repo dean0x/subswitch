@@ -63,7 +63,7 @@ it("gives prompt_too_large when the JSON form does not fit in one line of the ch
 it("sends the same output limit for each run, whatever the cap of the config", async () => {
   const rig = await sessionRig();
   await rig.run();
-  assert.equal(rig.child().last("send").maxOutputTokens, 328_000);
+  assert.deepEqual(rig.child().last("send").limits, { maxSteps: 256, maxOutputTokens: 328_000 });
 });
 
 it("sends a result of 1 MiB and ends the run at one more byte", async () => {

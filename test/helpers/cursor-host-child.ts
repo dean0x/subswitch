@@ -146,7 +146,7 @@ export const startHost = (t: Pick<TestContext, "after"> | undefined, install: Fa
     },
     /** Start a run of the fake SDK with a list of steps. */
     run: (chat: number, ...steps: readonly (readonly [string, ...unknown[]])[]): number =>
-      send({ kind: "send", chat, prompt: JSON.stringify(steps), maxOutputTokens: 1000 }),
+      send({ kind: "send", chat, prompt: JSON.stringify(steps), limits: { maxSteps: 256, maxOutputTokens: 1000 } }),
     end: (run: number) => wait(run, "run_end", "run_fault"),
     text: (run: number): string => messages.flatMap((message) =>
       message.kind === "text_delta" && message.operationId === run ? [message.text] : []).join(""),
