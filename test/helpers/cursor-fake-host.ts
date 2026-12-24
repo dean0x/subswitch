@@ -5,7 +5,8 @@ import { createCursorHost, type CursorHostDeps, type CursorHostFault } from "../
 import type { CursorHostClock } from "../../src/cursor-host-connection.js";
 import type { CursorHostFolders } from "../../src/cursor-host-folders.js";
 import { cursorHostToParent, cursorParentToHost, type CursorHostToParent, type CursorParentToHost } from "../../src/cursor-host-protocol.js";
-import { ok, type Result } from "../../src/result.js";
+import { err, ok, type Result } from "../../src/result.js";
+import type { CursorSdkDeps } from "../../src/server.js";
 import { MODEL, READ_TOOL } from "./cursor-host-child.js";
 
 export const FIXTURE_KEY = randomBytes(16).toString("hex");
@@ -170,6 +171,12 @@ export const createFakeHost = (options: FakeOptions = {}) => {
     run: async (chat: number) => valueOf(await host.send(chat, "prompt", 1000)),
   };
 };
+
+/** The provider deps of a relay with this host. A relay makes one host client, at its first start. */
+export const fakeCursorDeps = ({ host, clock }: Pick<ReturnType<typeof createFakeHost>, "host" | "clock">, stateDir = "/unused-fixture"): CursorSdkDeps =>
+  ({ createHost: () => host, stateDir, clock });
+/** The provider deps of a relay that finds no SDK. */
+export const missingCursorSdkDeps = (): CursorSdkDeps => fakeCursorDeps(createFakeHost({ prepare: async () => err("sdk_missing") }));
 
 export const valueOf = <T>(result: Result<T, CursorHostFault>): T => {
   if (!result.ok) throw new Error(`The host client gave ${result.error}`);

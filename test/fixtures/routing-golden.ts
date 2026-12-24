@@ -1,4 +1,4 @@
-// Base capture from d65b686. Keep these literals independent of the source.
+// Base capture from d65b686. The Cursor streams and the restart input are captures of the SDK route. Keep these literals independent of the source.
 export const routingGolden = {
   banner: `subswitch ready — http://127.0.0.1:<port>
   cursor  4 models  → Cursor CLI
@@ -211,7 +211,7 @@ transfer-encoding: chunked
 x-subswitch-synthesized: 1
 
 event: message_start
-data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":83,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -223,7 +223,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":17,"output_tokens":11,"cache_read_input_tokens":23,"cache_creation_input_tokens":7}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":58,"output_tokens":11}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -240,7 +240,7 @@ transfer-encoding: chunked
 x-subswitch-synthesized: 1
 
 event: message_start
-data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":86,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_<id>","name":"alpha","input":{}}}
@@ -252,7 +252,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":4}}
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":86,"output_tokens":4}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -260,8 +260,9 @@ data: {"type":"message_stop"}
 `,
 
   cursorRestart: `The following JSON lines contain the conversation history in order.
+{"role":"system","type":"text","text":"Respond with fixture data."}
 {"role":"user","type":"text","text":"find"}
 {"role":"assistant","type":"tool_use","id":"toolu_<id>","name":"ToolSearch","input":{"name":"ToolSearch"}}
-{"role":"user","type":"tool_result","tool_use_id":"toolu_<id>","content":[{"type":"text","text":"Tool found: WebFetch"}]}
+{"role":"user","type":"tool_result","tool_use_id":"toolu_<id>","is_error":false,"content":[{"type":"text","text":"Tool found: WebFetch"}]}
 {"role":"system","type":"text","text":"after search"}`,
 } as const;

@@ -9,10 +9,9 @@ import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
 import { readExecLog } from "../helpers/cli-child.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { startRelayChild } from "../helpers/relay-child.js";
-import { buildTestDeps, missingCursorBinaryDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+import { missingCursorSdkDeps } from "../helpers/cursor-fake-host.js";
+import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
-
-const missingCursorBinary = { providerDeps: { cursor: missingCursorBinaryDeps } };
 
 const post = (url: string, path: string, model: string) => fetch(`${url}${path}`, {
   method: "POST",
@@ -76,18 +75,18 @@ it("does not let an alias send a Cursor request to a different provider", async 
   assert.deepEqual(relay.refusedStoreCalls, []);
 });
 
-it("refuses Cursor but forwards Claude requests when the Cursor binary is absent (TP-20, TP-93)", async (t) => {
+it("refuses Cursor but forwards Claude requests when the Cursor SDK is absent (TP-20, TP-93)", async (t) => {
   const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
   t.after(() => upstream.close());
-  const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: {} } }, missingCursorBinary);
+  const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: {} } },
+    { providerDeps: { cursor: missingCursorSdkDeps() } });
   t.after(() => relay.close());
 
   const response = await post(relay.url, "/v1/messages", "cursor:composer-2.5");
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("x-should-retry"), "false");
   assert.deepEqual(await response.json(), {
-    type: "error", error: { type: "api_error",
-      message: "Subswitch could not find a usable Cursor CLI binary. Subswitch tries the start again on the next valid request after 30 seconds." },
+    type: "error", error: { type: "api_error", message: CURSOR_SESSION_ERRORS.sdk_missing.text },
   });
   assert.equal(upstream.requests.length, 0);
 
@@ -100,10 +99,7 @@ it("refuses Cursor but forwards Claude requests when the Cursor binary is absent
 
 for (const active of [false, true]) {
   it(`reports Cursor health without a host or probe when ${active ? "opted in" : "not opted in"}`, async (t) => {
-    const relay = await startSubswitch(
-      active ? { providers: { cursor: { binaryPath: "/fixture/bin/agent" } } } : {},
-      active ? missingCursorBinary : {},
-    );
+    const relay = await startSubswitch(active ? { providers: { cursor: {} } } : {});
     t.after(() => relay.close());
 
     const response = await fetch(`${relay.url}/__subswitch/health`, { signal: AbortSignal.timeout(5000) });

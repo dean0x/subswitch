@@ -5,7 +5,7 @@ import * as catalog from "../../src/cursor-models.js";
 import { CURSOR_POOL_MODEL_IDS, isCursorModelId } from "../../src/cursor-models.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
 import { emptyAliases } from "../helpers/provider-aliases.js";
-import { missingCursorBinaryDeps } from "../helpers/server-deps.js";
+import { missingCursorSdkDeps } from "../helpers/cursor-fake-host.js";
 import { startFakeUpstream, startSubswitch } from "../integration/fake-upstreams.js";
 
 const BASE_POOL_IDS = [
@@ -44,7 +44,7 @@ it("sends an unqualified Cursor version ID unchanged to Anthropic", async (t) =>
   const upstream = await startFakeUpstream((_req, res) => res.end("upstream"));
   t.after(() => upstream.close());
   const relay = await startSubswitch({ anthropic: { baseUrl: upstream.url }, providers: { cursor: {} } },
-    { providerDeps: { cursor: missingCursorBinaryDeps } });
+    { providerDeps: { cursor: missingCursorSdkDeps() } });
   t.after(() => relay.close());
   const body = JSON.stringify({ model: "composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "ready" }] });
   const response = await fetch(`${relay.url}/v1/messages`, { method: "POST", body,
@@ -74,7 +74,7 @@ for (const { label, model, path, windowBytes, text, retry } of [
     t.after(() => upstream.close());
     const relay = await startSubswitch({
       anthropic: { baseUrl: upstream.url }, providers: { cursor: {} }, limits: { maxBufferedBodyBytes: windowBytes },
-    }, { providerDeps: { cursor: missingCursorBinaryDeps } });
+    }, { providerDeps: { cursor: missingCursorSdkDeps() } });
     t.after(() => relay.close());
 
     const response = await fetch(`${relay.url}${path}`, {

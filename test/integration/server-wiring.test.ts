@@ -19,15 +19,18 @@ import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
 import { GEMINI_TIERS } from "../../src/gemini-models.js";
 import { object } from "../../src/plain-object.js";
-import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
-import { err, ok } from "../../src/result.js";
-import { homedir, tmpdir } from "node:os";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { relayFolder } from "../../src/relay-record.js";
-import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
+import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
+import { textDelta } from "../fixtures/cursor-sdk-events.js";
+import { cleanUp } from "../helpers/clean-up.js";
+import { installCursorHost } from "../helpers/cursor-fake-sdk.js";
+import { writeSignIn } from "../helpers/cursor-host-child.js";
+import { issue, realHostFixture, request, script } from "../helpers/cursor-leg-fixture.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 import { runDoctor } from "../../src/doctor.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { createKimiNativeStore } from "../../src/kimi-native-store.js";
@@ -235,56 +238,39 @@ it("reports agy opt-in and tier models in health and models JSON without provide
 });
 
 it("TP-125: a configured Cursor sweeps its port once, at the first valid request", async t => {
-  const stateDir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-cursor-sweep-")));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const entryPath = join(stateDir, "cursor-mcp.js");
-  await writeFile(entryPath, "// Fake Cursor MCP entry.");
-  const calls: string[] = [];
-  const proxy = await startSubswitch({ providers: { cursor: {} } }, { providerDeps: { cursor: {
-    prepare: async port => {
-      calls.push(`prepare ${port}`);
-      return ok({ stateDir, entryPath, runnerFor: () => ({ start: form => { calls.push(form.kind); return err("binary_missing"); } }) });
-    },
-    prepareWorkspaces: (root, port, options) => {
-      calls.push(`sweep ${port}`);
-      return prepareCursorWorkspaces(root, port, options);
-    },
-  } } });
-  t.after(proxy.close);
-  const port = new URL(proxy.url).port;
-  const stale = join(stateDir, "cursor", port, "00000000-0000-4000-8000-000000000099");
-  await mkdir(stale, { recursive: true, mode: 0o700 });
-  assert.deepEqual(calls, []);
+  const install = installCursorHost();
+  cleanUp(t, () => install.remove());
+  const relay = await realHostFixture(t, install);
+  const storesOf = (port: number) => join(relay.stateDir, "cursor-sdk", String(port), "store");
+  const stale = "00000000-0000-4000-8000-000000000099";
+  for (const port of [relay.port, relay.port + 1]) await mkdir(join(storesOf(port), stale), { recursive: true, mode: 0o700 });
+  const body = { ...request(script(["update", textDelta("ready")])), model: "cursor:grok" };
 
-  for (const _ of [1, 2]) {
-    const reply = await sendModel(proxy.url, "cursor:grok");
-    assert.equal(reply.status, 503);
-    assert.match(await reply.text(), /Cursor CLI could not complete its MCP checks/);
-    await assert.rejects(stat(stale), { code: "ENOENT" });
-  }
-  assert.deepEqual(calls, [`prepare ${port}`, `sweep ${port}`, "mcp-list", "mcp-list"]);
+  assert.equal((await relay.post({ ...body, max_tokens: 0 })).status, 400);
+  assert.equal((await relay.post(body, "/v1/messages/count_tokens")).status, 200);
+  assert.deepEqual([await readdir(storesOf(relay.port)), relay.children.length], [[stale], 0]);
+  assert.equal((await relay.post(body)).status, 200);
+  const live = await readdir(storesOf(relay.port));
+  assert.deepEqual([live.length, live.includes(stale), relay.children.length], [1, false, 1]);
+  await mkdir(join(storesOf(relay.port), stale), { mode: 0o700 });
+  assert.equal((await relay.post(body)).status, 200);
+  assert.deepEqual([(await readdir(storesOf(relay.port))).length, relay.children.length], [2, 1]);
+  assert.deepEqual(await readdir(storesOf(relay.port + 1)), [stale]);
 });
 
-it("TP-129: unverified auto Cursor sign-in stops locally even with a fallback row", async t => {
-  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
-  t.after(origin.close);
-  const home = await mkdtemp(join(await realpath(tmpdir()), "subswitch-cursor-sign-in-"));
-  const entryPath = join(home, "cursor-mcp.js");
-  await writeFile(entryPath, "// Fake Cursor MCP entry.");
-  const binaryPath = await writeFakeCursorAgent(home, { status: { stdout: "Unknown status\n" } });
-  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url },
-    authFallbacks: { "cursor:grok": { claudeModel: "opus" } } }, { providerDeps: { cursor: { prepare: async port => {
-    const ready = await liveCursorDeps({ binaryPath, port }, { HOME: home, XDG_CACHE_HOME: join(home, "cache") }, home);
-    return ready.ok ? ok({ ...ready.value, entryPath, runnerFor: () => ready.value.runner }) : ready;
-  } } } });
-  t.after(async () => { await proxy.close(); await rm(home, { recursive: true, force: true }); });
-  const response = await sendModel(proxy.url, "cursor:grok");
-  assert.equal(response.status, 503);
-  assert.match(await response.text(), /Subswitch could not verify the Cursor sign-in/);
-  const trace = await readFile(join(home, "trace.jsonl"), "utf8");
-  assert.match(trace, /"kind":"status"/);
-  assert.doesNotMatch(trace, /"kind":"-p"/);
-  assert.equal(origin.requests.length, 0);
+it("TP-129: an unsafe Cursor sign-in of an auto route stops locally even with a fallback row", async t => {
+  const install = installCursorHost();
+  cleanUp(t, () => install.remove());
+  const relay = await realHostFixture(t, install, {
+    cursor: null, signedOut: true, authFallbacks: { "cursor:grok": { claudeModel: "opus" } },
+    prepare: async home => writeSignIn(join(home, "cache/subswitch/cursor-sdk/home"), {}, 0o644),
+  });
+  const { status, type, text } = CURSOR_SESSION_ERRORS.auth_file_unsafe;
+  await issue(await relay.post({ ...request(script(["update", textDelta("late")])), model: "cursor:grok" }), status, type, text);
+  // The host checks the stored sign-in, so it starts. It makes no chat.
+  assert.equal(relay.children.length, 1);
+  await assert.rejects(relay.records("create"), { code: "ENOENT" });
+  assert.equal(relay.upstream.requests.length, 0);
 });
 
 it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {

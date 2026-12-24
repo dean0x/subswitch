@@ -80,10 +80,6 @@ export const refusingProviderDeps = (refused: string[]) => ({
   ollama: refusingOllamaDeps(refused),
 } satisfies ProviderDepsById);
 
-export const missingCursorBinaryDeps = {
-  prepare: async () => err("binary_missing"),
-} satisfies ProviderDepsById["cursor"];
-
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 
 /** Use the refusing fakes unless the test supplies its own deps. */

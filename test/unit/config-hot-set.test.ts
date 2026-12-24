@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { buildTestDeps, missingCursorBinaryDeps } from "../helpers/server-deps.js";
+import { missingCursorSdkDeps } from "../helpers/cursor-fake-host.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 
 function parsed(input: object) {
   const result = loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify(input) });
@@ -165,7 +166,7 @@ it("rejects a hot alias that conflicts with a restart-only route", () => {
 
 it("keeps the restart settings after the first Cursor start attempt", async t => {
   const { deps, reload, lines } = fixture({ providers: { cursor: { allowPaidModels: false, maxConcurrentRuns: 1 } } }, 22001,
-    { providerDeps: { cursor: missingCursorBinaryDeps } });
+    { providerDeps: { cursor: missingCursorSdkDeps() } });
   t.after(deps.shutdownProviders);
   assert.ok(deps.recordBoundPort);
   deps.recordBoundPort(22001);
@@ -182,7 +183,7 @@ it("keeps the restart settings after the first Cursor start attempt", async t =>
   const body = { model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture" }] };
   await deps.providers.cursor.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, "composer-2.5");
   assert.equal(res.statusCode, 503);
-  const startup = "level=warn event=cursor_binary_missing";
+  const startup = "level=warn event=cursor_sdk_missing";
   assert.deepEqual(lines, [startup]);
 
   const auto = reload({ hints: { notEnabled: "Ask about {id}." } });

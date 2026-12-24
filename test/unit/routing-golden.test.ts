@@ -9,7 +9,6 @@ import { aliasesByProvider, loadConfig } from "../../src/config.js";
 import { runDoctor } from "../../src/doctor.js";
 import { MODEL_REGISTRY, buildRoutingTable, resolveModel } from "../../src/models.js";
 import { err, ok } from "../../src/result.js";
-import { assistant, init, mcp, result, tool } from "../fixtures/cursor-events.js";
 import { routingGolden } from "../fixtures/routing-golden.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 import { fakeAgy } from "../helpers/agy-fake-acp.js";
@@ -17,7 +16,9 @@ import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, runCliChild } from "../helpers/cli-child.js";
 import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
-import { fixture as cursorRelay, messageOf, request, success, user } from "../helpers/cursor-cli-leg-fixture.js";
+import { settle } from "../helpers/cursor-fake-host.js";
+import { END, fixture as cursorRelay, request, say, user } from "../helpers/cursor-leg-fixture.js";
+import { count, toolCall } from "../helpers/cursor-session-rig.js";
 import { mask, pin, wire } from "../helpers/golden.js";
 import { noOllama } from "../helpers/ollama-doctor.js";
 import { cli, launch, until } from "../helpers/relay-handover-process.js";
@@ -169,41 +170,44 @@ test("pins the successful doctor rows with simulated CLIs", async (t) => {
 });
 
 test("pins Cursor and agy route refusals", async (t) => {
-  const cursor = await cursorRelay(t, {});
+  const cursor = await cursorRelay(t);
   pinRouting("cursorPaid", await wire(await cursor.post({ ...request("refused"), model: "cursor:claude-opus-5-5-high" })));
   pinRouting("cursorBadId", await wire(await cursor.post({ ...request("refused"), model: "cursor:unknown" })));
   const agy = await agyRelayFixture(t, {}, { initial: false });
   pinRouting("agyOff", await wire(await agy.post(agyRequest("refused", false))));
   agy.reload({});
   pinRouting("agyBadId", await wire(await agy.post({ ...agyRequest("refused", false), model: "agy:unknown" })));
-  assert.deepEqual(cursor.forms, []);
+  assert.equal(cursor.hosts.length, 0);
   assert.equal(agy.starts, 0);
 });
 
-const runCall = (name: string) => ({ events: [init, tool("mcpToolCall", name, mcp(name, { name }))], hold: true });
-const cursorMessage = (value: string) => mask(value, /(?<="id":"msg_cursor_)[0-9a-f]{32}(?=")/, "<id>", "message id");
+const cursorMessage = (value: string) => mask(value, /(?<="id":"msg_cursor_)[0-9a-f-]{36}(?=")/, "<id>", "message id");
 
 test("pins Cursor text and tool event streams", async (t) => {
-  const relay = await cursorRelay(t, { runs: { sample: { events: [init, assistant("sample reply"), result] }, read: runCall("alpha") } });
-  pinRouting("cursorTextSse", cursorMessage(await wire(await relay.post({ ...request("sample"), stream: true }))));
-  const call = cursorMessage(await wire(await relay.post({ ...request("read"), stream: true })));
+  const relay = await cursorRelay(t);
+  // The input of the host includes both cache counts.
+  const text = await relay.run({ ...request("sample"), stream: true }, say("sample reply"), count(1, 47, 11, 23, 7), END);
+  pinRouting("cursorTextSse", cursorMessage(await wire(text)));
+  const { reply } = await relay.start({ ...request("read"), stream: true }, toolCall(1, 1, { name: "alpha" }, "alpha"));
+  await relay.fake.advance(150);
+  await settle();
+  const call = cursorMessage(await wire(await reply));
   pinRouting("cursorToolSse", mask(call, /(?<="id":"toolu_)[0-9a-f]{32}(?=")/, "<id>", "tool id"));
 });
 
 test("pins the full Cursor restart input after a tool search", async (t) => {
-  const restart = '{"role":"system","type":"text","text":"after search"}';
-  const relay = await cursorRelay(t, { runs: { find: runCall("ToolSearch"), [restart]: success("continued") } });
+  const relay = await cursorRelay(t);
   const first = { ...request("find"), tools: CLIENT_TOOLS };
-  const call = await messageOf(await relay.post(first));
+  const { message: call } = await relay.hold(first, toolCall(1, 1, { name: "ToolSearch" }, "ToolSearch"));
   const id = call.content[0]?.id;
   assert.match(id ?? "", /^toolu_[0-9a-f]{32}$/);
   assert.ok(id);
-  const continued = await relay.post({ ...first, tools: FOUND_TOOLS, messages: [...first.messages,
-    { role: "assistant", content: call.content }, user([searchResult(id, "WebFetch")]), { role: "system", content: "after search" }] });
+  const continued = await relay.run({ ...first, tools: FOUND_TOOLS, messages: [...first.messages,
+    { role: "assistant", content: call.content }, user([searchResult(id, "WebFetch")]), { role: "system", content: "after search" }] },
+  say("continued"), END);
   assert.equal(continued.status, 200);
   await continued.text();
-  const runs = (await relay.trace()).filter(({ kind }) => kind === "-p");
-  assert.equal(runs.length, 2);
-  const input = runs[1]?.stdin ?? "";
+  assert.equal(relay.count("send"), 2);
+  const input = relay.prompts()[1] ?? "";
   pinRouting("cursorRestart", mask(input, new RegExp(`(?<=toolu_)${id.slice("toolu_".length)}`, "g"), "<id>", "search tool id"));
 });

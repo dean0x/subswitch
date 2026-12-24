@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { loadConfig } from "../../src/config.js";
-import { err } from "../../src/result.js";
+import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
 import { closeProviders, createProxyServer, listenServer } from "../../src/server.js";
+import { missingCursorSdkDeps } from "../helpers/cursor-fake-host.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
@@ -57,12 +58,13 @@ it("uses the current Cursor choice for complete and over-window requests", async
   const removed = load(false);
   assert.equal(start.ok, true);
   assert.equal(removed.ok, true);
-  const ports: number[] = [];
+  const missing = missingCursorSdkDeps();
+  const scopes: (number | string)[] = [];
   const events: string[] = [];
   const built = buildTestDeps(start.value.config, { log: (_level, event) => events.push(event) }, {
-    providerDeps: { cursor: { prepare: async (port) => {
-      ports.push(port);
-      return err("binary_missing");
+    providerDeps: { cursor: { ...missing, createHost: (options) => {
+      scopes.push(options.scope);
+      return missing.createHost(options);
     } } },
   });
   assert.equal(built.ok, true);
@@ -104,14 +106,13 @@ it("uses the current Cursor choice for complete and over-window requests", async
   assert.equal(back.ok, true);
   current = back.value;
   await count();
-  assert.deepEqual(ports, []);
+  assert.deepEqual(scopes, []);
   const firstTurn = await send("/v1/messages");
   assert.equal(firstTurn.status, 503);
   assert.deepEqual(await firstTurn.json(), { type: "error", error: {
-    type: "api_error",
-    message: "Subswitch could not find a usable Cursor CLI binary. Subswitch tries the start again on the next valid request after 30 seconds.",
+    type: "api_error", message: CURSOR_SESSION_ERRORS.sdk_missing.text,
   } });
-  assert.deepEqual(ports, [address.port]);
+  assert.deepEqual(scopes, [address.port]);
   assert.ok(!events.includes("config_restart_required"));
 });
 
