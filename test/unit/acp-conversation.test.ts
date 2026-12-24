@@ -342,6 +342,15 @@ it("ignores the calls of another tool when a failed update gives its tool", asyn
   assert.deepEqual(reply.errors, []);
 });
 
+it("stops on a failed update after the client cancels", async () => {
+  const h = rig(unstartedPolicy);
+  const { reply, peer: p } = await begin(h);
+  reply.abort.abort();
+  assert.deepEqual(p.operations, ["cancel"]);
+  failedReport(p, "unstarted");
+  assert.deepEqual([h.reports, h.sources], [["builtin_tool_blocked"], ["failed_call_state"]]);
+});
+
 it("limits the failed updates of a message", async () => {
   const h = rig(unstartedPolicy);
   const { reply, peer: p } = await begin(h);
