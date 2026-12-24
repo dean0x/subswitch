@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import {
-  CursorUsageRecorder, cursorUsageRecordSchema, estimateCursorUsage, sumCursorUsage,
+  CursorUsageRecorder, cursorUsageRecordSchema, estimateCursorUsage, sumCursorUsage, toCursorUsage,
 } from "../../src/cursor-usage.js";
 
 const NOW = Date.parse("2026-11-29T23:59:59.999-03:00");
@@ -158,4 +158,15 @@ it("adds workspace bytes and the harness cost only for a new chat", () => {
     newChat: { agentsBytes: 5, toolFileBytes: 2 } }), {
     inputTokens: 8005, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0,
   });
+});
+
+it("maps each engine sample to a source and an outcome of the usage file", () => {
+  const sample = { model: "composer-2.5", inputTokens: 71, outputTokens: 17, cacheReadTokens: 81, cacheWriteTokens: 7, source: "acp" } as const;
+  for (const [outcome, expectedOutcome] of [
+    ["end_turn", "end_turn"], ["max_tokens", "max_tokens"], ["cancelled", "stopped"], ["refusal", "error"], ["error", "error"],
+  ] as const) {
+    assert.deepEqual(toCursorUsage({ ...sample, outcome }), { ...result, outcome: expectedOutcome });
+  }
+  assert.deepEqual(toCursorUsage({ model: "composer-2.5", inputTokens: 3, outputTokens: 0, source: "estimate", outcome: "end_turn" }),
+    { ...result, inputTokens: 3, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, source: "estimate" });
 });

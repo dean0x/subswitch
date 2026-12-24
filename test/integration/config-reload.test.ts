@@ -22,11 +22,15 @@ import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { textTurn } from "../fixtures/together/streams.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 import { err, ok } from "../../src/result.js";
+import { cursorModelLookups } from "../../src/cursor-models.js";
+import type { CursorSdkDeps } from "../../src/server.js";
 import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { CursorRegistry } from "../../src/cursor-registry.js";
 import type { CursorArgv, CursorRunner } from "../../src/cursor-runner.js";
 import { assistant, CHAT_ID, init, result } from "../fixtures/cursor-events.js";
 import { signedInProcess } from "../helpers/cursor-fake-agent.js";
+import { createFakeHost, settle } from "../helpers/cursor-fake-host.js";
+import { say, until } from "../helpers/cursor-leg-fixture.js";
 import keys from "../fixtures/zai/keys.json" with { type: "json" };
 
 const healthPath = "/__subswitch/health";
@@ -756,7 +760,8 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
   readonly firstRun?: () => Readable;
   readonly firstMissing?: boolean;
   readonly window?: number;
-  readonly run?: (form: Extract<CursorArgv, { kind: "run" }>) => ReturnType<CursorRunner["start"]>;
+  /** Drive the SDK route in place of the CLI. */
+  readonly sdk?: CursorSdkDeps;
 } = {}) {
   const files = await configFiles(t);
   const entryPath = join(files.root, "entry.js");
@@ -770,7 +775,6 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
     if (form.kind === "status") return ok(signedInProcess());
     if (form.kind !== "run") return cursorProcess(Readable.from([]));
     calls.runs.push(form);
-    if (options.run !== undefined) return options.run(form);
     return cursorProcess(calls.runs.length === 1 && options.firstRun !== undefined ? options.firstRun() : cursorReply("Full fixture reply."),
       () => { calls.stops++; });
   } };
@@ -778,7 +782,7 @@ async function cursorRig(t: TestContext, initial?: Record<string, unknown>, opti
   const write = (cursor?: Record<string, unknown>) => files.write({ limits: { maxBufferedBodyBytes: options.window },
     hints: { notEnabled: offHint }, providers: { cursor } });
   await write(initial);
-  const relay = await watched(t, files.source, { providerDeps: { cursor: {
+  const relay = await watched(t, files.source, { providerDeps: { cursor: options.sdk ?? {
     now: () => now,
     onStart: port => calls.starts.push(port), onClose: () => { calls.closes++; },
     prepare: async () => {
@@ -949,29 +953,41 @@ for (const cursor of [{ allowPaidModels: false }, undefined]) {
 
 test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
   const captured = barrier();
-  const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 }, {
-    run: () => cursorProcess(Readable.from(frames(init, assistant(chunkA), assistant(chunkB), assistant("c".repeat(200)), result))),
-  });
+  const fake = createFakeHost();
+  const stateDir = await mkdtemp(join(tmpdir(), "reload-cursor-"));
+  cleanUp(t, () => rm(stateDir, { recursive: true, force: true }));
+  const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 },
+    { sdk: { createHost: () => fake.host, stateDir, clock: fake.clock } });
+  const sent = () => fake.children.flatMap(({ commands }) => commands.flatMap((command) => command.kind === "send" ? [command.chat] : []));
+  const speak = async (runs: number) => {
+    await until(`run ${runs}`, () => sent().length === runs);
+    await settle();
+    fake.child().emit(sent()[runs - 1] ?? 0, ...[chunkA, chunkB, "c".repeat(200)].map(say));
+  };
   relay.onCapture(() => captured.release());
   const old = holdUpload(relay.url, paidModel);
   try {
     await captured.wait();
     await relay.apply({ allowPaidModels: false, maxRunOutputTokens: 50 });
     await expectError(await relay.send(paidModel), 400, paidRefusal);
-    assert.equal(relay.calls.runs.length, 0);
+    assert.equal(fake.children.length, 0);
     old.release();
+    await speak(1);
     const first = await old.reply;
     assert.equal(first.status, 200);
     assert.deepEqual(outputSchema.parse(await first.json()), {
       stop_reason: "max_tokens", content: [{ type: "text", text: chunkA + chunkB }], usage: { output_tokens: 100 },
     });
-    assert.equal(relay.calls.runs.length, 1);
-    const next = await relay.send();
+    assert.equal(sent().length, 1);
+    const pending = relay.send();
+    await speak(2);
+    const next = await pending;
     assert.equal(next.status, 200);
     assert.deepEqual(outputSchema.parse(await next.json()), {
       stop_reason: "max_tokens", content: [{ type: "text", text: chunkA }], usage: { output_tokens: 50 },
     });
-    assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["claude-opus-5-5-high", "composer-2.5"]);
+    assert.deepEqual(fake.child().commands.flatMap((command) => command.kind === "create" ? [command.model] : []),
+      ["claude-opus-5-5-high", "composer-2.5"].map(cursorModelLookups.selection));
     assert.deepEqual(relay.events(), [reloaded]);
   } finally { old.close(); }
 });
