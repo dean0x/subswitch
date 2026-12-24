@@ -318,11 +318,16 @@ for (const [phase, file] of [["prompt", "config.json"], ["answer", "mcp_config.j
   });
 }
 
-it("TP-31 TP-137: stops on a report with no name or an unlisted tool", async t => {
+it("TP-31 TP-137: stops on a report with no name, but goes on after an unlisted tool or a refused own tool", async t => {
   const f = await fixture(t, "unnamed");
   await row(await f.post(), "builtin_tool_blocked");
-  const other = await fixture(t, "unlisted");
-  await row(await other.post(), "builtin_tool_blocked");
+  for (const [scenario, skips] of [["unlisted", ["call_not_offered"]], ["refused", ["call_refused", "call_refused"]]] as const) {
+    const other = await fixture(t, scenario);
+    const round = await firstCall(other);
+    assert.equal(round.ids.length, 1);
+    assert.deepEqual([other.errors, other.events], [[], skips.map(() => "devin_report_skipped")]);
+    assert.deepEqual(other.fields, skips.map(skipSource => ({ skipSource })));
+  }
   const invalid = await fixture(t, "http-invalid");
   assert.deepEqual((await readMessage(await invalid.post())).content, [{ type: "text", text: "no tool" }]);
 });
@@ -378,10 +383,13 @@ it("TP-188: a found tool starts a new process with the history and the same call
 
 it("TP-171: permits a held call and refuses a new call after the window", async t => {
   const f = await fixture(t, "late-permission");
-  await firstCall(f);
+  const round = await firstCall(f), [id] = round.ids;
+  assert.ok(id);
   await f.writeWorkspace("permission");
-  await wait(() => f.errors.length > 0);
-  assert.deepEqual(f.errors, ["late_tool_call"]);
+  await wait(() => f.events.length > 0);
+  assert.deepEqual([f.errors, f.events, f.fields], [[], ["devin_report_skipped"], [{ skipSource: "call_late" }]]);
+  assert.equal((await f.post(round.next([result(id)]))).status, 200);
+  assert.equal(f.starts(), 1);
 });
 
 for (const [cap, code] of [["maxActivePrompts", "busy"], ["maxLiveProcesses", "process_cap"], ["maxConversations", "conversation_cap"]] as const) {
@@ -411,6 +419,6 @@ it("TP-174 TP-177: records the last counters per prompt without cutting cumulati
   assert.equal(f.starts(), 1);
   const samples = await f.records();
   assert.deepEqual(samples.map(sample => [sample?.inputTokens, sample?.outputTokens, sample?.cacheReadTokens,
-    sample?.cacheWriteTokens, sample?.thoughtTokens, sample?.source, sample?.outcome]),
-  [[10, 200, 3, 4, 5, "acp", "end_turn"], [20, 400, 3, 4, 5, "acp", "end_turn"]]);
+    sample?.cacheWriteTokens, sample?.thoughtTokens, sample?.source, sample?.countScope, sample?.outcome]),
+  [[10, 200, 3, 4, 5, "acp", "prompt", "end_turn"], [20, 400, 3, 4, 5, "acp", undefined, "end_turn"]]);
 });

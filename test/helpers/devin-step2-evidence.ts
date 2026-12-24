@@ -35,9 +35,8 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
         assert.equal(report.success, false);
       }
       if (scenario === "list-permission-by-id") {
-        const first = report.relayStops.roundtrip[0];
-        assert.equal(first.code, "builtin_tool_blocked");
-        assert.equal(report.toolReports.roundtrip.reports[first.reports - 1].kind, "permission");
+        assert.equal(report.relayStops.roundtrip, undefined);
+        assert.ok(report.toolReports.roundtrip.reports.some(({ kind }: { kind: string }) => kind === "permission"));
       }
       const passes = ["normal-attempt", "late-builtin", "blocked-cut", "cancel-cut", "failed-tool", "list-servers"];
       assert.equal(code, passes.includes(scenario) ? 0 : 1);

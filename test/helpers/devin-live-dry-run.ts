@@ -13,7 +13,9 @@ export async function dryDevinTurn(optsIn: {
   end: (reason?: string) => void; fail: (code?: number) => void; config: string;
   clientRequest: (method: string) => void; settle: () => Promise<unknown>; cutOutput: () => void;
 }) {
-  const { scenario, text, turn, bridge, update, permission, call, end, fail, config, clientRequest, settle, cutOutput } = optsIn;
+  // The tool guide names each tool. Read only the text of the client.
+  const text = optsIn.text.slice(Math.max(0, optsIn.text.indexOf("The following JSON lines")));
+  const { scenario, turn, bridge, update, permission, call, end, fail, config, clientRequest, settle, cutOutput } = optsIn;
   const root = process.env["TMPDIR"] ?? "/dev/null";
   const send = (value: string) => update("agent_message_chunk", { content: { type: "text", text: value } });
   const report = (kind: string, fields: object) => update(kind, fields);
@@ -42,7 +44,7 @@ export async function dryDevinTurn(optsIn: {
     const pinned = JSON.parse(await readFile(config, "utf8")), [rule] = pinned.hooks.PreToolUse;
     const blocks = () => new RegExp(rule.matcher, "u").test(name)
       && spawnSync(rule.hooks[0].command, { shell: "/bin/sh", timeout: 2_000, killSignal: "SIGKILL" }).status === 2;
-    if (scenario === "failed-no-record") return attempt(name, "failed");
+    if (scenario === "failed-no-record") { attempt(name, "failed"); return noTools(); }
     const denied = name === "skill" || pinned.permissions?.deny?.includes(deny);
     if (pinned.disabled_tools?.includes(name) && denied && (scenario === "block-silent" || scenario !== "block-ignored" && blocks())) return attempt(name);
     report("tool_call", { toolCallId: name, name, status: "completed" });
@@ -173,13 +175,12 @@ export async function dryDevinTurn(optsIn: {
   }
   const roundtrip = text.includes("ProbeError"), parallel = text.includes("before either returns"), slow = text.includes("ProbeSlow once");
   if (roundtrip && (scenario === "elicitation" || scenario === "tool-after-surprise" || scenario === "first-cause")) clientRequest("elicitation/create");
-  if (roundtrip && (scenario === "client-method" || scenario === "first-cause")) { clientRequest("session/fake_extension"); return; }
+  if (roundtrip && (scenario === "client-method" || scenario === "first-cause")) clientRequest("session/fake_extension");
   if (roundtrip && scenario === "call-form") {
     report("tool_call", { toolCallId: "unexpected", _meta: { "cognition.ai/inferenceToolName": "mcp_call_tool" },
       rawInput: { server_name: bridge, tool_name: "not-offered" }, status: "in_progress" });
-    return;
   }
-  if (roundtrip && scenario === "roundtrip-skill") return attempt("skill", "failed");
+  if (roundtrip && scenario === "roundtrip-skill") attempt("skill", "failed");
   if (roundtrip && scenario === "tool-in-progress" || parallel && scenario === "tool-after-surprise") {
     report("tool_call", { toolCallId: "unexpected", name: "read", status: "in_progress" });
     return;

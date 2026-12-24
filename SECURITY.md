@@ -307,15 +307,14 @@ The config sets `fail_closed` for the block hook. CLI 3000.18.2 kept this key in
 The config permits only `mcp_list_servers` and `mcp_list_tools` without a permission request.
 The relay accepts only empty input for the server list.
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
-If Devin reports that a client tool call failed before it started, the chat continues. The relay runs nothing for such a report.
-This rule is only for a report with no input. It accepts only the name `mcp_call_tool` or the exact name of an offered tool, with no output and at most an error text.
-A failed report with input gets the same checks as the start of a tool call.
-A failed report with the name `mcp_call_tool` gives no server name. So the chat also continues after a failed call to a different server.
-With this rule, the chat stops if the relay gave a permission for that call. It also stops if a call of that tool came through with no report that accounts for it.
-For the name `mcp_call_tool`, the relay checks the calls of all tools.
-The two channels have no common call ID. So the relay can not prove that a failed call did not run, or that it does not come later.
-Only an offered client tool can run in that case, with the permissions of Claude Code. Then an action can occur twice.
-With this rule, each later report for that call ID stops the chat. No live run has confirmed this behavior.
+If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
+If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
+Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
+A call through the bridge always needs the permissions of Claude Code, also after such a report.
+A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
+If Devin then calls the tool again, the action can occur twice.
+The limit of 256 tool calls for one message includes the refused calls.
+The relay sees only what Devin reports. The blocks in the private config are the control that keeps a tool of Devin from a start.
 
 The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.
 The relay requires `accept-edits` before the first prompt. A chat stops if its session mode changes.

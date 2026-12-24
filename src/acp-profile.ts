@@ -11,12 +11,20 @@ export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls
 /** The place in the relay that stopped a chat. Each value is fixed here. No value comes from the peer. */
 export type AcpStopSource =
   | "call_changed" | "call_form" | "call_id" | "call_input_missing" | "call_input_timeout" | "call_not_offered" | "call_outside_turn"
-  | "client_method" | "client_method_id" | "controls_check" | "error_output"
-  | "failed_call_form" | "failed_call_permitted" | "failed_call_reused" | "failed_call_state" | "failed_call_unmatched"
+  | "client_method_id" | "controls_check" | "error_output"
   | "finished_call_changed" | "history_key" | "identity_changed" | "identity_limit" | "initialize_reply"
   | "input_closed" | "input_queue" | "line_form" | "line_size" | "output_cut" | "output_error" | "permission_refused"
   | "prompt_failed" | "prompt_reply" | "prompt_state" | "reply_form" | "reply_id" | "request_id" | "session_options" | "session_reply"
   | "text_buffer" | "text_form" | "turn_size" | "update_before_prompt" | "update_form" | "update_session";
+/** The reason why the relay refused or ignored one message of the peer, and the chat went on. */
+export type AcpSkipSource = AcpStopSource | "call_late" | "call_refused" | "client_method";
+/**
+ * Who can run the reported call.
+ * `client`: only the client, through the bridge and its own permissions.
+ * `refused`: nobody. The call failed before it started.
+ * `agent`: the agent ran it, or can still run it.
+ */
+export type AcpReportClass = "client" | "refused" | "agent";
 /** Local facts about a stop: a fixed source and a byte count. */
 export interface AcpStopRecord {
   readonly stopSource?: AcpStopSource;
@@ -43,6 +51,8 @@ export interface AcpPartialCalls {
 }
 
 export interface AcpProfile<E extends string = never> {
+  /** With this, only a report of the class `agent` ends the turn. Without it, each unexpected report does. The parts include those of earlier reports. */
+  readonly classifyReport?: (update: ObjectValue, parts: ObjectValue, bridge: string) => AcpReportClass;
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
   readonly selectModel: boolean;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
@@ -52,7 +62,7 @@ export interface AcpProfile<E extends string = never> {
   readonly neverSelect?: ReadonlySet<string>;
   /** Receives only eligible single-use allow IDs, in wire order. */
   readonly pickAllow: (candidates: readonly string[]) => string | undefined;
-  readonly clientMethod: (method: string) => "continue" | "stop" | "decline";
+  readonly clientMethod: (method: string) => "continue" | "decline";
   readonly peerError: (error: AcpPeerError, command: AcpRequestKind) => E | AcpClientError | AcpProfileFault<E>;
   /** The model that a session reply or update names. */
   readonly sessionModel?: (frame: Readonly<ObjectValue>) => string | undefined;

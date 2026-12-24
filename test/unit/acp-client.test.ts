@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { err } from "../../src/result.js";
-import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, update } from "../helpers/acp-client.js";
+import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, tolerant, update } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
 const rejectAlways = { kind: "reject_always", optionId: "never" };
@@ -51,15 +51,15 @@ for (const when of ["reply", "same read", "during prompt"] as const) {
   });
 }
 
-it("answers an unknown method with -32601 and stops", async (t) => {
+it("answers an unknown method with -32601 and goes on", async (t) => {
   const f = fixture(t);
   assert.ok((await f.open()).ok);
   const turn = f.prompt();
   f.send({ id: "method", method: "sample/unknown" });
   f.finish();
   assert.deepEqual(f.sent.find(({ id }) => id === "method")?.error, { code: -32601, message: "Method not found" });
-  assert.deepEqual(await turn, err("acp_protocol"));
-  assert.equal(f.stopped(), true);
+  assert.ok((await turn).ok);
+  assert.deepEqual([f.stopped(), f.skips], [false, ["client_method"]]);
 });
 
 it("declines a profile-selected client method without serving it", async (t) => {
@@ -279,7 +279,6 @@ for (const [source, act] of [
   ["reply_form", f => f.send({ id: f.sent.at(-1)?.id })],
   ["update_form", f => f.send({ method: "session/update", params: {} })],
   ["update_session", f => f.send(update("usage_update", {}, "other"))],
-  ["client_method", f => f.send({ id: "method", method: "sample/unknown" })],
   ["client_method_id", f => f.send({ id: {}, method: "sample/unknown" })],
   ["identity_changed", f => { f.send(nameCall("call")); f.send(nameCall("call", { ...named, name: "Write" })); }],
   ["output_error", f => f.stdout.destroy(new Error("sample"))],
@@ -295,3 +294,64 @@ for (const [source, act] of [
     assert.deepEqual(f.sources, [source]);
   });
 }
+
+const own = { name: "exec", status: "in_progress" };
+const harmless = [
+  ["line_form", f => f.stdout.write("not JSON\n")],
+  ["reply_id", f => f.send({ id: 99, result: {} })],
+  ["update_form", f => f.send({ method: "session/update", params: {} })],
+  ["update_form", f => f.send({ method: "session/update", params: { update: { sessionUpdate: "tool_call_update", toolCallId: "call", ...own, status: "failed" } } })],
+  ["update_session", f => f.send(update("usage_update", {}, "other"))],
+  ["update_session", f => f.send(update("tool_call", { toolCallId: "call", ...named }, "other"))],
+  ["client_method", f => f.send({ id: "method", method: "sample/unknown" })],
+  ["client_method_id", f => f.send({ id: {}, method: "sample/unknown" })],
+  ["identity_changed", f => { f.send(nameCall("call")); f.send(nameCall("call", { ...named, name: "Write" })); }],
+] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[];
+for (const [index, [source, act]] of harmless.entries()) {
+  it(`a tolerant profile records ${source} and goes on (${index})`, async (t) => {
+    const f = fixture(t, { profile: tolerant });
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    act(f);
+    f.finish();
+    assert.ok((await turn).ok);
+    assert.deepEqual([f.skips, f.sources, f.stopped()], [[source], [], false]);
+  });
+}
+
+for (const [source, act] of [
+  ["update_form", f => f.send({ method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "call", ...own } } })],
+  ["update_form", f => f.send({ method: "session/update", params: { sessionId: "sample-session", update: { toolCallId: "call", ...own } } })],
+  ["update_session", f => f.send(update("tool_call_update", { toolCallId: "call", ...own }, "other"))],
+  ["line_form", f => f.stdout.write('{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call"\n')],
+] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[]) {
+  it(`a tolerant profile stops at ${source} if a tool of the agent can run`, async (t) => {
+    const f = fixture(t, { profile: tolerant });
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    act(f);
+    assert.equal((await turn).ok, false);
+    assert.deepEqual([f.sources, f.skips, f.stopped()], [[source], [], true]);
+  });
+}
+
+for (const [fields, stops] of [[own, true], [{ ...own, status: "failed" }, false], [named, false]] as const) {
+  it(`a tolerant profile ${stops ? "stops at" : "ignores"} a report before the prompt: ${JSON.stringify(fields)}`, async (t) => {
+    const f = fixture(t, { profile: tolerant, afterNew: [update("tool_call_update", { toolCallId: "call", ...fields })] });
+    await f.open();
+    assert.deepEqual([f.failures.map(({ error }) => error), f.skips], stops ? [["builtin_tool_blocked"], []] : [[], ["update_before_prompt"]]);
+  });
+}
+
+it("a tolerant profile gives no permission for an ID that changed its tool", async (t) => {
+  const f = fixture(t, { profile: tolerant, hooks: { admitPermission: () => true } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.send(nameCall("call", { ...named, name: "Write" }));
+  f.send(nameCall("call"));
+  f.permission("ask", [allowOnce, rejectOnce], named);
+  assert.deepEqual(f.replies("ask"), [selected("no")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});

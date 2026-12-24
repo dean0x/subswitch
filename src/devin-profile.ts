@@ -1,7 +1,7 @@
 import type { AcpConversationPolicy } from "./acp-conversation.js";
 import { blocksOf } from "./acp-history.js";
 import { DEVIN_MAX_MESSAGE_CALLS } from "./devin-contract.js";
-import type { AcpPartialCalls, AcpProfile, AcpProfileFault } from "./acp-profile.js";
+import type { AcpPartialCalls, AcpProfile, AcpProfileFault, AcpReportClass } from "./acp-profile.js";
 import { isToolName, toolCallId } from "./acp-rpc.js";
 import { DEVIN_START_MODE } from "./devin-contract.js";
 import { devinErrorReply, devinPeerError, type DEVIN_ERRORS } from "./devin-errors.js";
@@ -77,21 +77,38 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
   return true;
 };
 
-const absentOrEmpty = (value: unknown): boolean => value == null || (Array.isArray(value) && value.length === 0);
 // A failed call can give an error text. A changed file or a terminal is a sign that a tool ran.
-const onlyErrorText = (value: unknown): boolean => absentOrEmpty(value)
-  || (Array.isArray(value) && value.length <= MAX_ERROR_PARTS && (value as readonly unknown[]).every(item => {
+const onlyErrorText = (value: unknown): boolean => value == null || (Array.isArray(value) && value.length <= MAX_ERROR_PARTS && (value as readonly unknown[]).every(item => {
     const part = object(item), text = object(part?.content);
     return part?.type === "content" && text?.type === "text" && typeof text.text === "string";
   }));
-/** Accept only the form of a client tool call that failed before it started. The text is not kept. */
-const allowUnstartedFailure: NonNullable<Policy["allowUnstartedFailure"]> = (call, { bridge, tools }) => {
-  const name = inferenceName(call);
-  if ((call.name != null && call.name !== name) || call.rawInput != null || call.rawOutput != null
-    || !onlyErrorText(call.content) || !absentOrEmpty(call.locations) || (call.kind != null && call.kind !== "other")) return undefined;
-  if (name === wrapperName) return {};
-  const tool = directTool(name, bridge);
-  return tool !== undefined && tools.has(tool) ? { tool } : undefined;
+// The start hook lets only these names through. Our bridge is the only server of the session.
+const isClientName = (name: unknown, bridge: string): boolean =>
+  acceptedNames.has(name) || (typeof name === "string" && name.startsWith(`mcp__${bridge}__`));
+const isClientCall = (parts: ObjectValue, bridge: string): boolean => {
+  const names = [parts.name, inferenceName(parts)].filter(name => name != null), server = object(parts.rawInput)?.server_name;
+  return names.length > 0 && names.every(name => isClientName(name, bridge))
+    && (server === undefined || server === bridge || !names.some(name => acceptedNames.has(name)));
+};
+const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string): AcpReportClass => {
+  if (isClientCall(parts, bridge)) return "client";
+  const failed = update.status === "failed" || update.status === "cancelled";
+  return failed && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
+};
+
+// Devin knows its own tool names, and the text of the client uses the short names. A wrong name costs one failed call.
+const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => {
+  const names = [...tools].map(tool => `mcp__${bridge}__${tool}`);
+  return [
+    "Tools of this session:",
+    ...(names.length === 0 ? ["No tool is available. Reply with text only."] : [
+      "Only the tools in this list work. Call each tool directly, by its full name:",
+      ...names,
+      `The text below uses the short names. For example, "${[...tools][0]}" means "${names[0]}".`,
+      "If you do not know the input of a tool, call mcp_list_tools first.",
+    ]),
+    "Your own tools for files, search, shell, web, tasks and subagents are off in this session. Do not call them.",
+  ].join("\n");
 };
 
 const freeCall = (call: ObjectValue, bridge: string): string | undefined => {
@@ -151,12 +168,13 @@ const lostResults: Policy["lostResults"] = ({ suffix, matchedHeld, hasForeign })
 const client = {
   selectModel: false,
   bridgeTool,
+  classifyReport,
   admitPermission: (tool, id, tools) => admits(tool, id, tools()),
   partialCalls,
   maxTurnBytes: 256 * 1024 * 1024,
   neverSelect: new Set(["switch_bypass"]),
   pickAllow: candidates => candidates.length === 1 ? candidates[0] : undefined,
-  clientMethod: method => method === "elicitation/create" ? "decline" : "stop",
+  clientMethod: method => method === "elicitation/create" ? "decline" : "continue",
   transportEnd: "process_exited",
   peerError: error => {
     const failure = devinPeerError(error);
@@ -209,7 +227,8 @@ const conversation = {
   bridgeTool,
   hasToolIdentity,
   partialCalls,
-  allowUnstartedFailure,
+  classifyReport,
+  toolGuide,
 } satisfies Policy;
 
 export const devinProfile = { client, conversation, messageIdPrefix: "msg_devin_", usageStem: "devin-usage", events: DEVIN_EVENTS } as const;

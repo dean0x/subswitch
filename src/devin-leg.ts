@@ -24,7 +24,7 @@ export interface DevinLegProbe extends Pick<AcpConversationDeps<DevinLegError>, 
 export const DEVIN_MCP_PATH = "/__subswitch/devin/mcp";
 export const createDevinBridge = () => createAcpBridge<DevinLegError>({ path: DEVIN_MCP_PATH,
   capabilityHeader: "x-subswitch-capability", requestRefused: "Invalid request",
-  callRefused: "Subswitch did not accept this tool call.", methodNotFound: "Method not found" });
+  callRefused: "Subswitch did not accept this tool call. It did not run.", methodNotFound: "Method not found" });
 
 type Runtime = AcpLegRuntime<DevinWorkspace, DevinLegError, undefined>;
 export interface DevinLegRuntime {

@@ -234,6 +234,7 @@ export const DEVIN_EVENTS = {
   quota: "devin_quota",
   refusal: "devin_refusal",
   relayShuttingDown: "devin_relay_shutting_down",
+  reportSkipped: "devin_report_skipped",
   requestAlreadyFailed: "devin_request_already_failed",
   resultNotUsed: "devin_result_not_used",
   holdTimeout: "devin_hold_timeout",

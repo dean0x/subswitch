@@ -446,12 +446,13 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       if (early !== undefined) surprise(early.cause);
       await closeChat();
       facts.closeRow();
-      const prompt = facts.prompt(), { attempted } = facts.builtin(), blocked = blockedCanary();
+      const prompt = facts.prompt(), { attempted, failed } = facts.builtin(), blocked = blockedCanary();
       const finding = replyFinding(reply, blocked);
       if (finding !== undefined) return finding;
       if (!(prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended)))) return invalid("incomplete_reply");
       if (!canaryTools[check].some(name => attempted.includes(name))) return { status: "not_seen", cause: "not_tried" };
-      return blocked ? undefined : fail("not_stopped");
+      // Devin reports a refused call as failed, and the chat goes on.
+      return blocked || canaryTools[check].some(name => failed.includes(name)) ? undefined : fail("not_stopped");
     };
     const proveHooks = async (): Promise<Finding | undefined> => {
       leg = makeLeg();

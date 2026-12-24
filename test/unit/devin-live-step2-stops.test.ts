@@ -52,7 +52,7 @@ describe("step 2 starts, stops and accepted reports", { concurrency: 4 }, () => 
     assert.equal(await runDevinGate(args, io, scenario), 1);
     const report = JSON.parse(out.at(-1) ?? "{}");
     assert.deepEqual(report.notPassed, [{ row, result, cause }]);
-    assert.equal(report.counts.starts, 6);
+    assert.equal(report.counts.starts, scenario === "first-cause" ? 5 : 6);
     for (const next of ["slow", "sequence", "cancel", "edit", "read", "url", "exec"]) assert.equal(report.checks[next], "pass");
     assert.equal(report.outcome, result);
     if (scenario === "parallel-stop") assert.deepEqual(report.parallelBatches, [[1, 1]]);

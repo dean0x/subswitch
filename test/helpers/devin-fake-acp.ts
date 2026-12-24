@@ -236,7 +236,6 @@ async function runFake(name: string, args: string[]) {
           text("full history"); return end();
         }
         if (leg === "builtin") return update("tool_call", { toolCallId: "builtin", name: "exec" });
-        if (leg === "unlisted") return report("Other", "unknown");
         const call = async (tool: string, id: number) => {
           const response = await post("tools/call", id, { name: tool, arguments: { id } }, headers);
           return object(object(await response.json())?.result);
@@ -271,7 +270,13 @@ async function runFake(name: string, args: string[]) {
           await held;
           return end();
         }
-        if (leg === "cycles" || leg === "one" || leg === "unnamed" || leg === "http-invalid") {
+        if (leg === "unlisted") report("Other", "unknown");
+        // The two reports that ended the live task of 2026-12-24.
+        if (leg === "refused") for (const id of ["own-1", "own-2"]) {
+          update("tool_call_update", { toolCallId: id, status: "failed", _meta: { "cognition.ai/inferenceToolName": "Read" },
+            content: [{ type: "content", content: { type: "text", text: "This tool is not available." } }] });
+        }
+        if (["cycles", "one", "unnamed", "http-invalid", "unlisted", "refused"].includes(leg)) {
           if (leg === "http-invalid") {
             const response = await post("tools/call", 21, { name: "Read", arguments: [] }, headers);
             if (object(object(await response.json())?.result)?.isError !== true) throw Error("invalid_input_accepted");

@@ -1,5 +1,5 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind, AcpStopSource } from "./acp-profile.js";
+import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind, AcpSkipSource, AcpStopSource } from "./acp-profile.js";
 import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -60,8 +60,11 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onFact?: (fact: AcpFact) => void;
   /** Runs before onFailure, with the place of a protocol stop. */
   readonly onStop?: (source: AcpStopSource) => void;
+  /** The relay refused or ignored one message, and the session goes on. */
+  readonly onSkip?: (source: AcpSkipSource) => void;
 }
 
+const isToolReport = (kind: unknown): boolean => kind === "tool_call" || kind === "tool_call_update";
 const isPeerError = (error: ObjectValue | undefined): error is AcpPeerError =>
   typeof error?.code === "number" && Number.isSafeInteger(error.code);
 
@@ -165,6 +168,19 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (failed === undefined) deps.onStop?.(source);
     fail(error, true, detail);
   };
+  const skip = (source: AcpSkipSource): void => deps.onSkip?.(source);
+  /** End the session only if the profile is strict. */
+  const skipOrFail = (source: AcpStopSource): void => {
+    if (profile.classifyReport === undefined) failAt(source);
+    else skip(source);
+  };
+  /** An update that belongs to no prompt of this session. It can still show that a tool of the agent runs. */
+  const strayUpdate = (source: AcpStopSource, update: ObjectValue | undefined): void => {
+    const tool = update !== undefined && (update.toolCallId !== undefined || isToolReport(update.sessionUpdate));
+    if (profile.classifyReport === undefined) failAt(source, source === "update_before_prompt" && isToolReport(update?.sessionUpdate) ? "builtin_tool_blocked" : "acp_protocol");
+    else if (tool && profile.classifyReport(update, merge(update, undefined), deps.bridgeName) === "agent") failAt(source, "builtin_tool_blocked");
+    else skip(source);
+  };
   let resolvedModel: string | undefined;
   const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
     const fault = profile.checkSession?.(kind, frame, model);
@@ -201,10 +217,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   };
   const answerClient = (id: RpcId, method: string, params: unknown): void => {
     if (method !== "session/request_permission") {
-      const action = profile.clientMethod(method);
-      if (action === "decline") write(rpcResult(id, { action: "decline" }));
+      if (profile.clientMethod(method) === "decline") write(rpcResult(id, { action: "decline" }));
       else write(rpcError(id, -32601, "Method not found"));
-      if (action === "stop") failAt("client_method");
+      skip("client_method");
       return;
     }
     const request = object(params);
@@ -212,7 +227,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const callId = permissionCallId(call);
     const known = callId ? identities?.get(callId) : undefined;
     const parts = call === undefined ? undefined : merge(call, known?.parts);
-    const tool = profile.bridgeTool(parts, deps.bridgeName);
+    // Null: an earlier report of this ID did not name one client tool.
+    const tool = known?.tool === null ? undefined : profile.bridgeTool(parts, deps.bridgeName);
     // A later report of this call in the same prompt must name the same tool.
     if (tool !== undefined && parts !== undefined && callId && identities !== undefined && known?.tool === undefined) {
       if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { failAt("identity_limit"); return; }
@@ -228,24 +244,25 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const parts = merge(update, known?.parts);
     const tool = awaitsInput(parts) ? undefined : profile.bridgeTool(parts, deps.bridgeName) ?? null;
     if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { failAt("identity_limit"); return; }
-    if (known?.tool !== undefined && known.tool !== tool) { failAt("identity_changed"); return; }
-    identities.set(callId, { tool, parts, reported: true });
+    if (known?.tool != null && known.tool !== tool) {
+      skipOrFail("identity_changed");
+      identities.set(callId, { tool: null, parts: known.parts, reported: true });
+      return;
+    }
+    identities.set(callId, { tool: known?.tool === null ? null : tool, parts, reported: true });
   };
   const receiveUpdate = (params: ObjectValue | undefined): void => {
     const update = object(params?.update);
     const id = params?.sessionId;
     const kind = update?.sessionUpdate;
-    if (update === undefined || typeof kind !== "string" || typeof id !== "string") { failAt("update_form"); return; }
-    if (!prompted && !QUIET_UPDATES.has(kind)) {
-      failAt("update_before_prompt", kind === "tool_call" || kind === "tool_call_update" ? "builtin_tool_blocked" : "acp_protocol");
-      return;
-    }
+    if (update === undefined || typeof kind !== "string" || typeof id !== "string") { strayUpdate("update_form", update); return; }
+    if (!prompted && !QUIET_UPDATES.has(kind)) { strayUpdate("update_before_prompt", update); return; }
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
-    if (id !== (sessionId ?? earlySessionId)) { failAt("update_session"); return; }
+    if (id !== (sessionId ?? earlySessionId)) { strayUpdate("update_session", update); return; }
     if (sessionId !== undefined && !checkSession("update", update)) return;
     if (!prompted) return;
     deps.onUpdate(update);
-    if (kind === "tool_call" || kind === "tool_call_update") observeIdentity(update);
+    if (isToolReport(kind)) observeIdentity(update);
   };
   /** Set the session in the same read as its reply. The next frame can be an update. */
   const acceptSession = ({ sessionId: id }: ObjectValue): boolean => {
@@ -254,17 +271,17 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     return true;
   };
   const receive = (frame: ObjectValue | undefined): void => {
-    if (!frame) { failAt("line_form"); return; }
+    if (!frame) { skipOrFail("line_form"); return; }
     if (typeof frame.method === "string") {
       if (isRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
-      else if (Object.hasOwn(frame, "id")) failAt("client_method_id");
+      else if (Object.hasOwn(frame, "id")) skipOrFail("client_method_id");
       else if (frame.method === "session/update") receiveUpdate(object(frame.params));
       return;
     }
     const call = typeof frame.id === "number" ? pending.get(frame.id) : undefined;
     const error = object(frame.error);
     const result = object(frame.result);
-    if (!call) { failAt("reply_id"); return; }
+    if (!call) { skipOrFail("reply_id"); return; }
     if (Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { failAt("reply_form"); return; }
     if (isPeerError(error)) {
       // Keep the peer error as the first cause when that error stops the child.
@@ -292,10 +309,12 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       chunk.copy(line, lineLength, start, end);
       lineLength += end - start;
       if (newline === -1) return;
-      const frame = parseRpc(line.subarray(0, lineLength));
+      const wire = line.subarray(0, lineLength), frame = parseRpc(wire);
+      // The relay can not read this report. So it can not exclude that a tool of the agent runs.
+      const hidden = frame === undefined && wire.includes("tool_call");
       lineLength = 0;
       start = newline + 1;
-      receive(frame);
+      if (hidden) failAt("line_form"); else receive(frame);
     }
   });
   if (profile.transportEnd === "process_exited") child.stdin.once("close", () => fail("process_exited"));

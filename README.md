@@ -1479,16 +1479,14 @@ The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of 
 ### Devin tool controls and live status
 
 Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
-The relay stops the turn at the first Devin tool call outside the allowed set that it sees.
-If Devin reports that a client tool call failed before it started, the chat continues. The relay runs nothing for such a report.
-This rule is only for a report with no input. It accepts only the name `mcp_call_tool` or the exact name of an offered tool, with no output and at most an error text.
-A failed report with input gets the same checks as the start of a tool call.
-A failed report with the name `mcp_call_tool` gives no server name. So the chat also continues after a failed call to a different server.
-With this rule, the chat stops if the relay gave a permission for that call. It also stops if a call of that tool came through with no report that accounts for it.
-For the name `mcp_call_tool`, the relay checks the calls of all tools.
-The two channels have no common call ID. So the relay can not prove that a failed call did not run, or that it does not come later.
-Only an offered client tool can run in that case, with the permissions of Claude Code. Then an action can occur twice.
-With this rule, each later report for that call ID stops the chat. No live run has confirmed this behavior.
+The first text to Devin gives the full names of the client tools, and says that its own tools are off.
+If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
+If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
+Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
+A call through the bridge always needs the permissions of Claude Code, also after such a report.
+A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
+If Devin then calls the tool again, the action can occur twice.
+The limit of 256 tool calls for one message includes the refused calls.
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
@@ -1520,12 +1518,12 @@ A limit before the first prompt also adds a line, with zero counts.
 | `inputTokens`, `outputTokens` | Token counts. See `source` |
 | `cacheReadTokens`, `cacheWriteTokens`, `thoughtTokens`, `totalTokens` | Optional. Present only if Devin sent a valid count |
 | `source` | `acp`: Devin sent the counts. `estimate`: Subswitch divided the bytes of the text by four and rounded up |
-| `countScope` | Optional, only with `source` `acp`. `prompt`: the counts are for this prompt only. Subswitch does not write this field yet |
+| `countScope` | Optional, only with `source` `acp`. `prompt`: the counts are for this prompt only. Subswitch writes it for the first prompt of each Devin process |
 | `outcome` | `end_turn`, `max_tokens`, `refusal`, `cancelled`, `error` or `quota` |
 | `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call. This does not prove a limit |
 | `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
 
-It is not known if the `acp` counts are for one prompt or for the full Devin session.
+For a later prompt of the same Devin process, it is not known if the `acp` counts are for that prompt or for the full session.
 If an `acp` record has no `countScope` field, do not add its counts to the counts of other records.
 Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
 A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.
@@ -2450,6 +2448,7 @@ are colorized and a timestamp prefix is added; the key=value structure is
 unchanged.
 
 If the relay stops an `agy` or Devin chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
+If the relay ignores or refuses one message of Devin and the chat continues, the event `devin_report_skipped` gives the reason in `skipSource`.
 Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
 
 Color behavior is controlled by three environment variables (all standard):

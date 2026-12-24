@@ -223,7 +223,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       const reused = prior?.unstarted === true;
       const firstFailure = !perm && id !== undefined && type === "tool_call_update" && call.status === "failed" && prior === undefined;
       const unstarted = firstFailure && !seen.has(id) && begin > 0 && !cancelSent && bridge !== ""
-        && devinProfile.conversation.allowUnstartedFailure(call, { bridge, tools }) !== undefined;
+        && call.rawInput == null && call.rawOutput == null && devinProfile.conversation.classifyReport(call, call, bridge) === "client";
       if (id !== undefined) seen.add(id);
       // Keep the failed row, but give it no signal that can prove a round trip.
       if (unstarted) { known.set(id, { parts: {}, accounted: undefined, unstarted: true }); return; }
