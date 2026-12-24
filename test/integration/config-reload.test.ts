@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { PassThrough, Readable, Writable } from "node:stream";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
@@ -22,15 +21,13 @@ import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { textTurn } from "../fixtures/together/streams.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 import { err, ok } from "../../src/result.js";
+import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
+import type { CursorHostFault } from "../../src/cursor-host.js";
 import { cursorModelLookups } from "../../src/cursor-models.js";
-import type { CursorSdkDeps } from "../../src/server.js";
-import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
-import { CursorRegistry } from "../../src/cursor-registry.js";
-import type { CursorArgv, CursorRunner } from "../../src/cursor-runner.js";
-import { assistant, CHAT_ID, init, result } from "../fixtures/cursor-events.js";
-import { signedInProcess } from "../helpers/cursor-fake-agent.js";
-import { createFakeHost, settle } from "../helpers/cursor-fake-host.js";
-import { say, until } from "../helpers/cursor-leg-fixture.js";
+import { createFakeHost, fakeCursorDeps, missingCursorSdkDeps, settle } from "../helpers/cursor-fake-host.js";
+import { installCursorServe } from "../helpers/cursor-fake-sdk.js";
+import { HOST_KEY } from "../helpers/cursor-host-child.js";
+import { END, say, until } from "../helpers/cursor-leg-fixture.js";
 import keys from "../fixtures/zai/keys.json" with { type: "json" };
 
 const healthPath = "/__subswitch/health";
@@ -145,10 +142,7 @@ const restart = "level=info event=config_restart_required";
 const rejected = (reason: string) => `level=warn event=config_reload_rejected reason=${reason}`;
 const cursorDisabled = { providers: { cursor: { enabled: false } } };
 const cursorOff = (hint: string) => `Cursor is not turned on. ${hint}`;
-const cursorRetry = "Subswitch tries the start again on the next valid request after 30 seconds.";
-const cursorBinaryMissing = `Subswitch could not find a usable Cursor CLI binary. ${cursorRetry}`;
-const cursorStateFolder = `Subswitch could not use a private Cursor state folder. ${cursorRetry}`;
-const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${cursorRetry}`;
+const cursorSdkMissing = CURSOR_SESSION_ERRORS.sdk_missing.text;
 
 test("rejects a project alias to Ollama at reload and reports the correction in doctor", async t => {
   const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"));
@@ -512,10 +506,10 @@ test("omits fallback keys from stderr and health and keeps the normal Together r
 
 test("accepts a new user file, refuses project hints, and keeps the last config after source loss", async t => {
   const files = await configFiles(t, true);
-  const relay = await watched(t, files.source, { providerDeps: { cursor: { prepare: async () => err("binary_missing") } } });
+  const relay = await watched(t, files.source, { providerDeps: { cursor: missingCursorSdkDeps() } });
   const hint = "User fixture hint.";
   await files.write({ ...cursorDisabled, hints: { notEnabled: hint } });
-  await expectError(await post(relay.url, cursorModel), 503, cursorBinaryMissing);
+  await expectError(await post(relay.url, cursorModel), 503, cursorSdkMissing);
   relay.nextGate();
   await expectError(await post(relay.url, cursorModel), 400, cursorOff(hint));
 
@@ -728,7 +722,7 @@ test("the next request after the gate can turn Kimi on without a restart", async
 
 const paidModel = "cursor:claude-opus-5-5-high";
 const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
-const concurrencyRefusal = "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.";
+const concurrencyRefusal = CURSOR_SESSION_ERRORS.busy.text;
 const chunkA = "a".repeat(200);
 const chunkB = "b".repeat(200);
 const outputSchema = z.object({ stop_reason: z.string(), content: z.array(z.object({ type: z.string(), text: z.string() })),
@@ -746,63 +740,51 @@ function barrier<T = void>() {
   } };
 }
 
-function cursorProcess(stdout: Readable, killGroup = () => {}) {
-  return ok({ stdout, stdin: new Writable({ write(_chunk, _encoding, done) { done(); } }),
-    stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup });
-}
+const fullReply = [say("Full fixture reply."), END];
 
-const frames = (...events: unknown[]) => events.map(event => `${JSON.stringify(event)}\n`);
-const cursorReply = (text: string) => Readable.from(frames(init, assistant(text), result));
-
+/** A relay with the SDK route and one fake host client. The fake host answers each run, and only the test moves its time. */
 async function cursorRig(t: TestContext, initial?: Record<string, unknown>, options: {
-  readonly firstPrepare?: () => Promise<void>;
-  readonly firstWorkspace?: () => Promise<void>;
-  readonly firstRun?: () => Readable;
-  readonly firstMissing?: boolean;
+  /** Runs in the first start, before its host process. A code is a fault of this start. */
+  readonly firstPrepare?: () => Promise<CursorHostFault | void>;
+  /** The test sends the events of the first runs, up to this number. */
+  readonly heldRuns?: number;
   readonly window?: number;
-  /** Drive the SDK route in place of the CLI. */
-  readonly sdk?: CursorSdkDeps;
 } = {}) {
   const files = await configFiles(t);
-  const entryPath = join(files.root, "entry.js");
   const stateDir = join(files.root, "state");
   await mkdir(stateDir, { mode: 0o700 });
-  await writeFile(entryPath, "// Fixture entry.\n");
-  const calls = { starts: [] as number[], prepare: 0, workspaces: 0, runners: 0, closes: 0, stops: 0, runs: [] as CursorArgv[] };
+  // One host client for each relay. A start is one try to start its process.
+  const calls = { clients: [] as (number | string)[], starts: 0, runs: 0 };
   let onSnapshot = () => {};
-  let now = 0;
-  const runner: CursorRunner = { start: form => {
-    if (form.kind === "status") return ok(signedInProcess());
-    if (form.kind !== "run") return cursorProcess(Readable.from([]));
-    calls.runs.push(form);
-    return cursorProcess(calls.runs.length === 1 && options.firstRun !== undefined ? options.firstRun() : cursorReply("Full fixture reply."),
-      () => { calls.stops++; });
-  } };
+  const fake = createFakeHost({
+    prepare: async () => {
+      const fault = ++calls.starts === 1 ? await options.firstPrepare?.() : undefined;
+      return fault === undefined
+        ? ok({ roots: ["/fixture/node_modules"], folders: { home: "/fixture/home", cwd: "/fixture/cwd", path: "/fixture/path", store: "/fixture/store" } })
+        : err(fault);
+    },
+    play: () => ++calls.runs <= (options.heldRuns ?? 0) ? [] : fullReply,
+  });
   const offHint = "Ask about {id}.";
   const write = (cursor?: Record<string, unknown>) => files.write({ limits: { maxBufferedBodyBytes: options.window },
     hints: { notEnabled: offHint }, providers: { cursor } });
   await write(initial);
-  const relay = await watched(t, files.source, { providerDeps: { cursor: options.sdk ?? {
-    now: () => now,
-    onStart: port => calls.starts.push(port), onClose: () => { calls.closes++; },
-    prepare: async () => {
-      calls.prepare++;
-      if (calls.prepare === 1) {
-        await options.firstPrepare?.();
-        if (options.firstMissing) return err("binary_missing");
-      }
-      return ok({ stateDir, entryPath, runnerFor: () => { calls.runners++; return runner; } });
-    },
-    prepareWorkspaces: async (...args) => {
-      calls.workspaces++;
-      const result = await prepareCursorWorkspaces(...args);
-      if (calls.workspaces === 1) await options.firstWorkspace?.();
-      return result;
-    },
-  } } }, () => onSnapshot());
+  const relay = await watched(t, files.source, { providerDeps: { cursor: { ...fakeCursorDeps(fake, stateDir), createHost: ({ scope }) => {
+    calls.clients.push(scope);
+    return fake.host;
+  } } } }, () => onSnapshot());
   const apply = async (cursor?: Record<string, unknown>) => { await write(cursor); relay.nextGate(); await relay.ready(); };
-  return { ...relay, calls, apply, files, write, advanceCursorClock: (ms: number) => { now += ms; },
-    expired: () => { now += 2000; }, off: cursorOff("Ask about cursor."),
+  type Command = ReturnType<typeof fake.child>["commands"][number];
+  const commands = <K extends Command["kind"]>(kind: K) => fake.children.flatMap((child) =>
+    child.commands.filter((command): command is Extract<Command, { kind: K }> => command.kind === kind));
+  return { ...relay, calls, fake, commands, apply, files, write, off: cursorOff("Ask about cursor."),
+    models: () => commands("create").map(({ model }) => model),
+    /** Wait for this run, and send its events. */
+    speak: async (run: number, ...events: readonly object[]) => {
+      await until(`run ${run}`, () => commands("send").length === run);
+      await settle();
+      fake.child().emit(commands("send")[run - 1]?.chat ?? 0, ...events);
+    },
     send: (model = cursorModel, path = "/v1/messages", extra?: Record<string, unknown>) => post(relay.url, model, path, extra),
     onCapture: (fn: () => void) => { onSnapshot = fn; } };
 }
@@ -836,8 +818,7 @@ test("reloads Cursor aliases, but keeps the first Cursor restart settings (TP-47
   assert.deepEqual(relay.events(), [restart, reloaded]);
   await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
   await expectCursorText(await relay.send("cursor:new"), "Full fixture reply.");
-  assert.deepEqual(relay.calls.runs.flatMap(form => form.kind === "run" ? [form.model] : []),
-    ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"]);
+  assert.deepEqual(relay.models(), ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"].map(cursorModelLookups.selection));
 });
 
 test("reports a restart when a return to auto mode keeps the first Cursor binary path", async t => {
@@ -846,68 +827,61 @@ test("reports a restart when a return to auto mode keeps the first Cursor binary
   await relay.apply();
   assert.deepEqual(relay.events(), [restart, reloaded]);
   await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.prepare, 1);
+  assert.deepEqual([relay.calls.clients.length, relay.calls.starts], [1, 1]);
 });
 
 const cursorLimits = { allowPaidModels: false, maxConcurrentRuns: 1 };
 
-test("the first Cursor reload owns one record through rejection, removal, re-add, and shutdown", async t => {
-  const entered = barrier();
-  const pipe = new PassThrough();
-  t.after(() => { pipe.destroy(); });
-  const relay = await cursorRig(t, { enabled: false }, { window: 256, firstRun: () => { entered.release(); return pipe; } });
+test("the first Cursor reload owns one host client through rejection, removal, re-add, and shutdown", async t => {
+  const relay = await cursorRig(t, { enabled: false }, { window: 256, heldRuns: 1 });
   await expectError(await relay.send(), 400, relay.off);
   await relay.apply(cursorLimits);
+  assert.deepEqual(relay.calls.clients, []);
   const old = relay.send();
-  try {
-    await entered.wait();
-    assert.deepEqual(relay.calls.starts, [Number(new URL(relay.url).port)]);
-    assert.equal(relay.calls.prepare, 1);
-    assert.equal(relay.calls.workspaces, 1);
-    await relay.apply({ ...cursorLimits, maxRunOutputTokens: -1 });
-    const countPath = "/v1/messages/count_tokens";
-    const count = await relay.send(cursorModel, countPath);
-    assert.equal(count.status, 200);
-    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    await relay.apply({ enabled: false });
-    const long = { messages: [{ role: "user", content: "x".repeat(1024) }] };
-    for (const path of ["/v1/messages", countPath]) {
-      await expectError(await relay.send(cursorModel, path), 400, relay.off);
-      await expectError(await relay.send(cursorModel, path, long), 400, relay.off);
-    }
-    assert.equal(relay.calls.closes, 0);
-    assert.equal(relay.calls.stops, 0);
-    assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded]);
-
-    await relay.apply({ ...cursorLimits, maxConcurrentRuns: 2 });
-    await expectError(await relay.send(), 429, concurrencyRefusal);
-    for (const path of ["/v1/messages", countPath]) {
-      await expectError(await relay.send(cursorModel, path, long), 413, "request body exceeds 256 bytes");
-    }
-    assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded, restart, reloaded]);
-    pipe.end(frames(init, assistant("Old run finished."), result).join(""));
-    await expectCursorText(await old, "Old run finished.");
-    await expectCursorText(await relay.send(), "Full fixture reply.");
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.prepare, 1);
-    assert.equal(relay.calls.workspaces, 1);
-    await relay.apply({ enabled: false });
-    await relay.shutdownProviders();
-    await relay.shutdownProviders();
-    assert.equal(relay.calls.closes, 1);
-  } finally {
-    pipe.destroy();
-    await old.catch(() => {});
+  void old.catch(() => {});
+  await until("the first run", () => relay.commands("send").length === 1);
+  const oneOwner = () => {
+    assert.deepEqual(relay.calls.clients, [Number(new URL(relay.url).port)]);
+    assert.deepEqual([relay.calls.starts, relay.fake.children.length], [1, 1]);
+  };
+  oneOwner();
+  await relay.apply({ ...cursorLimits, maxRunOutputTokens: -1 });
+  const countPath = "/v1/messages/count_tokens";
+  const count = await relay.send(cursorModel, countPath);
+  assert.equal(count.status, 200);
+  assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
+  await relay.apply({ enabled: false });
+  const long = { messages: [{ role: "user", content: "x".repeat(1024) }] };
+  for (const path of ["/v1/messages", countPath]) {
+    await expectError(await relay.send(cursorModel, path), 400, relay.off);
+    await expectError(await relay.send(cursorModel, path, long), 400, relay.off);
   }
+  assert.deepEqual([relay.commands("shutdown").length, relay.commands("cancel").length], [0, 0]);
+  assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded]);
+
+  await relay.apply({ ...cursorLimits, maxConcurrentRuns: 2 });
+  // An equal request would be a request for the busy chat.
+  await expectError(await relay.send(cursorModel, "/v1/messages", { messages: [{ role: "user", content: "other" }] }), 429, concurrencyRefusal);
+  for (const path of ["/v1/messages", countPath]) {
+    await expectError(await relay.send(cursorModel, path, long), 413, "request body exceeds 256 bytes");
+  }
+  assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded, restart, reloaded]);
+  await relay.speak(1, say("Old run finished."), END);
+  await expectCursorText(await old, "Old run finished.");
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  oneOwner();
+  await relay.apply({ enabled: false });
+  await relay.shutdownProviders();
+  await relay.shutdownProviders();
+  assert.equal(relay.commands("shutdown").length, 1);
+  oneOwner();
 });
 
-test("an empty Cursor block restores the same record after removal", async t => {
+test("an empty Cursor block restores the same host and chat after removal", async t => {
   const relay = await cursorRig(t, cursorLimits);
   const first = await relay.send(cursorModel);
   assert.equal(first.status, 200);
   const { content } = outputSchema.parse(await first.json());
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 1);
 
   await relay.apply({ enabled: false });
   await expectError(await relay.send(cursorModel), 400, relay.off);
@@ -916,22 +890,20 @@ test("an empty Cursor block restores the same record after removal", async t => 
     { role: "user", content: "fixture" }, { role: "assistant", content }, { role: "user", content: "next" },
   ] });
 
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 1);
   await expectCursorText(next, "Full fixture reply.");
-  const resumed = relay.calls.runs.at(-1);
-  assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
+  assert.deepEqual([relay.calls.clients.length, relay.calls.starts], [1, 1]);
+  assert.deepEqual([relay.commands("create").length, relay.commands("send").length], [1, 2]);
 });
 
 test("removal of the paid key refuses the next paid request after a reload", async t => {
   const relay = await cursorRig(t, { allowPaidModels: true });
   await expectCursorText(await relay.send(paidModel), "Full fixture reply.");
-  assert.equal(relay.calls.runs.length, 1);
+  assert.equal(relay.calls.runs, 1);
 
   await relay.apply({});
 
   await expectError(await relay.send(paidModel), 400, paidRefusal);
-  assert.equal(relay.calls.runs.length, 1);
+  assert.equal(relay.calls.runs, 1);
   assert.deepEqual(relay.events(), [reloaded]);
 });
 
@@ -944,50 +916,37 @@ for (const cursor of [{ allowPaidModels: false }, undefined]) {
     const count = await relay.send(paidModel, "/v1/messages/count_tokens");
     assert.equal(count.status, 200);
     assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    assert.deepEqual(relay.calls.starts, []);
-    assert.equal(relay.calls.prepare, 0);
-    assert.equal(relay.calls.workspaces, 0);
-    assert.deepEqual(relay.calls.runs, []);
+    assert.deepEqual(relay.calls, { clients: [], starts: 0, runs: 0 });
   });
 }
 
 test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
   const captured = barrier();
-  const fake = createFakeHost();
-  const stateDir = await mkdtemp(join(tmpdir(), "reload-cursor-"));
-  cleanUp(t, () => rm(stateDir, { recursive: true, force: true }));
-  const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 },
-    { sdk: { createHost: () => fake.host, stateDir, clock: fake.clock } });
-  const sent = () => fake.children.flatMap(({ commands }) => commands.flatMap((command) => command.kind === "send" ? [command.chat] : []));
-  const speak = async (runs: number) => {
-    await until(`run ${runs}`, () => sent().length === runs);
-    await settle();
-    fake.child().emit(sent()[runs - 1] ?? 0, ...[chunkA, chunkB, "c".repeat(200)].map(say));
-  };
+  const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 }, { heldRuns: 2 });
+  const chunks = [chunkA, chunkB, "c".repeat(200)].map(say);
   relay.onCapture(() => captured.release());
   const old = holdUpload(relay.url, paidModel);
   try {
     await captured.wait();
     await relay.apply({ allowPaidModels: false, maxRunOutputTokens: 50 });
     await expectError(await relay.send(paidModel), 400, paidRefusal);
-    assert.equal(fake.children.length, 0);
+    assert.equal(relay.calls.starts, 0);
     old.release();
-    await speak(1);
+    await relay.speak(1, ...chunks);
     const first = await old.reply;
     assert.equal(first.status, 200);
     assert.deepEqual(outputSchema.parse(await first.json()), {
       stop_reason: "max_tokens", content: [{ type: "text", text: chunkA + chunkB }], usage: { output_tokens: 100 },
     });
-    assert.equal(sent().length, 1);
+    assert.equal(relay.calls.runs, 1);
     const pending = relay.send();
-    await speak(2);
+    await relay.speak(2, ...chunks);
     const next = await pending;
     assert.equal(next.status, 200);
     assert.deepEqual(outputSchema.parse(await next.json()), {
       stop_reason: "max_tokens", content: [{ type: "text", text: chunkA }], usage: { output_tokens: 50 },
     });
-    assert.deepEqual(fake.child().commands.flatMap((command) => command.kind === "create" ? [command.model] : []),
-      ["claude-opus-5-5-high", "composer-2.5"].map(cursorModelLookups.selection));
+    assert.deepEqual(relay.models(), ["claude-opus-5-5-high", "composer-2.5"].map(cursorModelLookups.selection));
     assert.deepEqual(relay.events(), [reloaded]);
   } finally { old.close(); }
 });
@@ -998,7 +957,7 @@ test("a first Cursor start still serves each view after removal and re-add", asy
   const captured = barrier();
   const relay = await cursorRig(t, { enabled: false }, { firstPrepare: async () => { entered.release(); await permit.wait(); } });
   await relay.apply({ allowPaidModels: true });
-  assert.deepEqual(relay.calls.starts, []);
+  assert.deepEqual(relay.calls.clients, []);
   relay.onCapture(() => captured.release());
   const old = relay.send(paidModel);
   try {
@@ -1011,91 +970,91 @@ test("a first Cursor start still serves each view after removal and re-add", asy
     const count = await relay.send(paidModel, "/v1/messages/count_tokens");
     assert.equal(count.status, 200);
     assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.workspaces, 0);
-    assert.equal(relay.calls.runs.length, 0);
+    assert.deepEqual([relay.calls.starts, relay.fake.children.length], [1, 0]);
     permit.release();
     await expectCursorText(await old, "Full fixture reply.");
-    assert.equal(relay.calls.runs.length, 1);
-    assert.equal(relay.calls.workspaces, 1);
+    assert.deepEqual([relay.calls.clients.length, relay.calls.starts, relay.calls.runs], [1, 1, 1]);
+    assert.deepEqual(relay.models(), [cursorModelLookups.selection("claude-opus-5-5-high")]);
     assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
   } finally { permit.release(); await old.catch(() => {}); }
 });
 
 test("Cursor re-add waits for the retry interval and retries only on a valid Messages request", async t => {
-  const relay = await cursorRig(t, { enabled: false }, { firstMissing: true });
+  const relay = await cursorRig(t, { enabled: false }, { firstPrepare: async () => "sdk_missing" });
   await relay.apply(cursorLimits);
-  await expectError(await relay.send(), 503, cursorBinaryMissing);
+  await expectError(await relay.send(), 503, cursorSdkMissing);
   await relay.apply({ enabled: false });
   await expectError(await relay.send(), 400, relay.off);
   await relay.apply(cursorLimits);
-  relay.advanceCursorClock(29_999);
-  await expectError(await relay.send(), 503, cursorBinaryMissing);
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 0);
-  assert.equal(relay.calls.runs.length, 0);
+  await relay.fake.advance(29_999);
+  await expectError(await relay.send(), 503, cursorSdkMissing);
+  assert.deepEqual([relay.calls.starts, relay.fake.children.length], [1, 0]);
 
-  relay.advanceCursorClock(1);
+  await relay.fake.advance(1);
   const count = await relay.send(cursorModel, "/v1/messages/count_tokens");
   assert.equal(count.status, 200);
   assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
   await expectError(await relay.send(cursorModel, "/v1/messages", { max_tokens: 0 }), 400,
     "The request is not a valid Cursor Messages request.");
   await expectError(await relay.send(paidModel), 400, paidRefusal);
-  assert.equal(relay.calls.starts.length, 1);
+  assert.equal(relay.calls.starts, 1);
 
   await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.starts.length, 2);
-  assert.equal(relay.calls.workspaces, 1);
-  assert.equal(relay.calls.runs.length, 1);
+  assert.deepEqual([relay.calls.clients.length, relay.calls.starts, relay.fake.children.length, relay.calls.runs], [1, 2, 1, 1]);
 });
 
-test("Cursor retries after setup rejects with a state folder error", async t => {
-  const relay = await cursorRig(t, cursorLimits, { firstPrepare: async () => { throw new Error("Fixture setup failure"); } });
-  await expectError(await relay.send(), 503, cursorStateFolder);
-  relay.advanceCursorClock(30_000);
+test("Cursor retries after a state folder error", async t => {
+  const relay = await cursorRig(t, cursorLimits, { firstPrepare: async () => "state_folder" });
+  await expectError(await relay.send(), 503, CURSOR_SESSION_ERRORS.state_folder.text);
+  await relay.fake.advance(30_000);
   await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.starts.length, 2);
-  assert.equal(relay.calls.workspaces, 1);
+  assert.deepEqual([relay.calls.starts, relay.fake.children.length], [2, 1]);
 });
 
-test("a Cursor start timeout does not overlap the old workspace sweep or use its result", async t => {
+test("a Cursor start that hangs gives each request its timeout, and no second start overlaps it", async t => {
   const release = barrier();
-  const relay = await cursorRig(t, { requestTimeoutMs: 500 }, { firstWorkspace: () => release.wait() });
+  const relay = await cursorRig(t, cursorLimits, { firstPrepare: () => release.wait() });
   try {
-    await expectError(await relay.send(), 504, cursorStartTimeout);
-    assert.equal(relay.calls.workspaces, 1);
-    relay.advanceCursorClock(30_000);
-    await expectError(await relay.send(), 504, cursorStartTimeout);
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.runs.length, 0);
+    for (let i = 0; i < 2; i++) {
+      const reply = relay.send();
+      let answered = false;
+      void reply.then(() => { answered = true; }, () => {});
+      await until("the start", () => relay.calls.starts === 1 && relay.fake.pending() > 0);
+      await relay.fake.advance(99_999);
+      assert.equal(answered, false);
+      await relay.fake.advance(1);
+      await expectError(await reply, 504, CURSOR_SESSION_ERRORS.start_timeout.text);
+    }
+    assert.deepEqual([relay.calls.starts, relay.fake.children.length], [1, 0]);
   } finally { release.release(); }
-  await setImmediate();
-  assert.equal(relay.calls.runners, 0, "A timed-out sweep must not create a runner");
 
   await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.starts.length, 2);
-  assert.equal(relay.calls.workspaces, 2);
-  assert.equal(relay.calls.runs.length, 1);
+  // The late host serves this request. No run started for the timed-out requests.
+  assert.deepEqual([relay.calls.starts, relay.fake.children.length, relay.calls.runs], [1, 1, 1]);
 });
 
 test("Cursor does not retry an eligible failed start after provider close", async t => {
-  const relay = await cursorRig(t, cursorLimits, { firstMissing: true });
-  await expectError(await relay.send(), 503, cursorBinaryMissing);
-  relay.advanceCursorClock(30_000);
+  const relay = await cursorRig(t, cursorLimits, { firstPrepare: async () => "sdk_missing" });
+  await expectError(await relay.send(), 503, cursorSdkMissing);
+  await relay.fake.advance(30_000);
   await relay.shutdownProviders();
 
   await expectError(await relay.send(), 503, "The relay is shutting down.");
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 0);
-  assert.equal(relay.calls.runs.length, 0);
+  assert.deepEqual([relay.calls.starts, relay.fake.children.length], [1, 0]);
 });
 
 test("the relay child exits cleanly with a Cursor retry pending", async t => {
-  const relay = await startRelayChild({ env: { PATH: "", SUBSWITCH_LIMIT_RECORDING: "0" } });
-  t.after(relay.cleanup);
+  const install = installCursorServe();
+  cleanUp(t, () => install.remove());
+  install.configure({ failImport: true });
+  const relay = await startRelayChild({ install, config: { anthropic: { baseUrl: "http://127.0.0.1:9" } },
+    env: { CURSOR_API_KEY: HOST_KEY, SUBSWITCH_LIMIT_RECORDING: "0" } });
+  cleanUp(t, relay.cleanup);
   await relay.waitFor("subswitch ready");
-  await expectError(await post(`http://127.0.0.1:${relay.port}`, cursorModel), 503, cursorBinaryMissing);
+  for (let i = 0; i < 2; i++) {
+    await expectError(await post(`http://127.0.0.1:${relay.port}`, cursorModel), 503, CURSOR_SESSION_ERRORS.sdk_incompatible.text);
+  }
+  assert.equal(install.hosts().length, 1);
 
   const deadline = new AbortController();
   try {
@@ -1103,6 +1062,7 @@ test("the relay child exits cleanly with a Cursor retry pending", async t => {
     const exit = await Promise.race([relay.exited, delay(3000, "relay still active", { signal: deadline.signal })]);
     assert.deepEqual(exit, [0, null]);
   } finally { deadline.abort(); }
+  assert.doesNotMatch(relay.stderr, /Network call refused/);
 });
 
 test("shutdown stops publication and Cursor starts before provider close completes", async t => {
@@ -1111,12 +1071,13 @@ test("shutdown stops publication and Cursor starts before provider close complet
   let stopBeforeBuild = () => {};
   let reads = 0;
   let starts = 0;
+  const missing = missingCursorSdkDeps();
   const relay = await watched(t, { ...files.source, load: parse => {
     const loaded = files.source.load(parse);
     reads++;
     stopBeforeBuild();
     return loaded;
-  } }, { providerDeps: { cursor: { prepare: async () => { starts++; return err("binary_missing"); } } } });
+  } }, { providerDeps: { cursor: { ...missing, createHost: options => { starts++; return missing.createHost(options); } } } });
   let stopped: Promise<void> | undefined;
   stopBeforeBuild = () => { stopped = relay.shutdownProviders(); };
   await files.write({ providers: { cursor: cursorLimits } });
@@ -1174,35 +1135,28 @@ test("the Codex stream keeps the start ping interval after a file edit", async t
   assert.deepEqual(relay.events(), [restart, reloaded]);
 });
 
-test("requests cannot publish a reload while the Cursor registry close is open", async t => {
+test("requests cannot publish a reload while the Cursor close is open", async t => {
   const relay = await cursorRig(t, cursorLimits);
   await expectCursorText(await relay.send(), "Full fixture reply.");
   await relay.apply({ enabled: false });
-  const entered = barrier();
-  const release = barrier();
-  const closeAll = CursorRegistry.prototype.closeAll;
-  const hold = t.mock.method(CursorRegistry.prototype, "closeAll", async function (this: CursorRegistry, deadline: number) {
-    entered.release();
-    await release.wait();
-    await closeAll.call(this, deadline);
-  });
+  relay.fake.muted.add("shutdown");
+  let closed = false;
   const stop = relay.shutdownProviders();
   try {
-    await entered.wait();
+    void stop.then(() => { closed = true; });
+    await until("the stop of the host", () => relay.commands("shutdown").length === 1);
     await relay.write(cursorLimits);
     relay.nextGate();
     await expectError(await relay.send(), 400, relay.off);
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.runs.length, 1);
+    assert.deepEqual([closed, relay.calls.starts, relay.calls.runs], [false, 1, 1]);
     assert.deepEqual(relay.events(), [reloaded]);
   } finally {
-    release.release();
+    relay.fake.child().close();
     await stop;
-    hold.mock.restore();
   }
 });
 
-test("Cursor resumes an idle chat after re-add but refuses it after expiry", async t => {
+test("Cursor resumes an idle chat after re-add, and starts a new chat with the full history after expiry", async t => {
   const settings = { ...cursorLimits, conversationIdleMs: 1000 };
   const relay = await cursorRig(t, settings);
   const fields = (value: unknown) => Object.keys(z.record(z.string(), z.unknown()).parse(value)).sort();
@@ -1235,13 +1189,13 @@ test("Cursor resumes an idle chat after re-add but refuses it after expiry", asy
   const next = await relay.send(cursorModel, "/v1/messages", follow(assistantTurn.content, "next"));
   assert.equal(next.status, 200);
   const nextTurn = outputSchema.parse(await next.json());
-  const resumed = relay.calls.runs.at(-1);
-  assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
-  relay.expired();
+  assert.deepEqual([relay.commands("create").length, relay.commands("send").length], [1, 2]);
+  await relay.fake.advance(1_000);
   const history = [...follow(assistantTurn.content, "next").messages, { role: "assistant", content: nextTurn.content },
     { role: "user", content: "expired" }];
-  await expectError(await relay.send(cursorModel, "/v1/messages", { messages: history }), 400,
-    "The conversation history does not match an active Cursor session. Start a new session, or use /compact.");
-  assert.equal(relay.calls.runs.length, 2);
+  await expectCursorText(await relay.send(cursorModel, "/v1/messages", { messages: history }), "Full fixture reply.");
+  assert.deepEqual([relay.commands("create").length, relay.commands("send").length], [2, 3]);
+  const lines = relay.commands("send")[2]?.prompt.split("\n").slice(1).map(line => z.looseObject({ text: z.string() }).parse(JSON.parse(line)).text);
+  assert.deepEqual(lines, ["fixture", "Full fixture reply.", "next", "Full fixture reply.", "expired"]);
   assert.deepEqual(fields(await relay.ready()), healthBefore);
 });

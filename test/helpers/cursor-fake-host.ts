@@ -51,7 +51,7 @@ const createClock = () => {
 };
 
 /** One fake child process. It answers each command as a good host does, unless the test mutes the command. */
-const createChild = (folders: CursorHostFolders, muted: ReadonlySet<Kind>) => {
+const createChild = (folders: CursorHostFolders, muted: ReadonlySet<Kind>, play: () => readonly object[]) => {
   const [near, far] = duplexPair();
   const events = new EventEmitter();
   const commands: CursorParentToHost[] = [];
@@ -105,6 +105,9 @@ const createChild = (folders: CursorHostFolders, muted: ReadonlySet<Kind>) => {
       case "shutdown":
         reply(command, { kind: "ack" });
         return close();
+      case "send":
+        reply(command, { kind: "ack" });
+        return emit(command.chat, ...play());
       default: return reply(command, { kind: "ack" });
     }
   };
@@ -136,6 +139,8 @@ export type FakeHostChild = ReturnType<typeof createChild>;
 
 interface FakeOptions extends Partial<Pick<CursorHostDeps, "auth" | "prepare" | "spawn">> {
   readonly mute?: readonly Kind[];
+  /** Give the events of the next run. With no such function, the test sends them. */
+  readonly play?: () => readonly object[];
 }
 
 /** The host client with fake children, folders and time. */
@@ -155,7 +160,7 @@ export const createFakeHost = (options: FakeOptions = {}) => {
     clock: time.clock,
     ...options,
     spawn: (folders) => {
-      const child = createChild(folders, muted);
+      const child = createChild(folders, muted, options.play ?? (() => []));
       children.push(child);
       return options.spawn?.(folders) ?? child.process;
     },
