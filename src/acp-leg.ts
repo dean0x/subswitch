@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { AcpBridgeOwner } from "./acp-bridge.js";
 import type { AcpClientDeps, AcpFact, createAcpClient } from "./acp-client.js";
-import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession } from "./acp-conversation.js";
+import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession, AcpSubmitResult } from "./acp-conversation.js";
 import type { AcpToolUse } from "./acp-history.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { isBridgeName, type McpHttpServer } from "./acp-rpc.js";
@@ -55,10 +55,12 @@ export interface AcpLegProfile<E extends string, H> {
   readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools">) =>
     Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel">;
   readonly createConversations: (deps: LegDeps<E, H>) => {
-    readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => Result<void, Code<E>>;
+    readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => AcpSubmitResult<LegError<E>>;
     readonly close: () => Promise<void>;
   };
   readonly createRecorder: (stateDir: string, port: number, logger: Pick<Logger, "log">) => Recorder;
+  /** By default a repeat uses the first row and its fixed text. */
+  readonly repeatFailure?: (error: Code<E>, detail: string | undefined) => { readonly error: Code<E>; readonly detail?: string };
 }
 
 interface LegOptions<W extends Workspace, E extends string, H> extends Pick<LegDeps<E, H>, "now" | "onStart"> {
@@ -270,7 +272,7 @@ const startSession = <W extends Workspace, E extends string, H>(
 
 export const createAcpLeg = <W extends Workspace, E extends string, H>(profile: AcpLegProfile<E, H>, options: LegOptions<W, E, H>):
 ProviderHandler & { close(): Promise<void> } => {
-  const { errors, events, createConversations, createRecorder } = profile;
+  const { errors, events, repeatFailure, createConversations, createRecorder } = profile;
   const { pingIntervalMs, logger, now, onStart, probe } = options;
   const scheduleGroupCheck = options.scheduleGroupCheck ?? ((ms, check) => {
     const timer = setInterval(check, ms).unref();
@@ -321,8 +323,11 @@ ProviderHandler & { close(): Promise<void> } => {
       const { reply, done } = createReply<LegError<E>>(res, model, object(parsed)?.stream === true, pingIntervalMs, profile);
       const admitted = conversations.submit(model, parsed, reply);
       if (!admitted.ok) {
-        report(admitted.error);
-        reply.fail(admitted.error);
+        const { error, detail } = admitted.repeat === true
+          ? (repeatFailure?.(admitted.error, admitted.detail) ?? { error: admitted.error })
+          : admitted;
+        report(error);
+        reply.fail(error, detail);
       }
       await done;
       return undefined;

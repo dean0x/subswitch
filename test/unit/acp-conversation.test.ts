@@ -28,7 +28,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
   usageScope: "prompt", maxTurnCalls: 8,
   lostResults: () => "refuse",
-  reuseAfterCancel: true,
+  reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
 
@@ -254,7 +254,7 @@ for (const classify of [true, false]) {
 }
 
 for (const keep of [true, false]) {
-  it(`returns start details once and keeps the fault only when enabled: ${keep}`, async () => {
+  it(`keeps start failure detail only when the profile keeps the fault: ${keep}`, async () => {
     const h = rig({ keepStartFault: () => keep }, {}, { start: async (context) => {
       context.onFailure("sample_error", "fixed detail");
       return err("sample_error");
@@ -263,22 +263,26 @@ for (const keep of [true, false]) {
     await tick();
     assert.deepEqual(first.errors, [["sample_error", "fixed detail"]]);
     const next = h.submit([user("next")]);
-    assert.deepEqual(next.submitted, keep ? err("sample_error") : ok(undefined));
+    assert.deepEqual(next.submitted, keep ? { ...err("sample_error"), detail: "fixed detail" } : ok(undefined));
   });
 }
 
-it("returns the first stream error code for a non-stream request and starts a new stream", async () => {
-  const h = rig();
-  const body = [user("same")];
-  const { peer: p } = await begin(h, { stream: true }, "same");
-  p.text("open");
-  p.context.onFailure("sample_error", "fixed detail");
-  await tick();
-  assert.deepEqual(h.submit(body).submitted, err("sample_error"));
-  assert.deepEqual(h.submit(body, { stream: true }).submitted, ok(undefined));
-  await tick();
-  assert.equal(h.peers.length, 2);
-});
+for (const repeat of ["non_stream", "any"] as const) {
+  it(`keeps the first stream failure according to repeat mode ${repeat}`, async () => {
+    const h = rig({ repeat });
+    const body = [user("same")];
+    const { peer: p } = await begin(h, { stream: true }, "same");
+    p.text("open");
+    p.context.onFailure("sample_error", "fixed detail");
+    await tick();
+    const failure = { ...err("sample_error"), detail: "fixed detail", repeat: true };
+    assert.deepEqual(h.submit(body).submitted, failure);
+    const stream = h.submit(body, { stream: true });
+    assert.deepEqual(stream.submitted, repeat === "any" ? failure : ok(undefined));
+    await tick();
+    assert.equal(h.peers.length, repeat === "any" ? 1 : 2);
+  });
+}
 
 it("bounds the failure store and expires it at sixty seconds", async () => {
   const h = rig();
@@ -337,7 +341,7 @@ it("uses a repeat record before it checks the now-lost result", async () => {
   p.text("open");
   p.context.onFailure("sample_error");
   await tick();
-  assert.deepEqual(h.submit(messages).submitted, err("sample_error"));
+  assert.deepEqual(h.submit(messages).submitted, { ...err("sample_error"), repeat: true });
 });
 
 const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {

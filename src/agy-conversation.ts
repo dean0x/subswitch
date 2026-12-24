@@ -4,7 +4,7 @@ import { agyAdmitsTool, agyBridgeTool, agyToolName, trackAgyViolation, type AgyH
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_TOOL_ID_PREFIX } from "./agy-history.js";
 import { agyMaxTurnCalls } from "./agy-limits.js";
-import { ok } from "./result.js";
+import { err, ok } from "./result.js";
 import { resolveGeminiEffort } from "./gemini-models.js";
 
 export type AgyConversationReply = AcpConversationReply<AgyErrorCode>;
@@ -13,8 +13,8 @@ export interface AgyConversationDeps extends AcpConversationDeps<AgyErrorCode, A
   readonly reportPrevention?: (result: AgyPrevention, hook: AgyHookEvidence, searchWeb: boolean) => void;
 }
 
-export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyConversationDeps) =>
-  createAcpConversations<AgyErrorCode, AgyHookEvidence>(limits, deps, {
+export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyConversationDeps) => {
+  const manager = createAcpConversations<AgyErrorCode, AgyHookEvidence>(limits, deps, {
     toolIdPrefix: AGY_TOOL_ID_PREFIX,
     conversationIdPrefix: "agy-",
     resolveModel: (model, effort) => resolveGeminiEffort(model, effort).id,
@@ -25,6 +25,7 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
     usageScope: "prompt",
     lostResults: () => "refuse",
+    repeat: "non_stream",
     reuseAfterCancel: true,
     classifyEnd: (end) => ok(end),
     keepStartFault: (error) => error !== "relay_shutting_down" && error !== "model_unavailable",
@@ -35,3 +36,10 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
       } };
     },
   });
+  const submit: typeof manager.submit = (...args) => {
+    const result = manager.submit(...args);
+    // Only the original error row goes out on a repeat or an attempt during the start delay.
+    return result.ok ? result : err(result.error);
+  };
+  return { ...manager, submit };
+};
