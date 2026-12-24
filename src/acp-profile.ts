@@ -53,7 +53,7 @@ export interface AcpPartialCalls {
 export interface AcpProfile<E extends string = never> {
   /** With this, only a report of the class `agent` ends the turn. Without it, each unexpected report does. The parts include those of earlier reports. */
   readonly classifyReport?: (update: ObjectValue, parts: ObjectValue, bridge: string) => AcpReportClass;
-  /** True if the parts name a tool, and only the agent can run it. */
+  /** True if only the agent can run the tool of these parts. A call with an input and no name also counts. */
   readonly namesOwnTool?: (parts: ObjectValue, bridge: string) => boolean;
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
   readonly selectModel: boolean;

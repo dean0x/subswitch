@@ -8,7 +8,7 @@ import {
 import { createAcpFailures } from "./acp-failures.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpAgentBudget, AcpClientError, AcpPartialCalls, AcpPermissionDecision, AcpProfile, AcpSkipSource, AcpStopRecord, AcpStopSource } from "./acp-profile.js";
-import { toolCallId, type McpToolResult } from "./acp-rpc.js";
+import { hidesReport, toolCallId, type McpToolResult } from "./acp-rpc.js";
 import { ACP_TOKEN_BYTES, usageDelta, estimateUsage, readCounts, type AcpCounts, type AcpLimitBasis, type AcpUsage, type AcpUsageSample } from "./acp-usage.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -659,6 +659,7 @@ export const createAcpConversations = <E extends string, H = never>(
         const block = object(update.content);
         if (block?.type !== "text" || typeof block.text !== "string") {
           if (policy.classifyReport === undefined) stopAt(slot, "text_form");
+          else if (hidesReport(update.content)) violate(slot, "text_form", undefined, update);
           else noteSkip(slot, "text_form");
           return;
         }

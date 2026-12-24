@@ -58,7 +58,7 @@ const wire = (t: TestContext, script: Script = {}, context?: Parameters<AcpConve
     onPermissionRejected: (id, reason, ownTool) => context?.onPermissionRejected(id, reason, ownTool),
     onStop: source => context?.onStop?.(source), onSkip: source => context?.onSkip?.(source),
   });
-  return { sent, failures, client, send, time, stops: () => stops,
+  return { sent, failures, client, send, time, raw: (line: string) => stdout.write(line), stops: () => stops,
     open: (wanted = model, timeoutMs = 1_000) => client.open({ cwd: "/sample", model: wanted, server, timeoutMs }),
     prompt: (text: string) => client.prompt([{ type: "text", text }], 10_000),
     finish: (stopReason = "end_turn") => send({ id: lastId("session/prompt"), result: { stopReason } }),
@@ -474,8 +474,7 @@ for (const [bad, blocked] of [
     const asked = await opened(t);
     asked.client.permission(bad, [allowOnce, { kind: "reject_always", optionId: "always" }, rejectOnce]);
     assert.deepEqual(asked.client.answer(), selected("no"));
-    // A request with no name can be for a client tool.
-    (blocked && !("_meta" in bad && bad._meta === undefined) ? stops : goesOn)(asked.f);
+    (blocked ? stops : goesOn)(asked.f);
     const reported = await opened(t);
     reported.client.send(report(bad));
     (blocked ? stops : goesOn)(reported.f);
@@ -814,7 +813,11 @@ for (const [label, frames] of [
   ["a failed own tool after a failed client call", [update("tool_call_update", { ...directCall, toolCallId: "call", status: "failed" }),
     report(named("exec", { status: "failed" })), unnamed("in_progress")]],
   ["an update with a message ID", [{ ...report(ownCall), id: 7 }]], ["an update with a null ID", [{ ...report(ownCall), id: null }]],
+  ["a reply with an unknown ID", [{ id: 99, result: ownCall, sessionUpdate: "tool_call" }]],
+  ["a message part that is a tool call", [update("agent_message_chunk", { content: { type: "tool_call", ...ownCall } })]],
+  ["a failed own tool of a second session", [{ method: "session/update", params: { sessionId: "second", update: { sessionUpdate: "tool_call_update", ...named("exec", { status: "failed" }) } } }]],
   ["a report outside the update", [{ method: "session/update", params: { sessionId: created.sessionId, sessionUpdate: "tool_call", ...ownCall } }]],
+  ["a list of parameters", [{ method: "session/update", params: [{ sessionId: created.sessionId, update: { sessionUpdate: "tool_call", ...ownCall } }] }]],
   ["a list of updates", [{ method: "session/update", params: { sessionId: created.sessionId, update: [{ sessionUpdate: "tool_call", ...ownCall }] } }]],
 ] as const) {
   it(`stops on ${label}`, async t => {
@@ -845,6 +848,21 @@ for (const [label, frame] of [
   });
 }
 
+const clientName = (fields: object): boolean => {
+  const name = object(object(fields)?._meta)?.[nameKey];
+  return object(fields)?.name === undefined && (name === "mcp_call_tool" || String(name).startsWith(`mcp__${bridgeName}__`));
+};
+
+it("stops on a list that is nested too deep for a check, and does not throw", async t => {
+  const f = wire(t);
+  assert.ok((await f.open()).ok);
+  const running = f.prompt("sample");
+  const depth = 20_000;
+  f.raw(`{"jsonrpc":"2.0","method":"session/update","params":${"[".repeat(depth)}${"]".repeat(depth)}}\n`);
+  assert.equal((await running).ok, false);
+  assert.equal(f.stops(), 1);
+});
+
 const diff = { type: "diff", path: "fixture.txt", newText: "text" };
 for (const [label, fields, blocked] of [
   ["no name", {}, false], ["a built-in name", named("exec"), false], ["a built-in name and input", named("exec", { rawInput: {} }), false],
@@ -865,10 +883,11 @@ for (const [label, fields, blocked] of [
   ["too many error texts", named("read", { content: Array.from({ length: 9 }, () => textPart()) }), true],
 ] as const) {
   for (const [kind, status] of [["tool_call_update", "failed"], ["tool_call", "failed"], ["tool_call_update", "cancelled"]] as const) {
-    it(`${blocked ? "stops on" : "ignores"} a first ${kind} with status ${status} and ${label}`, async t => {
+    const stopped = blocked || (status === "cancelled" && !clientName(fields));
+    it(`${stopped ? "stops on" : "ignores"} a first ${kind} with status ${status} and ${label}`, async t => {
       const { f, client } = await opened(t);
       client.send(update(kind, { ...fields, toolCallId: "other", status }));
-      (blocked ? stops : goesOn)(f);
+      (stopped ? stops : goesOn)(f);
     });
   }
 }

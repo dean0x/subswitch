@@ -1,6 +1,6 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind, AcpSkipSource, AcpStopSource } from "./acp-profile.js";
-import { isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
+import { hidesReport, isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -64,8 +64,6 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onSkip?: (source: AcpSkipSource) => void;
 }
 
-/** A report in an unknown form can hide a tool of the agent. */
-const hidesReport = (frame: unknown): boolean => JSON.stringify(frame)?.includes("tool_call") === true;
 const isToolReport = (kind: unknown): boolean => kind === "tool_call" || kind === "tool_call_update";
 const isPeerError = (error: ObjectValue | undefined): error is AcpPeerError =>
   typeof error?.code === "number" && Number.isSafeInteger(error.code);
@@ -181,8 +179,12 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (profile.classifyReport !== undefined && update !== undefined && !checkSession("update", update)) return;
     const tool = update !== undefined && (update.toolCallId !== undefined || isToolReport(update.sessionUpdate));
     if (profile.classifyReport === undefined) failAt(source, source === "update_before_prompt" && isToolReport(update?.sessionUpdate) ? "builtin_tool_blocked" : "acp_protocol");
-    else if (tool && profile.classifyReport(update, merge(update, undefined), deps.bridgeName) === "agent") failAt(source, "builtin_tool_blocked");
-    else skip(source);
+    else {
+      const kind = tool ? profile.classifyReport(update, merge(update, undefined), deps.bridgeName) : "client";
+      // The relay keeps no call IDs of a second session. So a refused tool there also counts.
+      if (kind === "agent" || (kind === "refused" && source === "update_session")) failAt(source, "builtin_tool_blocked");
+      else skip(source);
+    }
   };
   let resolvedModel: string | undefined;
   const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
@@ -256,13 +258,14 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     }
     identities.set(callId, { tool: known?.tool === null ? null : tool, parts, reported: true });
   };
-  const receiveUpdate = (params: ObjectValue | undefined): void => {
+  const receiveUpdate = (input: unknown): void => {
+    const params = object(input);
     const update = object(params?.update);
     const id = params?.sessionId;
     const kind = update?.sessionUpdate;
     if (update === undefined || typeof kind !== "string" || typeof id !== "string") {
       const known = update !== undefined && typeof kind === "string";
-      if (!known && profile.classifyReport !== undefined && hidesReport(params)) failAt("update_form", "builtin_tool_blocked");
+      if (!known && profile.classifyReport !== undefined && hidesReport(input)) failAt("update_form", "builtin_tool_blocked");
       else strayUpdate("update_form", update);
       return;
     }
@@ -293,13 +296,17 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
         if (profile.classifyReport !== undefined && hidesReport(frame)) failAt("client_method_id", "builtin_tool_blocked");
         else skipOrFail("client_method_id");
       }
-      else if (frame.method === "session/update") receiveUpdate(object(frame.params));
+      else if (frame.method === "session/update") receiveUpdate(frame.params);
       return;
     }
     const call = typeof frame.id === "number" ? pending.get(frame.id) : undefined;
     const error = object(frame.error);
     const result = object(frame.result);
-    if (!call) { skipOrFail("reply_id"); return; }
+    if (!call) {
+      if (profile.classifyReport !== undefined && hidesReport(frame)) failAt("reply_id", "builtin_tool_blocked");
+      else skipOrFail("reply_id");
+      return;
+    }
     if (Object.hasOwn(frame, "error") === Object.hasOwn(frame, "result")) { failAt("reply_form"); return; }
     if (isPeerError(error)) {
       // Keep the peer error as the first cause when that error stops the child.

@@ -43,3 +43,9 @@ export interface McpHttpServer {
 
 export const toolCallId = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 && value.length <= 256 ? value : undefined;
+
+/** A report in an unknown form can hide a tool of the agent. */
+export const hidesReport = (frame: unknown): boolean => {
+  // A frame that is nested too deep throws. The relay can not check it, so it counts as a report.
+  try { return JSON.stringify(frame)?.includes('"tool_call') === true; } catch { return true; }
+};

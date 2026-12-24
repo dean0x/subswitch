@@ -92,11 +92,12 @@ const isClientCall = (parts: ObjectValue, bridge: string): boolean => {
   return names.length > 0 && names.every(name => isClientName(name, bridge))
     && (server === undefined || server === bridge || !names.some(name => acceptedNames.has(name)));
 };
-const namesOwnTool = (parts: ObjectValue, bridge: string): boolean => namesOf(parts).length > 0 && !isClientCall(parts, bridge);
+const namesOwnTool = (parts: ObjectValue, bridge: string): boolean =>
+  (namesOf(parts).length > 0 || !isEmpty(parts.rawInput)) && !isClientCall(parts, bridge);
 const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string): AcpReportClass => {
   if (isClientCall(parts, bridge)) return "client";
-  const failed = update.status === "failed" || update.status === "cancelled";
-  return failed && isEmpty(update.rawInput) && isEmpty(update.locations) && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
+  // A cancelled tool did start. A failed one can also be a wrong name.
+  return update.status === "failed" && isEmpty(update.rawInput) && isEmpty(update.locations) && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
 };
 
 // Devin knows its own tool names, and the text of the client uses the short names. A wrong name costs one failed call.
