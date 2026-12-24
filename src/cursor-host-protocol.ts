@@ -9,6 +9,9 @@ export const CURSOR_CHANNEL_LIMITS = {
   promptBytes: 4 * MiB,
   toolInputBytes: 256 * KiB,
   toolResultBytes: MiB,
+  /** The limits of one tool list. */
+  tools: 256,
+  toolDescriptionBytes: 64 * KiB,
   runEvents: 65_536,
 } as const;
 
@@ -40,7 +43,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 // The decoder checks the JSON tree before Zod. Do not validate arbitrary tool values recursively in Zod.
 const jsonObject = z.custom<CursorJsonObject>(isRecord);
 const compactJsonFits = (value: object, limit: number): boolean => Buffer.byteLength(JSON.stringify(value)) <= limit;
-const tool = z.strictObject({ name: toolName, description: text(64 * KiB).optional(), inputSchema: jsonObject });
+const tool = z.strictObject({ name: toolName, description: text(CURSOR_CHANNEL_LIMITS.toolDescriptionBytes).optional(), inputSchema: jsonObject });
 const result = z.strictObject({
   content: z.array(z.strictObject({ type: z.literal("text"), text: text(CURSOR_CHANNEL_LIMITS.toolResultBytes) })).max(MAX_JSON_ARRAY),
   isError: z.boolean(),
@@ -63,7 +66,7 @@ const message = <K extends string, S extends z.ZodRawShape>(kind: K, fields: S) 
 const parentSchema = z.discriminatedUnion("kind", [
   // The parent computes the trusted SDK roots. The host checks them again.
   message("hello", { auth, roots: z.array(absolutePath).min(1).max(8), store: absolutePath }),
-  message("create", { ...chat, model: modelSelection, tools: z.array(tool).max(256) }),
+  message("create", { ...chat, model: modelSelection, tools: z.array(tool).max(CURSOR_CHANNEL_LIMITS.tools) }),
   message("send", { ...chat, prompt: text(CURSOR_CHANNEL_LIMITS.promptBytes), maxOutputTokens: positiveId.max(328_000) }),
   message("answer", { ...chat, call: positiveId, result }),
   message("cancel", { ...chat, runOperationId: positiveId }),
