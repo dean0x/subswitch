@@ -458,6 +458,20 @@ for (const bad of [
 const nameKey = "cognition.ai/inferenceToolName";
 const named = (name: string, fields: object = {}) => ({ toolCallId: "call", _meta: { [nameKey]: name }, ...fields });
 const otherServer = "ssbcdefghijklmnop";
+
+// The order of the reports in live run 2.
+for (const name of ["Read", `mcp__${bridgeName}__Read`, "shell_command"]) it(`accepts the full list call, then stops on a call named ${name}`, async t => {
+  const f = manager(t);
+  assert.ok(f.submit().ok);
+  await tick();
+  const client = f.client(), list = { toolCallId: "list", _meta: { [nameKey]: "mcp_list_tools" } };
+  client.send(report({ ...list, rawInput: { server_name: bridgeName } }), ...["in_progress", "in_progress", "completed"].map(status =>
+    update("tool_call_update", { ...list, status })));
+  await tick();
+  assert.deepEqual([f.failures, f.stopped()], [[], 0]);
+  client.send(report(named(name, { rawInput: {} })));
+  assert.deepEqual([f.failures, f.uses, f.stopped()], [["builtin_tool_blocked"], [], 1]);
+});
 const acceptedCalls = [
   ["mcp_call_tool", { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "Write" }],
   ["mcp_list_servers", {}, { server_name: bridgeName }],
