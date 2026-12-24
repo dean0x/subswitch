@@ -47,10 +47,15 @@ type KeyPresence = "present" | "absent" | "unknown";
 
 const confirmedMissing = (): ApiKeyResult => ({ ok: false, error: "missing", confirmed: true });
 
-const parseKey = (raw: string, source: KeySource): ApiKeyResult => {
+export const parseApiKeyFormat = (raw: string): Result<string, "malformed"> => {
   const key = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
   if (key.length < 16 || key.length > 512 || /[^\x21-\x7E]/.test(key)) return err("malformed");
-  return ok({ key, source });
+  return ok(key);
+};
+
+const parseKey = (raw: string, source: KeySource): ApiKeyResult => {
+  const result = parseApiKeyFormat(raw);
+  return result.ok ? ok({ key: result.value, source }) : result;
 };
 
 /** Report the env key state without its value or a Keychain call. */
