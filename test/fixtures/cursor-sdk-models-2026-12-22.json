@@ -1,0 +1,1396 @@
+[
+  {
+    "id": "claude-fable-5-2",
+    "variants": [
+      {
+        "params": {
+          "context": "300k",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "max",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "max",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "claude-haiku-5-5",
+    "variants": [
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "reasoning_effort": "low"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "reasoning_effort": "high"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "reasoning_effort": "max"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "reasoning_effort": "low"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "reasoning_effort": "high"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "reasoning_effort": "max"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "reasoning_effort": "low"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "reasoning_effort": "high"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "reasoning_effort": "max"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "reasoning_effort": "low"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "reasoning_effort": "high"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "reasoning_effort": "max"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "claude-opus-5",
+    "variants": [
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "300k",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "false",
+          "context": "1m",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "max",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "300k",
+          "effort": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "max",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "thinking": "true",
+          "context": "1m",
+          "effort": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "claude-opus-5-5",
+    "variants": [
+      {
+        "params": {
+          "context": "300k",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "max",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "effort": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "max",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "effort": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "claude-sonnet-5-5",
+    "variants": [
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "low"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "high"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "max"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "low"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "high"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "max"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "composer-2.5",
+    "variants": [
+      {
+        "params": {
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "fast": "false"
+        },
+        "maxMode": false
+      }
+    ]
+  },
+  {
+    "id": "gemini-4-carbon",
+    "variants": [
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "low"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "high"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "low"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "high"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "gemini-4-neon",
+    "variants": [
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "low"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "high"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "300k",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "low"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "medium"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "high"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning_effort": "xhigh"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "gpt-6.3-astra",
+    "variants": [
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "low",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "medium",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "high",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "max",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "272k",
+          "reasoning": "max",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "low",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "medium",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "high",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "max",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "1m",
+          "reasoning": "max",
+          "fast": "true"
+        },
+        "maxMode": true
+      }
+    ]
+  },
+  {
+    "id": "grok-4.5",
+    "variants": [
+      {
+        "params": {
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": false
+      }
+    ]
+  },
+  {
+    "id": "grok-4.6",
+    "variants": [
+      {
+        "params": {
+          "effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "low",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "high",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": false
+      }
+    ]
+  },
+  {
+    "id": "grok-4.7",
+    "variants": [
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "low",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "low",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "high",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "high",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "256k",
+          "reasoning_effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": false
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "low",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "low",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "medium",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "medium",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "high",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "high",
+          "fast": "true"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "xhigh",
+          "fast": "false"
+        },
+        "maxMode": true
+      },
+      {
+        "params": {
+          "context": "500k",
+          "reasoning_effort": "xhigh",
+          "fast": "true"
+        },
+        "maxMode": true
+      }
+    ]
+  }
+]
