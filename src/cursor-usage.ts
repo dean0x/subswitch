@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
+import type { AcpConversationDeps } from "./acp-conversation.js";
 import { isCursorModelId } from "./cursor-models.js";
 import type { Logger } from "./logger.js";
 import { PrivateJsonlWriter } from "./private-jsonl-writer.js";
@@ -30,6 +31,19 @@ export type CursorTokenCounts = Pick<CursorUsageSample, "inputTokens" | "outputT
 
 export const sumCursorUsage = (usage: CursorTokenCounts): number =>
   usage.inputTokens + usage.outputTokens + usage.cacheWriteTokens;
+
+type EngineSample = Parameters<NonNullable<AcpConversationDeps["recordUsage"]>>[0];
+const OUTCOMES = {
+  end_turn: "end_turn", max_tokens: "max_tokens", cancelled: "stopped", refusal: "error", error: "error",
+} as const satisfies Readonly<Record<EngineSample["outcome"], CursorUsageSample["outcome"]>>;
+
+/** Give a sample of the shared engine the form of the usage file. */
+export const toCursorUsage = (
+  { model, inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0, source, outcome }: EngineSample,
+): CursorUsageSample => ({
+  model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+  source: source === "acp" ? "result" : source, outcome: OUTCOMES[outcome],
+});
 
 interface EstimateInput {
   readonly promptBytes: number;
@@ -74,7 +88,7 @@ export class CursorUsageRecorder {
     }, logger);
   }
 
-  /** Call once after each CLI run. Do not wait for disk I/O on the reply path. */
+  /** Call once after each run. Do not wait for disk I/O on the reply path. */
   record({ model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, source, outcome }: CursorUsageSample): void {
     const ts = new Date(this.now()).toJSON();
     const record = cursorUsageRecordSchema.safeParse({

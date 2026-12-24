@@ -26,7 +26,7 @@ export interface CursorStartup {
 }
 
 export interface CursorCliDeps {
-  readonly prepare: (port: number, binaryPath: string | undefined) => Promise<Result<CursorStartup, CursorErrorCode>>;
+  readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>>;
   readonly prepareWorkspaces?: typeof prepareCursorWorkspaces;
   readonly now?: () => number;
   readonly onStart?: (port: number) => void;
@@ -83,7 +83,7 @@ export const createCursorCliProvider = (ownedPort: () => number | undefined, swe
   let registry: CursorRegistry | undefined;
   const now = deps.now ?? systemClock.monotonic;
   const prepare = async (port: number, settings: CursorRestartSettings, signal: AbortSignal): Promise<CursorReady> => {
-    const inputs = await deps.prepare(port, settings.binaryPath);
+    const inputs = await deps.prepare(port);
     if (!inputs.ok) return inputs;
     if (signal.aborted) return err("startup_timeout");
     const { stateDir, runnerFor, entryPath, probe } = inputs.value;

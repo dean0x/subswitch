@@ -12,12 +12,12 @@ const post = (url: string, path: string, model: string) => fetch(`${url}${path}`
   signal: AbortSignal.timeout(5000),
 });
 
-it("records and throws on a default Cursor test dep call (TP-112)", async () => {
+it("records and throws on a default Cursor test dep call (TP-112)", () => {
   const refused: string[] = [];
   const { cursor } = refusingProviderDeps(refused);
 
-  await assert.rejects(cursor.prepare(3000), { message: "Unexpected Cursor start: inject the Cursor deps" });
-  assert.deepEqual(refused, ["cursor.prepare"]);
+  assert.throws(() => cursor.createHost(), { message: "Unexpected Cursor start: inject the Cursor deps" });
+  assert.deepEqual(refused, ["cursor.createHost"]);
 });
 
 const notOptedIn = {

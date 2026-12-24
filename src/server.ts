@@ -20,9 +20,12 @@ import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { isTrustedBinaryFile, type AppBundleTrustFs, type BinaryTrustFs } from "./binary-trust.js";
 import { selectCursorAuth } from "./cursor-auth.js";
 import { createCursorCliProvider, type CursorCliDeps, type CursorStartup } from "./cursor-cli-provider.js";
-import type { CursorHostDeps } from "./cursor-host.js";
+import type { CursorLegLimits } from "./cursor-handler.js";
+import { createCursorHost, type CursorHost, type CursorHostDeps } from "./cursor-host.js";
 import type { CursorHostClock } from "./cursor-host-connection.js";
 import { cursorHostEnv, cursorHostHome, prepareCursorHostFolders, removeCursorHostStore } from "./cursor-host-folders.js";
+import { createCursorLeg, createCursorView, type CursorLeg } from "./cursor-leg.js";
+import { CURSOR_SDK_CATALOG_JSON } from "./cursor-models.js";
 import { cursorRestartSettings, type CursorRestartSettings } from "./cursor-profile.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import {
@@ -30,6 +33,7 @@ import {
 } from "./cursor-runner.js";
 import { locateCursorSdk } from "./cursor-sdk-loader.js";
 import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
+import { CursorUsageRecorder } from "./cursor-usage.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
 import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec } from "./api-key-reader.js";
 import { storeKeychainKey, type KeychainWriteExec } from "./api-key-store.js";
@@ -69,7 +73,7 @@ import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
   authFallbackSourceAllowed, authFallbackSourceErrors, credentialKeyProvider, directRequestable, parseCredentialUrl,
   routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
-  type Config, type CredentialKindTable, type LoadConfigResult, type RoutingDestination,
+  type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -199,7 +203,8 @@ export interface ProviderDepsById {
   readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
-  readonly cursor: CursorCliDeps;
+  /** The CLI form is only for the old live check. With no deps, only the SDK route runs. */
+  readonly cursor: CursorCliDeps | CursorSdkDeps;
   readonly zai: ApiKeyLegDeps;
   readonly agy: {
     readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
@@ -540,6 +545,10 @@ export const liveCursorCommandDeps = async (options: Parameters<typeof liveCurso
 
 const CURSOR_HOST_ENTRY = fileURLToPath(new URL("./cursor-sdk-host.js", import.meta.url));
 
+const liveCursorClock: CursorHostClock = {
+  now: systemClock.monotonic, after: (ms, run) => scheduleRoutingTimer(systemClock, run, ms),
+};
+
 /** The one place that starts the SDK host. These deps start nothing before the first request of the client. */
 export const liveCursorHostDeps = ({
   env = process.env, home = homedir(), hostEntry = CURSOR_HOST_ENTRY, locate = locateCursorSdk, modelCatalog, ...options
@@ -563,10 +572,53 @@ export const liveCursorHostDeps = ({
     cwd: folders.cwd, env: cursorHostEnv(env, folders, modelCatalog), shell: false, stdio: ["ignore", "ignore", "ignore", "pipe"],
   }),
   release: removeCursorHostStore,
-  clock: options.clock ?? {
-    now: systemClock.monotonic, after: (ms, run) => scheduleRoutingTimer(systemClock, run, ms),
-  },
+  clock: options.clock ?? liveCursorClock,
 });
+
+export interface CursorSdkDeps {
+  /** Make the host client of the relay. It starts nothing before its first request. */
+  readonly createHost: (options: Pick<Parameters<typeof liveCursorHostDeps>[0], "scope" | "sweep" | "modelCatalog">) => CursorHost;
+  /** The state folder of Subswitch. It also holds the folders of the host. */
+  readonly stateDir: string;
+  readonly clock: CursorHostClock;
+}
+
+const liveCursorSdkDeps = (env: Readonly<NodeJS.ProcessEnv> = process.env, home = homedir()): CursorSdkDeps => ({
+  createHost: (options) => createCursorHost(liveCursorHostDeps({ ...options, env, home })),
+  stateDir: subswitchStatePath(env, home),
+  clock: liveCursorClock,
+});
+
+const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean, logger: Logger,
+  { createHost, stateDir, clock }: CursorSdkDeps) => {
+  let runtime: { readonly host: CursorHost; readonly usage: CursorUsageRecorder } | undefined;
+  let started: { readonly settings: CursorRestartSettings; readonly leg: CursorLeg } | undefined;
+  let closing: Promise<void> | undefined;
+  const openHost = (): Result<CursorHost, "host_start_failed"> => {
+    const port = ownedPort();
+    if (port === undefined) return err("host_start_failed");
+    runtime ??= { host: createHost({ scope: port, sweep, modelCatalog: CURSOR_SDK_CATALOG_JSON }),
+      usage: new CursorUsageRecorder(stateDir, port, logger) };
+    return ok(runtime.host);
+  };
+  // The leg ends its runs first. The host stops at the same time, because each one has its own limit below that of the relay.
+  const close = (): Promise<void> => closing ??= waitForProviderCloses([
+    (started?.leg.close() ?? Promise.resolve()).then(() => runtime?.usage.flush()),
+    runtime?.host.stop() ?? Promise.resolve(),
+  ]);
+  const viewFor = (provider: CursorProviderConfig, limits: CursorLegLimits, pingIntervalMs: number): ProviderHandler => {
+    const settings = cursorRestartSettings(provider);
+    const leg: CursorLeg = createCursorLeg({ settings, pingIntervalMs, clock, logger, host: openHost,
+      onStart: () => { started ??= { settings, leg }; },
+      recordUsage: (sample) => { runtime?.usage.record(sample); } });
+    return createCursorView({ leg: () => started?.leg ?? leg, isClosing: () => closing !== undefined, close, logger }, limits);
+  };
+  return { get restartOnly() { return started?.settings; }, close, viewFor };
+};
+
+const bindCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean, logger: Logger,
+  deps: ProviderDepsById["cursor"] = liveCursorSdkDeps()) =>
+  "prepare" in deps ? createCursorCliProvider(ownedPort, sweep, logger, deps) : createCursorProvider(ownedPort, sweep, logger, deps);
 
 const acpSweepProcesses = { groupId: readRelayGroupId, startTime: readAcpProcessStartTime, signalGroup: signalAcpGroup };
 
@@ -807,7 +859,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorCliProvider>, ReturnType<typeof bindAgyProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof bindCursorProvider>, ReturnType<typeof bindAgyProvider>>>;
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
@@ -918,7 +970,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   let cursorHandler: ProviderHandler = cursorNotOptedInHandler;
   if (directRequestable(config, "cursor") && cursor !== undefined) {
     cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
-      ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
+      ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens }, config.limits.pingIntervalMs);
   }
   const agy = lifecycle.agy;
   let agyHandler: ProviderHandler = agyNotOptedIn;
@@ -1067,8 +1119,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!ollamaRuntime.ok) return err("Invalid Ollama address");
   const agyMcp = createAgyMcp();
   const lifecycle = createProviderLifecycle(
-    (ownedPort, sweep) => createCursorCliProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor
-      ?? { prepare: (_port, binaryPath) => resolveLiveCursor(binaryPath, process.env, homedir()) }),
+    (ownedPort, sweep) => bindCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
     (ownedPort, sweep) => bindAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
     ollamaRuntime.value,
   );

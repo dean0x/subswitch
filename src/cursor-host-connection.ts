@@ -13,7 +13,7 @@ const HEARTBEAT_MS = 5_000;
 /** Kill the host before the relay stops its wait for the providers. */
 const STOP_MS = PROVIDER_SHUTDOWN_MS - 250;
 /** The limit of each operation. The host has its own shorter limits, so a host that passes one of these does not work. */
-const DEADLINE_MS = {
+export const CURSOR_HOST_DEADLINE_MS = {
   start: 30_000, create: 65_000, command: 10_000, cancel: 5_000, endAfterCancel: 10_000, close: 15_000,
   modelList: 35_000, login: 26 * MINUTE_MS, run: 24 * 60 * MINUTE_MS + 5 * MINUTE_MS, heartbeat: 15_000,
 } as const;
@@ -171,7 +171,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     post({ kind: "heartbeat" }, {
       accept({ kind, operationId }) {
         operations.delete(operationId);
-        alive.set(DEADLINE_MS.heartbeat);
+        alive.set(CURSOR_HOST_DEADLINE_MS.heartbeat);
         return kind === "heartbeat";
       },
       lost() {},
@@ -183,8 +183,8 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     const run = chats.get(chat)?.run;
     if (run === undefined) return;
     run.cancelled ??= (async () => {
-      run.limit.set(DEADLINE_MS.endAfterCancel);
-      const confirmed = await request({ kind: "cancel", chat, runOperationId: run.operationId }, DEADLINE_MS.cancel, ack);
+      run.limit.set(CURSOR_HOST_DEADLINE_MS.endAfterCancel);
+      const confirmed = await request({ kind: "cancel", chat, runOperationId: run.operationId }, CURSOR_HOST_DEADLINE_MS.cancel, ack);
       if (!confirmed.ok) await run.ended;
     })();
     return run.cancelled;
@@ -213,7 +213,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
         if (kind === "ack") {
           started = true;
           // A cancel that came before this ack has a shorter limit.
-          if (state.run?.cancelled === undefined) limit.set(DEADLINE_MS.run);
+          if (state.run?.cancelled === undefined) limit.set(CURSOR_HOST_DEADLINE_MS.run);
           resolve(ok(queue.run));
           return true;
         }
@@ -231,17 +231,17 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     });
     if (!posted.ok) return resolve(posted);
     state.run = { operationId: posted.value, ended: queue.run.ended, limit };
-    limit.set(DEADLINE_MS.command);
+    limit.set(CURSOR_HOST_DEADLINE_MS.command);
   });
 
   return {
     /** Wait for ready. The key is only in this one command. */
     async start(hello: CursorHello): Answer<void> {
-      const started = await request({ kind: "hello", ...hello }, DEADLINE_MS.start, (message) => {
+      const started = await request({ kind: "hello", ...hello }, CURSOR_HOST_DEADLINE_MS.start, (message) => {
         if (message.kind === "start_fault") return err(message.code);
         if (message.kind !== "ready") return undefined;
         ready = true;
-        alive.set(DEADLINE_MS.heartbeat);
+        alive.set(CURSOR_HOST_DEADLINE_MS.heartbeat);
         beat.set(HEARTBEAT_MS);
         return ok(undefined);
       });
@@ -249,7 +249,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
       return !started.ok && started.error === "host_stopped" ? err("host_start_failed") : started;
     },
     async create(chat: number, { model, tools }: CursorChatOptions): Answer<number> {
-      return request({ kind: "create", chat, model, tools }, DEADLINE_MS.create, (message) => {
+      return request({ kind: "create", chat, model, tools }, CURSOR_HOST_DEADLINE_MS.create, (message) => {
         if (message.kind !== "ack") return undefined;
         chats.set(chat, { run: undefined });
         return ok(chat);
@@ -258,7 +258,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     send,
     async answer(chat: number, call: number, result: Command<"answer">["result"]): Answer<void> {
       if (!chats.has(chat)) return err("chat_ended");
-      return request({ kind: "answer", chat, call, result }, DEADLINE_MS.command, ack);
+      return request({ kind: "answer", chat, call, result }, CURSOR_HOST_DEADLINE_MS.command, ack);
     },
     cancel,
     /** The chat takes no new run from now on. The promise ends when the host removed it. */
@@ -267,13 +267,13 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
       const cancelled = cancel(chat);
       chats.delete(chat);
       await cancelled;
-      await request({ kind: "close", chat }, DEADLINE_MS.close, ack);
+      await request({ kind: "close", chat }, CURSOR_HOST_DEADLINE_MS.close, ack);
     },
-    signInState: (): Answer<CursorSignInState> => request({ kind: "sign_in_state" }, DEADLINE_MS.command,
+    signInState: (): Answer<CursorSignInState> => request({ kind: "sign_in_state" }, CURSOR_HOST_DEADLINE_MS.command,
       (message) => message.kind === "sign_in_state" ? ok(message.state) : undefined),
-    modelList: (): Answer<CursorModelList> => request({ kind: "model_list" }, DEADLINE_MS.modelList,
+    modelList: (): Answer<CursorModelList> => request({ kind: "model_list" }, CURSOR_HOST_DEADLINE_MS.modelList,
       (message) => message.kind === "model_list" ? ok(message.models) : undefined),
-    login: (showUrl: (url: string) => void): Answer<CursorLoginStatus> => request({ kind: "login" }, DEADLINE_MS.login, (message) => {
+    login: (showUrl: (url: string) => void): Answer<CursorLoginStatus> => request({ kind: "login" }, CURSOR_HOST_DEADLINE_MS.login, (message) => {
       if (message.kind === "login_end") return ok(message.status);
       if (message.kind !== "login_url") return undefined;
       showUrl(message.url);

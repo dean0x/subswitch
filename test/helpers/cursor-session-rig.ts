@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { createAcpConversations, type AcpConversationDeps, type AcpConversationLimits,
-  type AcpConversationPolicy, type AcpConversationReply } from "../../src/acp-conversation.js";
+  type AcpConversationReply } from "../../src/acp-conversation.js";
 import type { AcpToolUse } from "../../src/acp-history.js";
 import type { AcpUsage } from "../../src/acp-usage.js";
+import { CURSOR_POLICY } from "../../src/cursor-profile.js";
 import type { ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import { startCursorSession, type CursorCarry, type CursorSessionError, type CursorSessionOptions } from "../../src/cursor-session.js";
@@ -25,17 +26,6 @@ type Deps = AcpConversationDeps<CursorSessionError, never, CursorCarry>;
 const limits = { maxHeldCalls: 32, maxConversations: 4, maxLiveProcesses: 4, maxActivePrompts: 4,
   conversationIdleMs: 240 * MINUTE_MS, toolCallWindowMs: 150, startTimeoutMs: 90_000, requestTimeoutMs: 10 * MINUTE_MS,
   streamIdleTimeoutMs: 5 * MINUTE_MS, maxPromptBytes: 4 * 1024 * 1024, maxRunOutputTokens: 32_000 } satisfies AcpConversationLimits;
-/** The values that the route gives to the engine. */
-const policy: AcpConversationPolicy<never, CursorSessionError> = {
-  toolIdPrefix: "toolu_", conversationIdPrefix: "cursor-", resolveModel: (model) => model,
-  bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
-  admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
-  // The strictest form: each final status of a held call ends the chat.
-  finalStatus: ({ status }, open, held) => open < held && status !== "pending",
-  usageScope: "prompt", limitScope: "reply", fullSlots: "release_oldest_held", rotation: true, usageSource: "session",
-  maxTurnCalls: 256, lostResults: () => "restart", unmatchedResults: "end", rememberFailure: () => false,
-  reuseAfterCancel: true, repeat: "any", classifyEnd: (end) => ok(end), keepStartFault: () => false,
-};
 
 interface RigOptions extends Partial<AcpConversationLimits>, Partial<Pick<CursorSessionOptions, "maxConversationTokens">> {}
 
@@ -54,7 +44,7 @@ export const engineRig = ({ maxConversationTokens = 2_000_000, ...options }: Rig
       conversationIdleMs: engineLimits.conversationIdleMs, maxConversationTokens,
     }),
     report: (error) => { reports.push(error); }, recordUsage: (sample) => { records.push(sample); },
-  }, policy);
+  }, CURSOR_POLICY);
   const submit = async (messages: readonly object[], fields: ObjectValue = {}) => {
     const abort = new AbortController();
     const calls: AcpToolUse[] = [];
