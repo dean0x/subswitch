@@ -171,6 +171,7 @@ const CHILD_PROCESS_FILES: ReadonlyMap<string, string> = new Map([
   ["server.ts", "the live deps factories build the program runners"],
   ["run-action.ts", "run-action starts the client command that the user names"],
   ["relay-exec.ts", "starts the detached relay and runs launchctl"],
+  ["cursor-program-block.ts", "replaces each start function in the SDK host"],
 ]);
 const CHILD_PROCESS_MODULE = /(["'`])(?:node:)?child_process\1/;
 /** The Kimi file store module, and the name of its maker. Only the live Kimi factory may name it. */
@@ -579,9 +580,10 @@ it("shared ACP source control catches provider names in identifiers, comments an
 
 const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
 const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
+const CURSOR_PROGRAM_BLOCK = "cursor-program-block.ts";
 const cursorSourceViolations = (file: string, source: string): string[] => {
   const violations: string[] = [];
-  if (/(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
+  if (file !== CURSOR_PROGRAM_BLOCK && /(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
     violations.push("loads node:child_process");
   }
   if (file === CURSOR_MCP_ENTRY) {
@@ -645,6 +647,61 @@ it("Cursor flag control catches all three forbidden flag literals", () => {
   for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
     assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
   }
+});
+
+const CURSOR_SDK_LOADER = "cursor-sdk-loader.ts";
+const CURSOR_SDK_ERRORS_FILE = "cursor-sdk-errors.ts";
+const CURSOR_SDK_FILE = /^cursor-(?:sdk-[^/]*|host-protocol|program-block)\.ts$/;
+const CURSOR_SDK_PACKAGE = /(["'`])@cursor\/sdk(?:\/[^"'`]*)?\1/;
+const ERROR_TEXT = /\.(?:message|stack|cause)\b|\[\s*["'`](?:message|stack|cause)["'`]\s*\]|(?:\bString\(|\$\{)\s*(?:e|err|error|fault|reason)\s*[)}]|\b(?:e|err|error|fault|reason)\.toString\(|\{[^}]*\bmessage\b[^}]*\}\s*=/;
+const FORBIDDEN_SDK_OPTION = /\b(?:force|systemPrompt|CURSOR_HOST_APP_NAME)\b/;
+const START_ARGUMENT = /\bspawn(?:Sync)?\(\s*([^,)]*)/g;
+
+const cursorSdkViolations = (file: string, source: string): string[] => {
+  const violations: string[] = [];
+  if (file !== CURSOR_SDK_LOADER && CURSOR_SDK_PACKAGE.test(source)) violations.push("names the SDK package outside the loader");
+  if (!CURSOR_SDK_FILE.test(file)) return violations;
+  const errorText = source.split("\n").filter((line) => ERROR_TEXT.test(line)).length;
+  if (errorText > (file === CURSOR_SDK_ERRORS_FILE ? 1 : 0)) violations.push("reads SDK error text outside the refusal check");
+  if (FORBIDDEN_SDK_OPTION.test(source)) violations.push("uses a forbidden SDK option");
+  if (file === CURSOR_PROGRAM_BLOCK && [...source.matchAll(START_ARGUMENT)].some(([, path]) => path !== "NO_PROGRAM")) {
+    violations.push("starts a path that the caller gives");
+  }
+  return violations;
+};
+
+it("AC-28: the SDK host source keeps its rules", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  for (const file of ["cursor-sdk-host.ts", "cursor-sdk-run.ts", "cursor-sdk-chats.ts", CURSOR_SDK_LOADER, CURSOR_SDK_ERRORS_FILE, CURSOR_PROGRAM_BLOCK]) {
+    assert.ok(files.includes(file) && CURSOR_SDK_FILE.test(file), file);
+  }
+  assert.match(readSrc(CURSOR_SDK_LOADER), CURSOR_SDK_PACKAGE);
+  assert.match(readSrc(CURSOR_SDK_ERRORS_FILE), ERROR_TEXT);
+  assert.equal([...readSrc(CURSOR_PROGRAM_BLOCK).matchAll(START_ARGUMENT)].length, 2);
+  for (const file of files) assert.deepEqual(cursorSdkViolations(file, readSrc(file)), [], file);
+});
+
+it("AC-28 control: catches an SDK load outside the loader", () => {
+  for (const sample of ['import { Agent } from "@cursor/sdk";', "const sdk = await import('@cursor/sdk/sqlite');", 'require("@cursor/sdk/agent");']) {
+    for (const file of ["cursor-sdk-host.ts", "server.ts"]) assert.deepEqual(cursorSdkViolations(file, sample), ["names the SDK package outside the loader"]);
+  }
+});
+
+it("AC-28 control: catches SDK error text outside the one check", () => {
+  const samples = ["write(error.message);", 'log(error["message"]);', "const { message } = error;", "log(String(error));", "log(`${fault}`);", "log(reason.toString());", "log(error.stack);", "throw error.cause;"];
+  for (const sample of samples) assert.deepEqual(cursorSdkViolations("cursor-sdk-run.ts", sample), ["reads SDK error text outside the refusal check"], sample);
+  assert.deepEqual(cursorSdkViolations(CURSOR_SDK_ERRORS_FILE, "a.message;"), []);
+  assert.notDeepEqual(cursorSdkViolations(CURSOR_SDK_ERRORS_FILE, "a.message;\nb.message;"), []);
+});
+
+it("AC-28 control: catches the forbidden SDK options and a program path of a caller", () => {
+  for (const sample of ["local: { force: true }", 'systemPrompt: { append: "x" }', 'env.CURSOR_HOST_APP_NAME = "x";']) {
+    assert.deepEqual(cursorSdkViolations("cursor-sdk-chats.ts", sample), ["uses a forbidden SDK option"], sample);
+  }
+  for (const sample of ["spawn(file, [], FIXED)", "spawnSync(...args)", "spawn(NO_PROGRAM, []); spawn(command, [])"]) {
+    assert.deepEqual(cursorSdkViolations(CURSOR_PROGRAM_BLOCK, sample), ["starts a path that the caller gives"], sample);
+  }
+  assert.deepEqual(cursorSourceViolations("cursor-sdk-run.ts", 'import { spawn } from "node:child_process";'), ["loads node:child_process"]);
 });
 
 /** Each src file that a program loads from its entry file. Type-only imports load nothing. */
