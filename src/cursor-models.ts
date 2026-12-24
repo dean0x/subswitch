@@ -207,9 +207,14 @@ export interface CursorModelLookups {
   readonly billing: typeof cursorBilling;
 }
 
-export const cursorModelLookups: CursorModelLookups = {
+export interface CursorSdkLookups extends CursorModelLookups {
+  readonly selection: typeof cursorSdkSelection;
+}
+
+export const cursorModelLookups: CursorSdkLookups = {
   version: (id) => versions.get(id),
   billing: cursorBilling,
+  selection: cursorSdkSelection,
 };
 
 /** Classify a final compiled ID. Unknown and unverified IDs do not qualify as paid IDs. */
