@@ -28,7 +28,7 @@ Claude Code keeps its agents, tools, permissions and execution loop.
 - **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
   Read the [Z.ai terms and setup](#zai-glm-coding-plan) first. The live protocol check is still pending.
 - **Claude Code → agy:** Opt in with `subswitch login agy` and use a listed `agy:` name.
-  See [agy (per-turn route)](#agy-per-turn-route).
+  This route is experimental. See [agy (per-turn route)](#agy-per-turn-route).
 - **Claude Code → Ollama:** Use an `ollama:` model name for [local models](#ollama-local-models).
   This route is on by default. A live check is still pending.
 
