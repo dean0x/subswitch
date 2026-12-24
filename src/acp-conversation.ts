@@ -16,6 +16,8 @@ import { withReferenceText, type OfferedList } from "./tool-search.js";
 
 const CANCEL_GRACE_MS = 5000;
 const EVICTION_WAIT_MS = 5000;
+const STOP_USAGE_WAIT_MS = 5000;
+const SHUTDOWN_USAGE_WAIT_MS = 2500;
 /** The longest wait for the parallel calls that the agent reported before the first one reached the bridge. */
 const REPORTED_CALL_WAIT_MS = 2000;
 const RECENT_IDS = 4096;
@@ -45,9 +47,13 @@ export interface AcpConversationReply<E extends string = never> {
 
 export type AcpCarry = null | boolean | number | string | readonly AcpCarry[] | { readonly [key: string]: AcpCarry };
 
+export type AcpSessionUsage = AcpUsage & { readonly cacheReadTokens?: number; readonly cacheWriteTokens?: number };
+type UsageSample = AcpUsageSample & AcpSessionUsage;
+
 export interface AcpSession<E extends string = never, H = never, C extends AcpCarry = never> {
   readonly bridgeName: string;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
+  /** A successful result confirms that the run has stopped. The session can still accept a new prompt. */
   readonly prompt: (text: string, timeoutMs: number | undefined) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
   readonly revoke: () => void;
@@ -55,6 +61,11 @@ export interface AcpSession<E extends string = never, H = never, C extends AcpCa
   readonly stop: (inspectEvidence?: boolean) => Promise<void>;
   readonly hookEvidence?: () => H;
   readonly rotation?: { readonly due: () => boolean; readonly carry: () => C };
+  readonly usage?: {
+    readonly reply: (estimate: AcpUsage) => AcpUsage;
+    /** Read the counts after the prompt ends or stop completes. */
+    readonly final: (estimate: AcpUsage) => AcpSessionUsage;
+  };
 }
 
 interface StartContext<E extends string, C extends AcpCarry> {
@@ -85,7 +96,7 @@ export interface AcpConversationDeps<E extends string = never, H = never, C exte
   /** The live check only: a bounded wait for the refusal of a blocked tool before the process stops. */
   readonly awaitRefusal?: () => Promise<void>;
   readonly report: (error: E | AcpConversationError) => void;
-  readonly recordUsage?: (sample: AcpUsageSample) => void;
+  readonly recordUsage?: (sample: UsageSample) => void;
 }
 
 type FailureDetail<E extends string> = { readonly error: E | AcpConversationError; readonly detail?: string };
@@ -115,6 +126,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly limitScope: "prompt" | "reply";
   readonly fullSlots: "refuse" | "release_oldest_held";
   readonly rotation: boolean;
+  readonly usageSource: "engine" | "session";
   readonly repeat: "non_stream" | "any";
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
@@ -337,20 +349,25 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
   };
   const usageFrom = (baseline: AcpCounts, turn: Turn): AcpUsage | undefined =>
     turn.latest === undefined ? undefined : usageDelta(baseline, turn.latest);
-  const segmentUsage = (turn: Turn): AcpUsage =>
-    (policy.usageScope === "prompt" ? usageFrom(turn.segment.baseline, turn) : undefined)
-    ?? estimateUsage(turn.segment.inputBytes, turn.segment.bytes);
+  const segmentUsage = (slot: Slot, turn: Turn): AcpUsage => {
+    const estimate = estimateUsage(turn.segment.inputBytes, turn.segment.bytes);
+    if (policy.usageSource === "session") return slot.session?.usage?.reply(estimate) ?? estimate;
+    return (policy.usageScope === "prompt" ? usageFrom(turn.segment.baseline, turn) : undefined) ?? estimate;
+  };
+  const trackUsageCap = policy.usageSource === "session" || policy.usageScope === "prompt";
   const overUsageCap = (turn: Turn, usage: AcpUsage): boolean => policy.limitScope === "reply"
     ? usage.outputTokens >= turn.segment.maxBytes / ACP_TOKEN_BYTES
     : usage.outputTokens > turn.segment.maxBytes / ACP_TOKEN_BYTES
     || (usageFrom(ZERO_COUNTS, turn)?.outputTokens ?? 0) > turn.maxBytes / ACP_TOKEN_BYTES;
-  const record = (slot: Slot, turn: Turn, outcome: AcpUsageSample["outcome"]): void => {
+  const record = (slot: Slot, turn: Turn, outcome: UsageSample["outcome"], session?: Session): void => {
     if (!turn.started || turn.recorded) return;
     turn.recorded = true;
-    const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateUsage(turn.inputBytes, turn.outputBytes);
-    deps.recordUsage?.({ model: slot.model, ...usage, outcome });
+    const estimate = estimateUsage(turn.inputBytes, turn.outputBytes);
+    const usage = policy.usageSource === "session" ? session?.usage?.final(estimate) : usageFrom(ZERO_COUNTS, turn);
+    deps.recordUsage?.({ model: slot.model, ...(usage ?? estimate), outcome });
   };
-  const stop = (slot: Slot, error?: Failure, cancel = true, replyError = true, detail?: string): void => {
+  const stop = (slot: Slot, error?: Failure, cancel = true, replyError = true, detail?: string,
+    outcome: UsageSample["outcome"] = error === undefined || error === "relay_shutting_down" ? "cancelled" : "error"): void => {
     if (slot.state.type === "dead" || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
     const prior = slot.state;
     phase(slot, { type: "closing", reason: "stop" });
@@ -368,14 +385,14 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     if (turn !== undefined) {
       stopTimers(turn);
       releaseIds(turn);
-      record(slot, turn, error === undefined ? "cancelled" : "error");
+      if (policy.usageSource === "engine") record(slot, turn, error === "relay_shutting_down" ? "error" : outcome);
     }
     const reportPrevention = (): void => {
       if (slot.violation === undefined) return;
       slot.violation.record?.report(() => session?.hookEvidence?.());
       delete slot.violation;
     };
-    slot.cleanup = Promise.resolve(stopped).then(() => {
+    const releaseSession = (): void => {
       reportPrevention();
       delete slot.session;
       delete slot.eviction;
@@ -386,7 +403,23 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       // A group can outlive the child exit and its bounded cleanup.
       if (slot.retained === undefined) release();
       else void slot.retained.then(release, () => { deps.report("process_exited"); });
-    }, () => { reportPrevention(); deps.report("process_exited"); });
+    };
+    const stopFailed = (): void => { reportPrevention(); deps.report("process_exited"); };
+    if (policy.usageSource === "session" && turn !== undefined && turn.started && !turn.recorded) {
+      const waitMs = error === "relay_shutting_down" ? SHUTDOWN_USAGE_WAIT_MS : STOP_USAGE_WAIT_MS;
+      slot.cleanup = new Promise<void>((resolve) => {
+        let waiting = true;
+        const finish = (finished?: Session): void => {
+          if (!waiting) return;
+          waiting = false;
+          disarm();
+          record(slot, turn, outcome, finished);
+          resolve();
+        };
+        const disarm = schedule(waitMs, () => { finish(); });
+        void Promise.resolve(stopped).then(() => { finish(session); releaseSession(); }, () => { finish(); stopFailed(); });
+      });
+    } else slot.cleanup = Promise.resolve(stopped).then(releaseSession, stopFailed);
     if (error !== undefined) {
       const failure = { error, ...(detail === undefined ? {} : { detail }) };
       if (prior.type === "starting" && policy.keepStartFault(error)) {
@@ -413,9 +446,9 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     return keyWithAssistant(turn.segment.key, turn.segment.parts.join(""), calls);
   };
   const maxOutput = (slot: Slot, turn: Turn, reply?: Reply): void => {
-    const usage = segmentUsage(turn);
-    record(slot, turn, "max_tokens");
-    stop(slot);
+    const usage = segmentUsage(slot, turn);
+    if (policy.usageSource === "engine") record(slot, turn, "max_tokens");
+    stop(slot, undefined, true, true, undefined, "max_tokens");
     reply?.usage?.(usage);
     reply?.end({ stopReason: "max_tokens" });
   };
@@ -512,8 +545,8 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       case "usage_update": {
         readUsage(turn, update.usage ?? update);
         const reply = replyOf(slot.state);
-        const usage = segmentUsage(turn);
-        if (policy.usageScope === "prompt" && (policy.limitScope !== "reply" || streaming) && overUsageCap(turn, usage)) maxOutput(slot, turn, reply);
+        const usage = segmentUsage(slot, turn);
+        if (trackUsageCap && (policy.limitScope !== "reply" || streaming) && overUsageCap(turn, usage)) maxOutput(slot, turn, reply);
         else reply?.usage?.(usage);
         return;
       }
@@ -590,7 +623,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       stopSilence(turn);
       if (policy.limitScope === "reply") stopDeadline(turn);
       clearReply(slot);
-      reply.usage?.(segmentUsage(turn));
+      reply.usage?.(segmentUsage(slot, turn));
       reply.tools(uses);
     });
   };
@@ -604,9 +637,10 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     readUsage(turn, result.value.usage);
     const state = slot.state;
     if (state.type === "closing" && state.reason === "cancel") {
-      record(slot, turn, "cancelled");
+      if (policy.usageSource === "engine") record(slot, turn, "cancelled");
       const assistant = assistantKey(turn, []);
       if (!policy.reuseAfterCancel || result.value.stopReason !== "cancelled" || !assistant.ok) { stop(slot); return; }
+      if (policy.usageSource === "session") record(slot, turn, "cancelled", slot.session);
       turn.segment.parts.length = 0;
       idle(slot, turn.segment.key, { count: turn.segment.count, assistant: assistant.value });
       deps.onCleanCancel?.();
@@ -617,9 +651,9 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     if (reply === undefined) return;
     const classified = policy.classifyEnd(result.value, { textBytes: turn.outputBytes, calls: turn.requests.size });
     if (!classified.ok) { stop(slot, classified.error); return; }
-    const usage = segmentUsage(turn);
+    const usage = segmentUsage(slot, turn);
     if (classified.value.stopReason === "max_tokens"
-      || (policy.limitScope === "reply" && policy.usageScope === "prompt" && overUsageCap(turn, usage))) { maxOutput(slot, turn, reply); return; }
+      || (policy.limitScope === "reply" && trackUsageCap && overUsageCap(turn, usage))) { maxOutput(slot, turn, reply); return; }
     stopTimers(turn);
     clearReply(slot);
     const key = assistantKey(turn, []);
@@ -627,7 +661,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     turn.segment.parts.length = 0;
     idle(slot, key.value);
     const reason = classified.value.stopReason;
-    record(slot, turn, reason === "max_turn_requests" ? "end_turn" : reason);
+    record(slot, turn, reason === "max_turn_requests" ? "end_turn" : reason, slot.session);
     reply.usage?.(usage);
     reply.end({ stopReason: reason });
   };
@@ -659,7 +693,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       turn.inputBytes = Buffer.byteLength(text);
       turn.segment.inputBytes = turn.inputBytes;
       turn.started = true;
-      reply.begin?.(segmentUsage(turn));
+      reply.begin?.(segmentUsage(slot, turn));
       silence(slot, turn);
       void session.prompt(text, policy.limitScope === "prompt" ? limits.requestTimeoutMs : undefined).then(
         (result) => dispatch(slot, { type: "end", turn, result }),
@@ -762,7 +796,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       baseline: turn.latest ?? ZERO_COUNTS, maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, turn.maxBytes) };
     phase(slot, { type: "answering", reply, key: base, entries });
     listen(slot, reply);
-    reply.begin?.(segmentUsage(turn));
+    reply.begin?.(segmentUsage(slot, turn));
     attest(slot, turn, "answer", () => {
       phase(slot, { type: "streaming", reply });
       silence(slot, turn);

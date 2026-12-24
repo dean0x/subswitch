@@ -26,7 +26,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
-  usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", rotation: false, maxTurnCalls: 8,
+  usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", rotation: false, usageSource: "engine", maxTurnCalls: 8,
   lostResults: () => "refuse",
   reuseAfterCancel: true, repeat: "non_stream",
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
@@ -45,8 +45,12 @@ const peer = (context: Parameters<Deps["start"]>[0]) => {
   let rotationDue = false;
   let carry = { tokens: 0 };
   const rotation = { due: () => rotationDue, carry: () => carry };
+  const usage = {
+    reply: () => ({ inputTokens: 30, outputTokens: 6, source: "estimate" as const }),
+    final: () => ({ inputTokens: 20, outputTokens: 7, cacheReadTokens: 9, cacheWriteTokens: 4, source: "acp" as const }),
+  };
   const session: AcpSession<"sample_error", never, Carry> = {
-    rotation,
+    rotation, usage,
     bridgeName: "ssabcdefghijklmnop", checkControls: async () => ok(undefined),
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
@@ -104,15 +108,17 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
   const submit = (messages: readonly object[], fields: ObjectValue = {}, model = "sample") => {
     const abort = new AbortController();
     const calls: AcpToolUse[] = [];
+    const counts: { readonly inputTokens: number }[] = [];
     const errors: [string, string | undefined][] = [];
     const ends: string[] = [];
     const text: string[] = [];
     const reply: AcpConversationReply<"sample_error"> = {
       signal: abort.signal, streamOpen: () => fields.stream === true && text.length > 0,
+      usage: (sample) => { counts.push(sample); },
       text: (delta) => { text.push(delta); }, tools: (batch) => { calls.push(...batch); },
       end: ({ stopReason }) => { ends.push(stopReason); }, fail: (code, detail) => { errors.push([code, detail]); },
     };
-    return { calls, errors, ends, text, abort,
+    return { calls, counts, errors, ends, text, abort,
       submitted: manager.submit(model, { model, max_tokens: 100, messages, tools: [tool], ...fields }, reply) };
   };
   return { submit, advance, getPeer, peers, reports, usage };
@@ -257,6 +263,57 @@ for (const rotation of [false, true]) {
     } else assert.deepEqual(first.peer.answers, [[1, "carry this result"]]);
   });
 }
+
+for (const usageSource of ["engine", "session"] as const) {
+  it(`uses counts from the configured source at the end of a run: ${usageSource}`, async () => {
+    const h = rig({ usageSource }, oneSlot);
+    const { peer: p, reply } = await begin(h);
+    p.usage(5);
+    assert.deepEqual(h.usage, []);
+    p.end();
+    await tick();
+    assert.deepEqual(reply.ends, ["end_turn"]);
+    assert.deepEqual(p.operations, []);
+    assert.equal(reply.counts.at(-1)?.inputTokens, usageSource === "engine" ? 2 : 30);
+    assert.deepEqual(h.usage, [usageSource === "engine"
+      ? { model: "sample", inputTokens: 2, outputTokens: 5, source: "acp", outcome: "end_turn" }
+      : { model: "sample", inputTokens: 20, outputTokens: 7, cacheReadTokens: 9, cacheWriteTokens: 4,
+        source: "acp", outcome: "end_turn" }]);
+  });
+}
+
+it("records a cancelled run once after cleanup even if the reply cannot write", async () => {
+  const h = rig({ usageSource: "session", reuseAfterCancel: false }, oneSlot);
+  const { peer: p, reply } = await begin(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  reply.abort.abort();
+  p.end("cancelled");
+  await tick();
+  assert.deepEqual(h.usage, []);
+  gate.resolve();
+  await tick();
+  assert.deepEqual(h.usage, [{ model: "sample", inputTokens: 20, outputTokens: 7, cacheReadTokens: 9,
+    cacheWriteTokens: 4, source: "acp", outcome: "cancelled" }]);
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
+});
+
+it("uses one estimate if final counts do not arrive within the cleanup bound", async () => {
+  const h = rig({ usageSource: "session" }, oneSlot);
+  const { peer: p } = await begin(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  p.context.onFailure("sample_error");
+  h.advance(4_999);
+  assert.deepEqual(h.usage, []);
+  h.advance(1);
+  assert.deepEqual(h.usage, [{ model: "sample", inputTokens: 28, outputTokens: 0, source: "estimate", outcome: "error" }]);
+  assert.deepEqual(h.submit([user("new chat")]).submitted, err("conversation_cap"));
+  gate.resolve();
+  await tick();
+  assert.equal(h.usage.length, 1);
+  assert.ok(h.submit([user("new chat")]).submitted.ok);
+});
 
 it("restarts the idle timer on a hidden thought", async () => {
   const h = rig({}, { streamIdleTimeoutMs: 50 });
