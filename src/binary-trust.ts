@@ -12,6 +12,8 @@ type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode"> & Parti
 
 export type BinaryTrustError = "missing_path" | "untrusted_path";
 
+export type TreeTrustFs = Pick<BinaryTrustFs, "lstat" | "realpath" | "uid" | "platform">;
+
 export interface BinaryTrustOptions {
   readonly allowMacApplications?: boolean;
 }
@@ -65,7 +67,9 @@ const homebrewPolicy = (folder: "Cellar" | "lib"): ParentPolicy =>
 const CELLAR_POLICY = homebrewPolicy("Cellar");
 const LIB_POLICY = homebrewPolicy("lib");
 
-const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs, policy: ParentPolicy): boolean => {
+const STRICT_LIB_POLICY: ParentPolicy = { ...LIB_POLICY, allowSticky: false };
+
+const allowsSharedParent = (parent: string, stat: BinaryStat, fs: TreeTrustFs, policy: ParentPolicy): boolean => {
   if (policy.allowSticky === true && (stat.mode & 0o1000) !== 0) return true;
   if (fs.platform !== "darwin" || stat.gid !== MAC_ADMIN_GID || (stat.mode & 0o7777) !== 0o775) return false;
   // A link target can keep dot segments. The caller refuses a parent that is a link, so this gives the actual path.
@@ -74,7 +78,7 @@ const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs,
 };
 
 const checkBinaryParents = (
-  directory: string, fs: BinaryTrustFs, uid: number, policy: ParentPolicy,
+  directory: string, fs: TreeTrustFs, uid: number, policy: ParentPolicy,
 ): boolean => {
   let parent = directory;
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
@@ -86,6 +90,28 @@ const checkBinaryParents = (
     parent = next;
   }
   return false;
+};
+
+/** Check an install-tree path without following links or allowing sticky shared parents. */
+export const resolveTrustedTreePath = (
+  candidate: string, kind: "directory" | "file", fs: TreeTrustFs,
+): Result<string, BinaryTrustError> => {
+  const uid = fs.uid;
+  if (uid === undefined || !isAbsolute(candidate) || normalize(candidate) !== candidate) return err("untrusted_path");
+  try {
+    if (!checkBinaryParents(dirname(candidate), fs, uid, STRICT_LIB_POLICY)) return err("untrusted_path");
+    const stat = fs.lstat(candidate);
+    const trusted = kind === "file" ? isTrustedBinaryFile(stat, uid)
+      : stat.isDirectory() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
+    if (!trusted) return err("untrusted_path");
+  } catch (cause) {
+    return err(isMissingPath(cause) ? "missing_path" : "untrusted_path");
+  }
+  try {
+    return fs.realpath(candidate) === candidate ? ok(candidate) : err("untrusted_path");
+  } catch {
+    return err("untrusted_path");
+  }
 };
 
 const checkFile = (

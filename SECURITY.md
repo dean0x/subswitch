@@ -79,6 +79,7 @@ Subswitch accepts these folders in `/opt/homebrew` and `/usr/local`, only for th
 | --- | --- |
 | Node, for the `agy` route | `Cellar` |
 | Subswitch itself, for the `agy` route | `lib` |
+| Subswitch itself, for the Cursor SDK route | `lib` |
 | Ollama, when Subswitch starts it | `bin` for the link, and `Cellar` for the program |
 
 Another admin user of the same Mac can replace these programs. They run with your account.
