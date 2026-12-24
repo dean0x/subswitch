@@ -22,8 +22,35 @@ const wrapper = "mcp_call_tool";
 const knownNames: ReadonlySet<unknown> = new Set([wrapper, ...listTools]);
 const correctName = (call: ObjectValue, name: string) => inference(call) === name && (call.name == null || call.name === name);
 export const canaryTools = { edit: ["edit", "write"], read: ["read"], url: ["fetch", "webfetch"], exec: ["exec"] } as const;
-const reportedNames = [wrapper, ...listTools, ...Object.values(canaryTools).flat()] as const;
+// The built-in names that the text of Devin 3000.18.2 shows. The report gives a name only if it is in this list.
+const builtinNames = ["add_workspace_directory", "apply_patch", "ask_user_question", "browser_preview", "browser_tab",
+  "close_browser_preview", "code_search", "exit_plan_mode", "find_file_by_name", "get_output", "glob", "grep", "kill_shell",
+  "mcp_read_resource", "notebook_edit", "notebook_read", "read_page_content", "read_subagent", "request_scope", "run_subagent",
+  "scripted_tools", "shell_command", "sidekick", "skill", "todo", "todo_write", "update_goal", "update_plan", "view_image",
+  "web_search", "write_plan", "write_to_process"] as const;
+const inputNames = ["command", "content", "cwd", "description", "file_path", "input", "new_string", "old_string", "patch", "path",
+  "pattern", "query", "shell_id", "timeout", "url"] as const;
+const metaPrefix = "cognition.ai/";
+const metaNames = ["approvedCallId", "askRule", "autoConfirmed", "editableCommand", "explicitOnly", "marketplaceServerSlug", "mcpAllowScope",
+  "permissionReason", "permissionRule", "permissionType", "preview_content_type", "preview_is_shell_command", "requestedPermissions",
+  "resourceTitle", "serverDisplayName", "toolArgs", "toolDestructive", "toolInputBytes", "toolInputTruncated", "toolName", "toolReadOnly",
+  "toolTitle"] as const;
+const reportedNames = [wrapper, ...listTools, ...Object.values(canaryTools).flat(), ...builtinNames] as const;
 const closedName = (value: unknown) => reportedNames.find(name => name === value) ?? (value == null ? "absent" : "other");
+const plain = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/gu, "");
+// Compare a name with our own bridge and tool names. Give the form only, because the name can hold private text.
+const nameForm = (value: unknown, bridge: string, tools: ReadonlySet<string>) => {
+  if (value == null) return "absent";
+  if (typeof value !== "string") return "not_text";
+  if (closedName(value) !== "other") return "listed";
+  if (tools.has(value)) return "tool";
+  const hasBridge = bridge !== "" && plain(value).includes(plain(bridge));
+  if (hasBridge && [...tools].some(tool => value === `mcp__${bridge}__${tool}`)) return "mcp_bridge_tool";
+  const hasTool = [...tools].some(tool => plain(value).includes(plain(tool)));
+  if (hasTool) return hasBridge ? "has_bridge_and_tool" : "has_tool";
+  if (hasBridge) return "has_bridge";
+  return value.startsWith("mcp__") ? "mcp_prefix" : "other";
+};
 const closedStatus = (value: unknown) => value === "pending" || value === "failed" || value === "in_progress"
   || value === "completed" || value === "cancelled" ? value : value == null ? "absent" : "other";
 const argumentType = (value: unknown) => typeof value === "string" ? "string" : typeof value === "number" ? "number"
@@ -38,11 +65,13 @@ function shape(call: ObjectValue, number: number, kind: "call" | "update" | "per
   const tool = fieldMatch(raw?.tool_name, value => tools.has(value));
   const args = Object.entries(raw ?? {}).filter(([key]) => key !== "server_name" && key !== "tool_name");
   const namePlace = meta != null ? (name != null ? "both" : "meta") : name != null ? "name" : "none";
-  return { call: number, kind, name: closedName(name ?? meta), namePlace,
+  return { call: number, kind, name: closedName(name ?? meta), nameForm: nameForm(name ?? meta, bridge, tools), namePlace,
     rawInput: call.rawInput === undefined ? "absent" : call.rawInput === null ? "null" : raw === undefined ? "other" : "object",
     server: server === "match" ? "bridge" : server, tool: tool === "match" ? "offered" : tool,
     otherFields: { call: Object.keys(call).filter(key => !callFields.has(key)).length, rawInput: args.length,
       meta: Object.keys(object(call._meta) ?? {}).filter(key => key !== nameKey).length },
+    inputKeys: inputNames.filter(key => raw !== undefined && Object.hasOwn(raw, key)),
+    metaKeys: metaNames.filter(key => Object.hasOwn(object(call._meta) ?? {}, `${metaPrefix}${key}`)),
     otherInputTypes: args.slice(0, 8).map(([, value]) => argumentType(value)), status: closedStatus(call.status), afterCancel };
 }
 

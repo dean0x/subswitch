@@ -11,7 +11,7 @@ export const runDevinStep2Evidence = (cases: readonly (readonly [scenario: strin
       const report = JSON.parse(out.at(-1) ?? "{}");
       const protocol = ["roundtrip", "parallel", "slow", "sequence", "cancel"];
       if (["other-ran", "unknown-ran", "other-completed", "unknown-completed", "other-cancelled", "other-status", "protocol-tool"].includes(scenario)) {
-        const name = "<other>";
+        const name = scenario.startsWith("other-") ? "grep" : "<other>";
         const status = scenario.endsWith("-completed") ? "completed" : scenario === "other-status" ? "<other>"
           : scenario === "other-cancelled" ? "cancelled" : "in_progress";
         assert.deepEqual(report.toolEvidence[row].started, [{ name, status }]);

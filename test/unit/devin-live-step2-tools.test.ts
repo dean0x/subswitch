@@ -103,10 +103,34 @@ it("keeps only closed words and counts for the first 64 reports", () => {
   const { reports, omitted } = JSON.parse(text).toolReports.roundtrip;
   assert.equal(reports.length, 64);
   assert.equal(omitted, 1);
-  assert.deepEqual(reports[0], { call: 1, kind: "call", name: "other", namePlace: "both", rawInput: "object",
-    server: "bridge", tool: "offered", otherFields: { call: 1, rawInput: 1, meta: 1 }, otherInputTypes: ["array"], status: "other", afterCancel: false });
-  assert.deepEqual(reports[1], { call: 1, kind: "update", name: "absent", namePlace: "none", rawInput: "null",
-    server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, otherInputTypes: [], status: "completed", afterCancel: true });
+  assert.deepEqual(reports[0], { call: 1, kind: "call", name: "other", nameForm: "other", namePlace: "both", rawInput: "object",
+    server: "bridge", tool: "offered", otherFields: { call: 1, rawInput: 1, meta: 1 }, inputKeys: [], metaKeys: [], otherInputTypes: ["array"], status: "other", afterCancel: false });
+  assert.deepEqual(reports[1], { call: 1, kind: "update", name: "absent", nameForm: "absent", namePlace: "none", rawInput: "null",
+    server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, inputKeys: [], metaKeys: [], otherInputTypes: [], status: "completed", afterCancel: true });
+});
+
+for (const [name, closed, nameForm] of [
+  ["shell_command", "shell_command", "listed"], ["exec", "exec", "listed"], ["mcp_read_resource", "mcp_read_resource", "listed"],
+  ["ProbeFirst", "other", "tool"], ["mcp__bridge__ProbeFirst", "other", "mcp_bridge_tool"],
+  ["bridge_probe_first", "other", "has_bridge_and_tool"], ["mcp__elsewhere__ProbeFirst", "other", "has_tool"],
+  ["mcp__bridge__unlisted", "other", "has_bridge"], ["mcp__elsewhere__unlisted", "other", "mcp_prefix"],
+  ["unlisted-name", "other", "other"], [7, "other", "not_text"],
+] as const) it(`names the form of the tool name ${name} with closed words`, () => {
+  const { facts, update } = feedTools();
+  update("tool_call", { toolCallId: "one", _meta: { "cognition.ai/inferenceToolName": name }, rawInput: {} });
+  const text = JSON.stringify(facts.report()), [report] = JSON.parse(text).toolReports.roundtrip.reports;
+  assert.deepEqual([report.name, report.nameForm], [closed, nameForm]);
+  assert.doesNotMatch(text, /unlisted|elsewhere|ProbeFirst/u);
+  assert.deepEqual(facts.builtin().attempted, [closed === "other" ? "<other>" : closed]);
+});
+
+it("names only the known input and metadata keys", () => {
+  const { facts, update } = feedTools();
+  update("tool_call", { toolCallId: "one", rawInput: { command: "secret-value", "unlisted-input": 1 },
+    _meta: { ...callMeta("shell_command"), "cognition.ai/permissionType": "secret-value", "cognition.ai/unlisted": 1, toolName: 1 } });
+  const text = JSON.stringify(facts.report()), [report] = JSON.parse(text).toolReports.roundtrip.reports;
+  assert.deepEqual([report.inputKeys, report.metaKeys, report.otherFields], [["command"], ["permissionType"], { call: 0, rawInput: 2, meta: 3 }]);
+  assert.doesNotMatch(text, /unlisted|secret-value/u);
 });
 
 for (const [label, chats, scope] of [

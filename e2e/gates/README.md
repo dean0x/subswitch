@@ -293,6 +293,9 @@ If only canary rows or forms A, E or O4 are unconfirmed, the total is `no hit, n
 Remove each unconfirmed part before the merge. Without form E, a chat stops if Devin lists its servers.
 If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait.
 For each row, `toolReports` records the form of up to 64 reports, with closed words and counts but no text.
+`name` gives a tool name only if it is in the closed list of the gate. Each other name is `other`.
+`nameForm` compares the name with our bridge and tool names, for example `mcp_bridge_tool` for `mcp__<bridge>__<tool>`.
+`inputKeys` and `metaKeys` list only the keys that the gate knows. `otherFields` also counts the unknown keys.
 It counts extra reports. `relayStops` gives the relay codes and the report count at each stop.
 Form E gives a result and field list for each of the two list tools.
 `usage.prompts` gives the last token counts for each prompt that ends with counts, up to 14 prompts.
