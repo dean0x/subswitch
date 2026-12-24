@@ -62,6 +62,11 @@ const argumentType = (value: unknown) => typeof value === "string" ? "string" : 
 const fieldMatch = (value: unknown, match: (name: string) => boolean) => value === undefined ? "absent"
   : typeof value !== "string" ? "not_text" : match(value) ? "match" : "other";
 const callFields = new Set(["toolCallId", "sessionUpdate", "name", "_meta", "rawInput", "status"]);
+// These are the other ACP fields of a tool call. A name outside this list becomes "other".
+const otherCallFields = new Set(["title", "kind", "content", "locations", "rawOutput"]);
+// Give the size only, because the value can hold private text.
+const fieldSize = (value: unknown) => typeof value === "string" || Array.isArray(value) ? value.length
+  : typeof value === "object" && value !== null ? Object.keys(value).length : null;
 function shape(call: ObjectValue, number: number, kind: "call" | "update" | "permission", bridge: string,
   tools: ReadonlySet<string>, afterCancel: boolean) {
   const raw = object(call.rawInput), meta = inference(call), name = call.name;
@@ -74,6 +79,8 @@ function shape(call: ObjectValue, number: number, kind: "call" | "update" | "per
     server: server === "match" ? "bridge" : server, tool: tool === "match" ? "offered" : tool,
     otherFields: { call: Object.keys(call).filter(key => !callFields.has(key)).length, rawInput: args.length,
       meta: Object.keys(object(call._meta) ?? {}).filter(key => key !== nameKey).length },
+    otherCallFields: Object.entries(call).filter(([key]) => !callFields.has(key)).slice(0, 8)
+      .map(([key, value]) => ({ name: otherCallFields.has(key) ? key : "other", type: argumentType(value), size: fieldSize(value) })),
     inputKeys: inputNames.filter(key => raw !== undefined && Object.hasOwn(raw, key)),
     metaKeys: metaNames.filter(key => Object.hasOwn(object(call._meta) ?? {}, `${metaPrefix}${key}`)),
     otherInputTypes: args.slice(0, 8).map(([, value]) => argumentType(value)), status: closedStatus(call.status), afterCancel };

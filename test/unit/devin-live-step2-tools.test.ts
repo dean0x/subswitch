@@ -192,9 +192,26 @@ it("keeps only closed words and counts for the first 64 reports", () => {
   assert.equal(reports.length, 64);
   assert.equal(omitted, 1);
   assert.deepEqual(reports[0], { call: 1, kind: "call", name: "other", nameForm: "other", namePlace: "both", rawInput: "object",
-    server: "bridge", tool: "offered", otherFields: { call: 1, rawInput: 1, meta: 1 }, inputKeys: [], metaKeys: [], otherInputTypes: ["array"], status: "other", afterCancel: false });
+    server: "bridge", tool: "offered", otherFields: { call: 1, rawInput: 1, meta: 1 },
+    otherCallFields: [{ name: "other", type: "number", size: null }], inputKeys: [], metaKeys: [], otherInputTypes: ["array"], status: "other", afterCancel: false });
   assert.deepEqual(reports[1], { call: 1, kind: "update", name: "absent", nameForm: "absent", namePlace: "none", rawInput: "null",
-    server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, inputKeys: [], metaKeys: [], otherInputTypes: [], status: "completed", afterCancel: true });
+    server: "absent", tool: "absent", otherFields: { call: 0, rawInput: 0, meta: 0 }, otherCallFields: [], inputKeys: [], metaKeys: [], otherInputTypes: [], status: "completed", afterCancel: true });
+});
+
+for (const [label, fields, wanted] of [
+  ["an empty content", { content: [] }, [{ name: "content", type: "array", size: 0 }]],
+  ["a content with text", { content: [{ type: "content", content: { type: "text", text: "unlisted-text" } }] },
+    [{ name: "content", type: "array", size: 1 }]],
+  ["a raw output", { rawOutput: { error: "unlisted-text" }, title: "" },
+    [{ name: "rawOutput", type: "object", size: 1 }, { name: "title", type: "string", size: 0 }]],
+  ["more than 8 fields", Object.fromEntries(Array.from({ length: 9 }, (_, n) => [`unlisted-${n}`, "unlisted-text"])),
+    Array.from({ length: 8 }, () => ({ name: "other", type: "string", size: 13 }))],
+] as const) it(`records the other fields of a failed report with no start, but no text: ${label}`, () => {
+  const { facts, update } = feedTools();
+  update("tool_call_update", { toolCallId: "one", _meta: callMeta("mcp_call_tool"), status: "failed", ...fields });
+  const text = JSON.stringify(facts.report());
+  assert.deepEqual(JSON.parse(text).toolReports.roundtrip.reports[0].otherCallFields, wanted);
+  assert.doesNotMatch(text, /unlisted/u);
 });
 
 for (const [name, closed, nameForm] of [

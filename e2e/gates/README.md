@@ -265,7 +265,9 @@ For each row, `toolReports` records the form of up to 64 reports, with closed wo
 `name` gives a tool name only if it is in the closed list of the gate. Each other name is `other`.
 `nameForm` compares the name with our bridge and tool names, for example `mcp_bridge_tool` for `mcp__<bridge>__<tool>`.
 `inputKeys` and `metaKeys` list only the keys that the gate knows. `otherFields` also counts the unknown keys.
-It counts extra reports. `relayStops` gives the relay codes and the report count at each stop.
+`otherCallFields` gives the name, type and size of up to 8 other fields of the report, for example `content`. It never gives the value.
+A size of 0 is an empty text, list or object. An unknown field name is `other`.
+`omitted` counts the reports after the first 64. `relayStops` gives the relay codes and the report count at each stop.
 `forms.mcp_list_tools` gives the result and field list for the tool list.
 `usage.prompts` gives the last token counts for each prompt that ends with counts, up to 14 prompts.
 Prompt 6 asks for 20 animals. Prompt 7 asks for one word.
