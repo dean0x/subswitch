@@ -518,7 +518,7 @@ Codex and Together always show their hosts.
 The `client` flag accepts only `claude-code`. Model report schema 2 is not available.
 Text `doctor` reports the old Codex config line or a private copy if present. It does not change the file.
 The repair row does not change exit status or JSON output.
-The serve banner explains which legacy block still matters and which routes are not used.
+The serve banner and text `doctor` print the same notices (`retiredConfigNotices`): which legacy keys still matter, which keys and routes are not used, and the name of each earlier address key, never the address.
 See [Removed Codex client](../codex-leg/KNOWLEDGE.md#removed-codex-client) for repair rules.
 
 ## Configuration sources
