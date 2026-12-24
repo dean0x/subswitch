@@ -1127,10 +1127,11 @@ it("tells Devin how to call its tools before the first text", async t => {
   const { f } = await opened(t);
   const [text = ""] = f.prompts, lines = text.split("\n");
   assert.ok(lines.includes("Read"));
-  // Devin does not know the direct name, and it refuses a call with no server name.
+  // Devin does not know the direct name. It refused the first call of each pair that the model sent in one reply.
   assert.ok(!text.includes(directName));
   assert.ok(text.includes(`Call each tool with mcp_call_tool. Each call must have server_name "${bridgeName}" and tool_name, for example "Read".`));
-  assert.match(text, /more than one call in a reply, each call must have both fields/u);
+  assert.match(text, /First call mcp_list_tools/u);
+  assert.match(text, /Send only one tool call in each reply, also if the text below asks for calls together/u);
   assert.ok(text.indexOf("Your own tools for files") < text.indexOf("conversation history"));
   assert.match(devinProfile.conversation.toolGuide(bridgeName, new Set()), /No tool is available/u);
 });

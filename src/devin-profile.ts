@@ -100,15 +100,16 @@ const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string)
   return update.status === "failed" && isEmpty(update.rawInput) && isEmpty(update.locations) && update.rawOutput == null && onlyErrorText(update.content) ? "refused" : "agent";
 };
 
-// In live runs, Devin did not know the direct names, and it refused each `mcp_call_tool` call that had no server name. A wrong call costs one step.
+// In live runs, Devin did not know the direct names. If the model sent two calls in one reply, the first one never had a server name, and Devin refused it.
+// Devin runs its calls one after the other, so one call in each reply loses no time.
 const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => [
   "Tools of this session:",
   ...(tools.size === 0 ? ["No tool is available. Reply with text only."] : [
     "Only the tools in this list work:",
     ...tools,
+    `First call ${listTools} to learn the input of each tool.`,
     `Call each tool with ${wrapperName}. Each call must have server_name "${bridge}" and tool_name, for example "${[...tools][0]}".`,
-    "If you send more than one call in a reply, each call must have both fields.",
-    `If you do not know the input of a tool, call ${listTools} first.`,
+    "Send only one tool call in each reply, also if the text below asks for calls together. Calls that you send together fail.",
   ]),
   "Your own tools for files, search, shell, web, tasks and subagents are off in this session. Do not call them.",
 ].join("\n");
