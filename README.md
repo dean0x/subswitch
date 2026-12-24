@@ -393,6 +393,7 @@ Commands:
   init      Interactive setup for Claude Code
   login zai [--accept-terms]
   login agy [--accept-terms]
+  login cursor
             Turn on a provider and set up its sign-in
   models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
