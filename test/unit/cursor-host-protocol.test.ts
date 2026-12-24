@@ -10,6 +10,7 @@ import type { Result } from "../../src/result.js";
 const header = { generation: 1, operationId: 1 };
 const run = { ...header, chat: 2, event: 1 };
 const counts = { input: 9, output: 2, cacheRead: 3, cacheWrite: 1 };
+const paths = { roots: ["/opt/lib/node_modules/subswitch/node_modules"], store: "/state/cursor-sdk/4141/store" };
 const model = { id: "grok-4.7", params: [{ id: "effort", value: "low" }] };
 const MiB = 1024 * 1024;
 const bytes = (message: object | undefined): Buffer => Buffer.from(JSON.stringify(message));
@@ -18,9 +19,9 @@ const assertRefused = (result: Result<unknown, CursorChannelFault>, error: Curso
   assert.equal(result.ok ? "accepted" : result.error, error);
 
 const parentMessages = [
-  { ...header, kind: "hello", auth: { source: "stored" } },
-  { ...header, kind: "hello", auth: { source: "env", key: "k".repeat(16) } },
-  { ...header, kind: "hello", auth: { source: "none" } },
+  { ...header, kind: "hello", ...paths, auth: { source: "stored" } },
+  { ...header, kind: "hello", ...paths, auth: { source: "env", key: "k".repeat(16) } },
+  { ...header, kind: "hello", ...paths, auth: { source: "none" } },
   { ...header, kind: "create", chat: 2, model, tools: [{ name: "read", inputSchema: { type: "object" } }] },
   { ...header, kind: "send", chat: 2, prompt: "hello", maxOutputTokens: 232_000 },
   { ...header, kind: "answer", chat: 2, call: 3, result: { content: [{ type: "text", text: "error" }], isError: true } },
@@ -45,6 +46,8 @@ const hostMessages = [
   { ...run, kind: "summary_started" },
   { ...run, kind: "run_end", outcome: "cancelled", counts },
   { ...run, kind: "run_fault", code: "foreign_tool", counts },
+  { ...run, kind: "run_fault", code: "provider_refusal" },
+  { ...run, kind: "run_fault", code: "provider_error" },
   { ...header, kind: "heartbeat" },
   { ...header, kind: "model_list", models: [{ id: "grok-4.7", name: "Grok 4.7" }] },
   { ...header, kind: "sign_in_state", state: { source: "stored", expiresAtMs: 1_800_000_000_000 } },
@@ -90,7 +93,7 @@ it("rejects an extra key or SDK identifier at all closed levels", () => {
     { ...header, kind: "sign_in_state", state: { source: "env", key: "marker" } },
     { ...header, kind: "model_list", models: [{ id: "model", name: "Model", account: "extra" }] },
   ]) assertRefused(cursorHostToParent.decode(bytes(message)), "invalid_message");
-  assertRefused(cursorParentToHost.decode(bytes({ ...header, kind: "hello", auth: { source: "stored", key: "marker" } })), "invalid_message");
+  assertRefused(cursorParentToHost.decode(bytes({ ...header, kind: "hello", ...paths, auth: { source: "stored", key: "marker" } })), "invalid_message");
 });
 
 it("rejects a key on a parent command other than hello before encoding", () => {
@@ -133,9 +136,21 @@ it("requires a closed and bounded model selection on create", () => {
 
 it("rejects image results and unknown login modes", () => {
   const answer = { ...header, kind: "answer", chat: 1, call: 2, result: { content: [{ type: "image", data: "x" }], isError: true } };
-  const hello = { ...header, kind: "hello", auth: { source: "none", key: "x".repeat(16) } };
+  const hello = { ...header, kind: "hello", ...paths, auth: { source: "none", key: "x".repeat(16) } };
   assertRefused(cursorParentToHost.decode(bytes(answer)), "invalid_message");
   assertRefused(cursorParentToHost.decode(bytes(hello)), "invalid_message");
+});
+
+it("accepts only bounded absolute paths in hello", () => {
+  const hello = { ...header, kind: "hello", ...paths, auth: { source: "none" } };
+  const [root] = paths.roots;
+  assert.ok(cursorParentToHost.decode(bytes({ ...hello, roots: Array(8).fill(root) })).ok);
+  for (const roots of [undefined, [], Array(9).fill(root), ["node_modules"], [`${root}/../other`]]) {
+    assertRefused(cursorParentToHost.decode(bytes({ ...hello, roots })), "invalid_message");
+  }
+  for (const store of [undefined, "", "store", "/state/./store", "/state/\0store", `/${"s".repeat(4096)}`]) {
+    assertRefused(cursorParentToHost.decode(bytes({ ...hello, store })), "invalid_message");
+  }
 });
 
 it("bounds arrays of tool definitions and account models", () => {

@@ -1,3 +1,4 @@
+import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
 import { err, ok, type Result } from "./result.js";
 
@@ -29,6 +30,8 @@ const modelId = z.string().min(1).max(256).regex(/^[A-Za-z0-9_.:-]+$/);
 const text = (maxBytes: number, minLength = 0) =>
   z.string().min(minLength).max(maxBytes).refine(value => Buffer.byteLength(value) <= maxBytes);
 
+const absolutePath = text(4096, 1).refine(path => isAbsolute(path) && normalize(path) === path && !path.includes("\0"));
+
 export type CursorJsonValue = null | boolean | number | string | CursorJsonValue[] | CursorJsonObject;
 export interface CursorJsonObject { [key: string]: CursorJsonValue }
 
@@ -58,7 +61,8 @@ const message = <K extends string, S extends z.ZodRawShape>(kind: K, fields: S) 
   z.strictObject({ ...header, ...fields, kind: z.literal(kind) });
 
 const parentSchema = z.discriminatedUnion("kind", [
-  message("hello", { auth }),
+  // The parent computes the trusted SDK roots. The host checks them again.
+  message("hello", { auth, roots: z.array(absolutePath).min(1).max(8), store: absolutePath }),
   message("create", { ...chat, model: modelSelection, tools: z.array(tool).max(256) }),
   message("send", { ...chat, prompt: text(CURSOR_CHANNEL_LIMITS.promptBytes), maxOutputTokens: positiveId.max(328_000) }),
   message("answer", { ...chat, call: positiveId, result }),
@@ -83,7 +87,7 @@ const loginUrl = text(4096, 1).refine(value => {
 });
 const authFaults = ["signed_out", "key_refused", "auth_file_unavailable", "auth_file_unsafe"] as const;
 const runFault = z.enum([
-  ...authFaults, "rate_limited", "usage_limit", "network_error", "provider_refusal", "run_failed",
+  ...authFaults, "rate_limited", "usage_limit", "plan_no_sdk", "network_error", "provider_refusal", "provider_error", "run_failed",
   "run_limit_reached", "foreign_tool", "foreign_session", "tool_event_timeout", "late_tool_call",
   "too_many_tool_calls", "tool_input_too_large", "tool_call_lost",
 ]);
@@ -92,7 +96,7 @@ const hostSchema = z.discriminatedUnion("kind", [
   message("ready", {}),
   message("start_fault", { code: z.enum(["sdk_missing", "sdk_incompatible", "host_start_failed", ...authFaults]) }),
   message("ack", {}),
-  message("operation_fault", { code: z.enum([...authFaults, "rate_limited", "usage_limit", "network_error", "run_failed"]) }),
+  message("operation_fault", { code: z.enum([...authFaults, "rate_limited", "usage_limit", "plan_no_sdk", "network_error", "run_failed"]) }),
   message("text_delta", { ...event, text: text(CURSOR_CHANNEL_LIMITS.promptBytes, 1) }),
   message("hidden_usage", { ...event, bytes: positiveId.max(CURSOR_CHANNEL_LIMITS.promptBytes) }),
   message("tool_call", {
