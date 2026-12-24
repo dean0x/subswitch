@@ -1043,6 +1043,16 @@ test("Cursor does not retry an eligible failed start after provider close", asyn
   assert.deepEqual([relay.calls.starts, relay.fake.children.length], [1, 0]);
 });
 
+test("a Cursor route with no first request starts nothing after provider close", async t => {
+  const relay = await cursorRig(t, cursorLimits);
+  await relay.shutdownProviders();
+
+  for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
+    await expectError(await relay.send(cursorModel, path), 503, "The relay is shutting down.");
+  }
+  assert.deepEqual(relay.calls, { clients: [], starts: 0, runs: 0 });
+});
+
 test("the relay child exits cleanly with a Cursor retry pending", async t => {
   const install = installCursorServe();
   cleanUp(t, () => install.remove());
