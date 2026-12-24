@@ -346,8 +346,10 @@ async function runFake(name: string, args: string[]) {
     update("session_info_update");
     update("available_commands_update", { availableCommands: [] });
     if ("update" in scenario) { update(scenario.update); return; }
+    // The relay waits up to 2 s for a second call that Devin reported before the first HTTP call.
+    const httpMs = name === "step2:run4" ? 5_000 : 2_000;
     server = (method, id, fields, extra = {}) => fetch(url, { method: "POST", headers: { ...headers, ...extra },
-      body: JSON.stringify({ jsonrpc: "2.0", method, id, params: fields }), signal: AbortSignal.timeout(2_000) });
+      body: JSON.stringify({ jsonrpc: "2.0", method, id, params: fields }), signal: AbortSignal.timeout(httpMs) });
     if (!signedOut && !has("connectOnPrompt")) await connect(server);
     const root = process.env["TMPDIR"] ?? "/dev/null", home = process.env["HOME"] ?? "/dev/null";
     if (positive) {

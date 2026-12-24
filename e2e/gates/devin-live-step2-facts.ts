@@ -7,7 +7,7 @@ import { object, type ObjectValue } from "../../src/plain-object.js";
 import { MAX_WIRE } from "./devin-live-step1.js";
 
 type Form = "confirmed" | "different_form" | "not_seen";
-const MAX_STDOUT = 16 * 1024 * 1024;
+const MAX_STDOUT = 16 * 1024 * 1024, MAX_SIGNALS = 256;
 type StartedStatus = "in_progress" | "completed" | "cancelled" | "<other>";
 const kinds = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 const fields = new Set(["name", "kind", "title", "rawInput", "_meta", "toolCallId", "status", "sessionUpdate", "server_name", "tool_name",
@@ -108,7 +108,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
   let scope: "unknown_probably_session" | "per_prompt" | "unknown" = "unknown";
   const promptCounts: (AcpCounts & { chat: number; row: string })[] = [];
   let previous: AcpCounts | undefined, latest: AcpCounts | undefined, countedInChat = 0, begin = 0, last = 0, silenceMs = 0;
-  let phase = "initialize", after = false, letters = "", errorTool = false;
+  let phase = "initialize", after = false, errorTool = false;
   let cancelSent = false, cancelledAt: number | undefined;
   const attempts = new Set<string>(), completed = new Set<string>(), failed = new Set<string>();
   const started = new Map<string, { name: string; status: StartedStatus }>();
@@ -118,16 +118,21 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
     if (forms[group].state !== "different_form") forms[group] = { state, fields: [...new Set([...forms[group].fields,
       ...keys(call), ...keys(call?.rawInput), ...keys(call?._meta)])].slice(0, 32) };
   };
-  // HTTP has its own IDs. Only a single-call batch proves the order of all three signals.
-  const callIds = new Set<unknown>();
-  const signal = (letter: "P" | "U" | "H", id?: unknown) => {
-    if (letter !== "H" && callIds.size < 2) callIds.add(id);
-    if (!letters.includes(letter)) letters += letter;
+  // The signals of one prompt: a tool report (U), a permission request (P) and an HTTP call (H).
+  // HTTP has its own IDs, so the tool name connects H to a call ID. Two calls of one tool prove no order.
+  const signals: { letter: "P" | "U" | "H"; id?: string; tool?: string }[] = [];
+  const callTools = new Map<string, string>(), provenTools = new Set<string>();
+  const signal = (entry: typeof signals[number]) => { if (signals.length < MAX_SIGNALS) signals.push(entry); };
+  const recordOrders = () => {
+    const names = [...callTools.values()];
+    for (const [id, tool] of callTools) {
+      if (provenTools.has(tool) || names.filter(name => name === tool).length !== 1
+        || signals.filter(entry => entry.tool === tool).length !== 1) continue;
+      const letters = [...new Set(signals.filter(entry => entry.id === id || entry.tool === tool).map(({ letter }) => letter))].join("");
+      if (letters.length === 3) { provenTools.add(tool); note("O3", letters); }
+    }
   };
-  const closeBatch = (size: number) => {
-    if (size === 1 && callIds.size === 1 && letters.length === 3) note("O3", letters);
-    callIds.clear(); letters = "";
-  };
+  const nextPrompt = () => { recordOrders(); signals.length = 0; callTools.clear(); provenTools.clear(); };
   const scanValues = (value: unknown) => {
     const stack = [value];
     let hit = false;
@@ -157,7 +162,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       if (method === "session/prompt") {
         turn = typeof row.id === "number" && typeof params?.sessionId === "string"
           ? { id: row.id, session: params.sessionId, acted: false, ended: false } : undefined;
-        phase = method; after = false; cancelSent = false; cancelledAt = undefined; errorTool = false; closeBatch(0);
+        phase = method; after = false; cancelSent = false; cancelledAt = undefined; errorTool = false; nextPrompt();
         begin = last = performance.now(); silenceMs = 0; latest = undefined;
       }
       if (method === "session/cancel") { note("O8", "cancel_sent"); if (pending.size > 0) note("O15", "cancel_sent"); cancelSent = true; }
@@ -197,7 +202,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         if ((kind === "allow_once" || kind === "allow_always") && typeof option?.optionId === "string") allow.add(option.optionId);
       }
       if (isRpcId(row.id)) pending.set(row.id, { callId: id, forA: idOnly && prior === undefined, allow, ended: false });
-      if (idOnly) { signal("P", id); if (prior !== undefined) permissionAfterName++; }
+      if (idOnly) { signal({ letter: "P", id }); if (prior !== undefined) permissionAfterName++; }
     }
     if (tool) {
       recordTool(call, id, perm ? "permission" : type === "tool_call" ? "call" : "update", bridge);
@@ -234,8 +239,12 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
           else if (!perm) form(list, "confirmed", call);
         }
       }
-      if (host && (perm || type === "tool_call")) { signal(perm ? "P" : "U", id); note("O5", "host_call"); }
-      if (!identified && type === "tool_call" && id !== undefined) { unnamed.add(id); note("O4", "unnamed_call"); signal("U", id); }
+      if (host && id !== undefined && offered !== undefined) callTools.set(id, offered);
+      if (host && (perm || type === "tool_call")) {
+        if (id !== undefined) signal({ letter: perm ? "P" : "U", id });
+        note("O5", "host_call");
+      }
+      if (!identified && type === "tool_call" && id !== undefined) { unnamed.add(id); note("O4", "unnamed_call"); signal({ letter: "U", id }); }
       if (identified && !perm && id !== undefined && unnamed.delete(id)) {
         // The late name of a built-in or list tool says nothing about form O4.
         if (client) form("O4", host && type === "tool_call_update" ? "confirmed" : "different_form", call);
@@ -298,7 +307,7 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       let overLimit = false;
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       starts++;
-      phase = "initialize"; previous = undefined; countedInChat = 0; letters = ""; cancelSent = false; cancelledAt = undefined; connected = 0;
+      phase = "initialize"; previous = undefined; countedInChat = 0; nextPrompt(); cancelSent = false; cancelledAt = undefined; connected = 0;
       clearTools(); callNumbers.clear(); turn = undefined; errorTool = false; after = false;
       const known = new Map<string, Identity>(), unnamed = new Set<string>(), pending = new Map<unknown, Permission>();
       const unread = () => { totalUnreadable++; rowUnreadable++; surprise("unreadable"); };
@@ -348,10 +357,10 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
         finish();
       });
     },
-    mcp: (method: unknown) => {
+    mcp: (method: unknown, tool: unknown) => {
       if (method === "initialize") { note("O2", `${phase}:mcp_initialize`); if (++connected > 1) note("O2", "second_initialize"); }
       if (method === "tools/list") note("O5", "http_tools_list");
-      if (method === "tools/call") signal("H");
+      if (method === "tools/call" && typeof tool === "string") signal({ letter: "H", tool });
     },
     // The client result came back through the bridge, so the relay accepted the call.
     answered: (tool: unknown) => { if (directTools.has(tool)) form("direct_name", "confirmed"); },
@@ -367,13 +376,13 @@ export function step2Facts(stop: () => void, scanText: (text: string) => boolean
       stops.push({ code, reports: (entry?.reports.length ?? 0) + (entry?.omitted ?? 0) });
       relayStops.set(rowName, stops);
     },
-    closeBatch,
-    roundtripProven: () => order.O3.length > 0 && !listAsked,
+    roundtripProven: (names: readonly string[]) => { recordOrders(); return names.every(name => provenTools.has(name)) && !listAsked; },
     proveRoundtrip: (healthy: boolean, control: boolean) => {
       if (!control || !healthy && forms.O4.state === "confirmed") form("O4", "different_form");
     },
     cancelledAt: () => cancelledAt,
     report: () => {
+      recordOrders();
       const { A, O4, direct_name, ...lists } = forms;
       const seen = listTools.filter(name => lists[name].state === "confirmed");
       const state: Form = listTools.some(name => lists[name].state === "different_form") ? "different_form"

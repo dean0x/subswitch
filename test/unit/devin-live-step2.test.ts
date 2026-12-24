@@ -13,7 +13,9 @@ it("does not combine signals from separate tool calls and reads nested usage", a
   const { args, io, out } = await setup(t);
   const code = await runDevinGate(args, io, "split-order");
   const report = JSON.parse(out.at(-1) ?? "{}");
-  assert.deepEqual([code, report.checks.roundtrip, report.order.O3, report.usage.scope], [1, "not_seen", [], "unknown_probably_session"]);
+  // The first call has no tool report. The order is the one of the second call, and the row still needs both.
+  assert.deepEqual([code, report.checks.roundtrip, report.order.O3, report.usage.scope], [1, "not_seen", ["PUH"], "unknown_probably_session"]);
+  assert.equal(report.causes.roundtrip, "order_not_seen");
   assert.equal(report.outcome, "not_seen");
   assert.deepEqual(report.notSeen, ["checks.edit", "checks.roundtrip"]);
   assert.deepEqual(report.unconfirmedForms, ["A", "O4"]);

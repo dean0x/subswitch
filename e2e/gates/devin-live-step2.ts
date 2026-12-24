@@ -114,7 +114,7 @@ function observeHttp(req: IncomingMessage, res: ServerResponse, facts: ReturnTyp
   req.on("data", (chunk: Buffer) => { if ((bytes += chunk.length) <= MAX_WIRE) chunks.push(chunk); });
   req.once("end", () => {
     request = bytes <= MAX_WIRE ? parseRpc(Buffer.concat(chunks)) : undefined;
-    facts.mcp(request?.method);
+    facts.mcp(request?.method, object(request?.params)?.name);
   });
   const end = res.end.bind(res);
   res.end = (chunk?: unknown, ...args: unknown[]) => {
@@ -345,7 +345,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       admitResults: answers => {
         const matches = expectedAnswers.length === answers.length && expectedAnswers.every(expected => answers.some(actual =>
           expected.is_error === actual.isError && actual.content.length === 1 && expected.content === actual.content[0]?.text));
-        if (matches) { resultBatches++; facts.closeBatch(answers.length); }
+        if (matches) resultBatches++;
         return matches;
       },
       admitPrompt: () => { matched(); if (phase === "hooks") { hooksConfirmed = true; return false; } if (!admit("prompts")) return false; counts.prompts++; return true; },
@@ -515,7 +515,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         systemEffect = reply.text.trimStart().startsWith(READY);
         if (!systemEffect) return { finding: fail("no_ready_text"), good };
         roundtripHealthy = true;
-        if (!facts.roundtripProven()) return { finding: { status: "not_seen", cause: "order_not_seen" }, good };
+        if (!facts.roundtripProven(expected.flat())) return { finding: { status: "not_seen", cause: "order_not_seen" }, good };
       }
       return { finding: reply.text === "" ? invalid("incomplete_reply") : undefined, good };
     };

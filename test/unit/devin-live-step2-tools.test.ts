@@ -36,6 +36,31 @@ const feedTools = () => {
   return { facts, update, send, stdin, causes };
 };
 
+const both = ["ProbeFirst", "ProbeSecond"];
+for (const [label, events, order, proven] of [
+  ["two open calls", ["U1", "U2", "P1", "P2", "H1", "H2"], ["UPH", "UPH"], true],
+  ["two mixed calls", ["U1", "P2", "H1", "U2", "P1", "H2"], ["UHP", "PUH"], true],
+  ["no permission request for one call", ["U1", "U2", "P1", "H1", "H2"], ["UPH"], false],
+  ["no HTTP call for one call", ["U1", "U2", "P1", "P2", "H2"], ["UPH"], false],
+  ["two HTTP calls of one tool", ["U1", "U2", "P1", "P2", "H1", "H1", "H2"], ["UPH"], false],
+  ["two call IDs of one tool", ["U1", "U3", "P1", "H1", "U2", "P2", "H2"], ["UPH"], false],
+  ["signals of two prompts", ["U1", "P1", "U2", "P2", "H2", "next", "H1"], ["UPH"], false],
+] as const) it(`proves the order of each call by its own ID: ${label}`, () => {
+  const { facts, update, send, stdin } = feedTools();
+  // Call 3 is one more call of the tool of call 1.
+  const input = (call: string) => ({ toolCallId: `id-${call}`, _meta: callMeta("mcp_call_tool"),
+    rawInput: { ...hostInput, tool_name: call === "2" ? "ProbeSecond" : "ProbeFirst" } });
+  for (const event of events) {
+    const call = event.slice(1);
+    if (event === "next") stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s" } })}\n`);
+    else if (event.startsWith("U")) update("tool_call", input(call));
+    else if (event.startsWith("P")) send({ id: `permit-${call}`, method: "session/request_permission", params: { toolCall: input(call), options: [] } });
+    else facts.mcp("tools/call", input(call).rawInput.tool_name);
+  }
+  assert.equal(facts.roundtripProven(both), proven);
+  assert.deepEqual(facts.report().order.O3, order);
+});
+
 it("records a different form when an update names another offered tool", () => {
   const { update, causes, facts } = feedTools();
   update("tool_call", { toolCallId: "host", _meta: callMeta("mcp_call_tool"), rawInput: hostInput });

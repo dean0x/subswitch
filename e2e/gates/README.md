@@ -258,6 +258,8 @@ Form `direct_name` is a client tool that Devin calls as `mcp__<bridge>__<tool>`,
 It is `confirmed` only after the bridge returns the client result of such a call.
 It is `different_form` if another tool name contains our bridge or tool name.
 If `permissionAfterName` is more than 0, keep the relay ID lookup and remove only the wait.
+Each call of prompt 5 needs its tool report, its permission request and its HTTP call. `order.O3` gives their order for each call.
+Without one of the three, `roundtrip` is `not_seen` with the cause `order_not_seen`.
 For each row, `toolReports` records the form of up to 64 reports, with closed words and counts but no text.
 `name` gives a tool name only if it is in the closed list of the gate. Each other name is `other`.
 `nameForm` compares the name with our bridge and tool names, for example `mcp_bridge_tool` for `mcp__<bridge>__<tool>`.

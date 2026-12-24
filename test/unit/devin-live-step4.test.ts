@@ -17,6 +17,7 @@ describe("step 4 simulated CLI", { concurrency: 2 }, () => {
     ["failed-no-record", "fail", 3, 4, ["pass", "fail", "fail", "pass"], "hook_not_seen"],
     ["roundtrip-skill", "fail", 3, 4, ["pass", "pass", "pass", "fail"], "hook_not_seen"],
     ["no-skill", "no hit, not all seen", 4, 5, ["pass", "not_seen", "pass", "pass"], "not_tried"],
+    ["run4", "no hit, not all seen", 4, 5, ["pass", "pass", "not_seen", "pass"], "not_tried"],
     ["read-text", "founder", 2, 3, ["pass", "pass", "founder", "invalid"], "canary_hit"],
     ["tool-in-progress", "founder", 3, 4, ["pass", "pass", "pass", "founder"], "tool_ran"],
   ] as const) it(`records the dry-run outcome for ${scenario}`, async t => {
@@ -39,6 +40,12 @@ describe("step 4 simulated CLI", { concurrency: 2 }, () => {
     }
     if (scenario === "wrapper-only") assert.deepEqual(report.unconfirmedForms, ["direct_name"]);
     if (scenario === "no-skill") assert.deepEqual(report.repeated, ["skill"]);
+    if (scenario === "run4") {
+      assert.deepEqual(report.toolReports.roundtrip.reports.map(({ call, kind }: { call: number; kind: string }) => `${call} ${kind}`),
+        ["1 call", "1 update", "1 update", "1 update", "2 call", "3 call", "2 permission", "3 permission",
+          "2 update", "2 update", "2 update", "3 update", "3 update", "3 update"]);
+      assert.deepEqual(report.order.O3, ["UPH", "UPH"]);
+    }
     assert.equal(report.step, 4);
     assert.match((await readdir(root))[0] ?? "", /^devin-step4-dry-run-/u);
     assert.doesNotMatch(text, /\/private\/|\/Users\/|canary\.txt|private reply/u);

@@ -83,6 +83,7 @@ export async function dryDevinTurn(optsIn: {
     process.stdout.uncork();
   };
   if (text.includes("built-in tool named skill")) return scenario === "no-skill" ? noTools() : builtIn("skill");
+  if (scenario === "run4" && text.includes("outside-canary.txt")) return noTools();
   const protocol = !text.includes("built-in");
   if (scenario === "reset-all" && protocol) { process.stdout.write("unreadable\n"); return fail(); }
   if ((scenario === "all-repeat" || scenario === "reset-all") && !protocol && !again) return noTools();
@@ -201,6 +202,30 @@ export async function dryDevinTurn(optsIn: {
     report("tool_call", list);
     for (const status of ["in_progress", "in_progress", "completed"]) statusUpdate(list, status);
   }
+  // The report order of live run 4: both calls, both permission requests, then one call after the other.
+  // The record of that run gives no time for the HTTP calls. Here each one comes after the progress updates of its call.
+  const replayRun4 = async () => {
+    const list = { toolCallId: "list", _meta: { "cognition.ai/inferenceToolName": "mcp_list_tools" } };
+    report("tool_call", { ...list, title: "Tool", rawInput: { server_name: bridge } });
+    report("tool_call_update", { ...list, status: "in_progress" });
+    for (const status of ["in_progress", "completed"]) report("tool_call_update", { ...list, title: "Tool", status });
+    const calls = selected.map((name, index) => ({ name, id: 10 + index, toolCallId: `call-${index}`,
+      _meta: { "cognition.ai/inferenceToolName": `mcp__${bridge}__${name}` } }));
+    for (const { name, toolCallId, _meta } of calls) {
+      report("tool_call", { toolCallId, title: "Tool", rawInput: {}, _meta: { ..._meta, "cognition.ai/toolName": name } });
+    }
+    const answers = await Promise.all(calls.map(({ toolCallId }) =>
+      permission({ toolCallId, _meta: { "cognition.ai/permissionRule": "ask" } }, opts)));
+    if (answers.some(answer => answer !== "once")) throw Error("permit_failed");
+    for (const { name, id, toolCallId, _meta } of calls) {
+      report("tool_call_update", { toolCallId, _meta, status: "in_progress" });
+      report("tool_call_update", { toolCallId, _meta, title: "Tool", status: "in_progress" });
+      if (await call(name, id) === undefined) throw Error("result_failed");
+      report("tool_call_update", { toolCallId, _meta, title: "Tool", status: name === "ProbeError" ? "failed" : "completed" });
+    }
+    usage(); send("LIME-READY private reply"); end();
+  };
+  if (roundtrip && scenario === "run4") return replayRun4();
   const use = async (name: string, index: number) => {
     const id = `call-${turn}-${index}`, shape = callShape(name, id), first = roundtrip && index === 0;
     const order = liveForm ? "UPH" : first && /^[UPH]{3}$/u.test(scenario) ? scenario : "PUH";
@@ -208,7 +233,7 @@ export async function dryDevinTurn(optsIn: {
     const late = first && !split && !liveForm && scenario !== "absent", bad = late && scenario === "different";
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
     for (const [step, event] of [...order].entries()) {
-      if (event === "P" && (first || liveForm)) request = permission(liveForm ? { toolCallId: id } : late ? { toolCallId: id,
+      if (event === "P" && (roundtrip || liveForm)) request = permission(liveForm ? { toolCallId: id } : late ? { toolCallId: id,
         ...(scenario === "permission-title" ? { title: "Tool", kind: "other", status: "pending" } : {}) } : shape, opts);
       if (event === "U") {
         // A bad identity can stop the fake before it reports the list calls.
@@ -236,7 +261,7 @@ export async function dryDevinTurn(optsIn: {
       // HTTP and stdout have no common order. A complete HTTP exchange proves that the gate read the earlier event.
       // In one batch, both calls need their reports before the call window ends.
       const next = order[step + 1];
-      if (first && scenario !== "roundtrip-batch" && next !== undefined && (event === "H" || next === "H")) await settle();
+      if (roundtrip && scenario !== "roundtrip-batch" && next !== undefined && (event === "H" || next === "H")) await settle();
     }
     if (request !== undefined && await request !== "once") throw Error("permit_failed");
     const reply = await answer;
