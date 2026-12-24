@@ -266,6 +266,7 @@ it("states the results and limits of the sixth Devin live run", () => {
     "Six live runs sent 29 real prompts in total, the last on 2026-12-24.",
     "Run 6 used the full check (step 2). It did not pass.",
     "The `edit` check, the tool round trip and the cancel check passed.",
+    "No live run has passed the checks of parallel and slow tool calls.",
     "No built-in tool reported a start. The check found no change to a test file.",
     "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.",
   ];

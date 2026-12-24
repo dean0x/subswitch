@@ -490,6 +490,50 @@ for (const allow of [true, false]) {
   });
 }
 
+for (const [name, policy, expired, wanted] of [
+  ["expired, with an error for it", { expiredHoldError: "sample_error" }, true, "sample_error"],
+  ["expired, with no error for it", {}, true, "result_not_used"],
+  ["closed, with an error for an expired call", { expiredHoldError: "sample_error" }, false, "result_not_used"],
+] as const) {
+  it(`gives the reason for a late result: ${name}`, async () => {
+    const h = rig(policy);
+    const { reply, peer: p } = await begin(h);
+    assert.ok(p.call().ok);
+    assert.ok(p.call().ok);
+    h.advance(10);
+    await tick();
+    assert.equal(reply.calls.length, 2);
+    p.lose(expired);
+    await tick();
+    assert.deepEqual(h.reports, [wanted]);
+    for (const { id } of reply.calls) assert.deepEqual(h.submit([user([result(id)])]).submitted, err(wanted));
+  });
+}
+
+it("gives the reason for a call that expires during a control check, also for a second try", async () => {
+  const check = deferred<void>();
+  const h = rig({ expiredHoldError: "sample_error" }, {}, {}, { beforeAnswer: () => check.promise });
+  const round = await held(h);
+  const messages = [...round.history, user([result(round.id)])];
+  const reply = h.submit(messages);
+  assert.ok(reply.submitted.ok);
+  round.peer.lose(true);
+  check.resolve();
+  await tick();
+  assert.deepEqual(reply.errors, [["sample_error", undefined]]);
+  assert.deepEqual(round.peer.answers, []);
+  assert.deepEqual(h.submit([user([result(round.id)])]).submitted, err("sample_error"));
+});
+
+it("gives no expiry reason for a request that also has a live call of a different conversation", async () => {
+  const h = rig({ expiredHoldError: "sample_error" });
+  const old = await held(h);
+  old.peer.lose(true);
+  await tick();
+  const live = await held(h);
+  assert.deepEqual(h.submit([user([result(old.id), result(live.id)])]).submitted, err("result_not_used"));
+});
+
 it("keeps the late call error for a rejected permission", async () => {
   const h = rig();
   const { peer: p, reply } = await begin(h);

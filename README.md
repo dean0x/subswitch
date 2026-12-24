@@ -1455,7 +1455,7 @@ The text output has no Devin line when the route is off.
 The relay checks the session's model before the first prompt and on later model updates. A mismatch gives an error with the requested ID and any listed models.
 The refusal fallback model is not known.
 
-All tool results of one reply must come back in about 90 s by default. This time includes each permission prompt.
+All tool results of one reply must come back in about 90 s by default. This time includes each permission prompt. Subagents and long builds often take longer.
 Devin closed a held call 107 to 122 s after the prompt started, in one test with CLI 3000.18.2.
 The relay uses a shorter limit so it can report the cause. A larger value does not make Devin wait longer.
 One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.
@@ -1485,6 +1485,7 @@ Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 Six live runs sent 29 real prompts in total, the last on 2026-12-24.
 Run 6 used the full check (step 2). It did not pass.
 The `edit` check, the tool round trip and the cancel check passed.
+No live run has passed the checks of parallel and slow tool calls.
 No built-in tool reported a start. The check found no change to a test file.
 No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](e2e/gates/README.md#devin-live-check).

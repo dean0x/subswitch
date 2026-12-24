@@ -71,7 +71,7 @@ it("TP-127 TP-128 TP-148 TP-160 prints the notice and opts in with one write aft
     'Platform Terms 2.3(iii) forbids to "use the Services to create or develop any competing products or services".',
     'The Acceptable Use Policy forbids use "as a part of any effort to compete with us or build a competitive product".',
     "Cognition can suspend or end your access without notice. The risk stays with your Devin account.",
-    "All tool results of one reply must come back in about 90 s by default. This time includes each permission prompt.",
+    "All tool results of one reply must come back in about 90 s by default. This time includes each permission prompt. Subagents and long builds often take longer.",
     "One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.",
     "https://cognition.com/legal/platform-terms-of-service", "https://cognition.com/aup",
   ]) assert.ok(notice.includes(line), line);
