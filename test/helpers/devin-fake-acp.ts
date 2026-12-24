@@ -144,6 +144,7 @@ async function runFake(name: string, args: string[]) {
     if (++frames > 32) { input.close(); process.stdin.destroy(); return; }
     void reply(object(JSON.parse(line))).catch(() => { diag(); input.close(); process.stdin.destroy(); process.exitCode = 2; });
   });
+  let outputCut = false;
   async function reply(frame: ReturnType<typeof object>) {
     const respond = (result: object) => json({ jsonrpc: "2.0", id: frame?.id, result });
     const update = (kind: string, data = {}) => json({ jsonrpc: "2.0", method: "session/update", params: {
@@ -153,6 +154,8 @@ async function runFake(name: string, args: string[]) {
     const choose = choices.get(frame?.id);
     if (choose !== undefined) { choose(object(object(frame?.result)?.outcome)?.optionId); return; }
     if (frame?.method === "session/cancel" && (leg !== undefined || step2 !== undefined)) {
+      // The relay sends a cancel before SIGTERM. A process that stops in a line sends no reply after it.
+      if (outputCut) return;
       if (step2 !== undefined) {
         update("agent_message_chunk", { content: { type: "text", text: "late private reply" } });
         if (name === "step2:no-cancel-reply") return;
@@ -174,6 +177,7 @@ async function runFake(name: string, args: string[]) {
         pendingPrompt = frame.id;
         const post = server, headers = { "mcp-session-id": mcpSession };
         await step2.dryDevinTurn({ scenario: name.slice(6), config: args[args.indexOf("--config") + 1] ?? "", text, turn: ++prompts, bridge: bridgeName, update,
+          cutOutput: () => { outputCut = true; },
           permission: (toolCall, options) => new Promise(resolve => {
             json({ jsonrpc: "2.0", id: nextPermission(resolve), method: "session/request_permission", params: { sessionId: account, toolCall, options } });
           }), call: async (tool, id) => object(object(await (await post("tools/call", id, { name: tool, arguments: {} }, headers)).json())?.result),

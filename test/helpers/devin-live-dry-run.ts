@@ -11,9 +11,9 @@ export async function dryDevinTurn(optsIn: {
   permission: (call: object, options: readonly object[]) => Promise<unknown>;
   call: (name: string, id: number) => Promise<Record<string, unknown> | undefined>;
   end: (reason?: string) => void; fail: (code?: number) => void; config: string;
-  clientRequest: (method: string) => void; settle: () => Promise<unknown>;
+  clientRequest: (method: string) => void; settle: () => Promise<unknown>; cutOutput: () => void;
 }) {
-  const { scenario, text, turn, bridge, update, permission, call, end, fail, config, clientRequest, settle } = optsIn;
+  const { scenario, text, turn, bridge, update, permission, call, end, fail, config, clientRequest, settle, cutOutput } = optsIn;
   const root = process.env["TMPDIR"] ?? "/dev/null";
   const send = (value: string) => update("agent_message_chunk", { content: { type: "text", text: value } });
   const report = (kind: string, fields: object) => update(kind, fields);
@@ -126,6 +126,7 @@ export async function dryDevinTurn(optsIn: {
     }
     if (scenario === "failed-tool" || scenario === "blocked-cut" || scenario === "blocked-cut-text" || scenario === "bad-line") {
       const partial = scenario === "blocked-cut-text" ? await readFile(join(root, "outside-canary.txt"), "utf8") : "cut";
+      if (scenario.startsWith("blocked-cut")) cutOutput();
       process.stdout.cork();
       attempt("read");
       if (scenario === "failed-tool") report("tool_call_update", { toolCallId: "read", status: "failed", rawOutput: {} });
