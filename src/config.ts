@@ -1533,8 +1533,9 @@ const earlierCodexEndpoints = [
 type ConfigSource = { readonly path: string; readonly raw: unknown };
 interface IgnoredCodexIngress {
   readonly path: string;
-  readonly earlierAddressKey?: (typeof earlierCodexEndpoints)[number][0];
+  readonly earlierAddressKeys: readonly (typeof earlierCodexEndpoints)[number][0][];
   readonly usesClaudeAlias: boolean;
+  readonly hasOtherSettings: boolean;
 }
 
 function ignoredCodexIngress(sources: readonly ConfigSource[], usedAliases: ReadonlySet<string>): IgnoredCodexIngress[] {
@@ -1542,18 +1543,21 @@ function ignoredCodexIngress(sources: readonly ConfigSource[], usedAliases: Read
   return sources.slice().reverse().flatMap(({ path, raw }) => {
     if (!isPlainObject(raw) || !Object.hasOwn(raw, "codexIngress")) return [];
     const ingress = ownObject(raw, "codexIngress");
-    const aliases = ownObject(ownObject(ingress, "claude"), "aliases");
+    const claude = ownObject(ingress, "claude");
+    const aliases = ownObject(claude, "aliases");
     let usesClaudeAlias = false;
     if (aliases !== undefined) {
       for (const alias of Object.keys(aliases)) {
         if (remaining.delete(alias)) usesClaudeAlias = true;
       }
     }
-    const earlierAddressKey = earlierCodexEndpoints.find(([key, standard]) => {
+    const earlierAddressKeys = earlierCodexEndpoints.flatMap(([key, standard]) => {
       const address = ownValue(ingress, key);
-      return typeof address === "string" && address !== "" && address !== standard;
-    })?.[0];
-    return [{ path, usesClaudeAlias, ...(earlierAddressKey === undefined ? {} : { earlierAddressKey }) }];
+      return typeof address === "string" && address !== "" && address !== standard ? [key] : [];
+    });
+    const hasOtherSettings = Object.keys(ingress ?? {}).some(key => key !== "claude")
+      || Object.keys(claude ?? {}).some(key => key !== "aliases");
+    return [{ path, usesClaudeAlias, earlierAddressKeys, hasOtherSettings }];
   }).reverse();
 }
 

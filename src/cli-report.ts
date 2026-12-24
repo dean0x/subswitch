@@ -71,20 +71,36 @@ export const displayConfigPath = (path: string): string =>
   redactCredentials(path.replace(CONTROL_CHARS, "").replace(/[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ""));
 
 export function codexConfigNotices(result: LoadConfigResult): string[] {
-  return (result.ignoredCodexIngress ?? []).map(({ path, earlierAddressKey, usesClaudeAlias }) => {
-    if (usesClaudeAlias)
-      return "codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.";
+  return (result.ignoredCodexIngress ?? []).flatMap(({ path, earlierAddressKeys, usesClaudeAlias, hasOtherSettings }) => {
+    const notices: string[] = [];
+    if (usesClaudeAlias) {
+      notices.push("codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.");
+      if (!hasOtherSettings) return notices;
+    }
     const from = displayConfigPath(path);
-    if (earlierAddressKey !== undefined)
-      return `codexIngress is not used any more. It still has an earlier Codex address in codexIngress.${earlierAddressKey}. Remove it from ${from} only when you do not need that address.`;
-    return `codexIngress is not used any more. You can remove it from ${from}.`;
+    const retired = usesClaudeAlias ? "The other codexIngress settings are" : "codexIngress is";
+    const setting = usesClaudeAlias ? "them" : "it";
+    if (earlierAddressKeys.length === 0) {
+      notices.push(`${retired} not used any more. You can remove ${setting} from ${from}.`);
+      return notices;
+    }
+    const subject = usesClaudeAlias ? "They still have" : "It still has";
+    const addresses = earlierAddressKeys.length === 1 ? "an earlier Codex address" : "earlier Codex addresses";
+    const needed = earlierAddressKeys.length === 1 ? "that address" : "those addresses";
+    const keys = earlierAddressKeys.map(key => `codexIngress.${key}`).join(" and ");
+    notices.push(`${retired} not used any more. ${subject} ${addresses} in ${keys}. Remove ${setting} from ${from} only when you do not need ${needed}.`);
+    return notices;
   });
 }
 
-export function retiredRouteNotices(result: LoadConfigResult): string[] {
+function retiredRouteNotices(result: LoadConfigResult): string[] {
   const notices = (result.codexOnlyRoutes ?? []).map(name => `Route ${name} is not used: it lists only the codex client.`);
   if (result.hasMixedRouteClients) notices.push("Routes that list both clients apply only to claude-code.");
   return notices;
+}
+
+export function retiredConfigNotices(result: LoadConfigResult): string[] {
+  return [...codexConfigNotices(result), ...retiredRouteNotices(result)];
 }
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
