@@ -19,8 +19,12 @@ import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type O
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { CursorConversations } from "./cursor-conversations.js";
 import { isTrustedBinaryFile, type AppBundleTrustFs, type BinaryTrustFs } from "./binary-trust.js";
+import { selectCursorAuth } from "./cursor-auth.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
+import type { CursorHostDeps } from "./cursor-host.js";
+import type { CursorHostClock } from "./cursor-host-connection.js";
+import { cursorHostEnv, cursorHostHome, prepareCursorHostFolders, removeCursorHostStore } from "./cursor-host-folders.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
 import type { CursorModelLookups } from "./cursor-models.js";
 import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
@@ -28,6 +32,7 @@ import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import {
   createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
 } from "./cursor-runner.js";
+import { locateCursorSdk } from "./cursor-sdk-loader.js";
 import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
@@ -49,6 +54,7 @@ import { createKimiHandler } from "./kimi-handler.js";
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
 import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
@@ -101,7 +107,7 @@ import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import type { HandOff, ProviderHandler } from "./provider-handler.js";
 import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
-import { systemClock, type RoutingClock } from "./routing/clock.js";
+import { scheduleRoutingTimer, systemClock, type RoutingClock } from "./routing/clock.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
 import type { CodexRepairResult } from "./codex-config-repair.js";
@@ -543,6 +549,36 @@ export const liveCursorCommandDeps = async (options: Parameters<typeof liveCurso
     conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
   return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
 };
+
+const CURSOR_HOST_ENTRY = fileURLToPath(new URL("./cursor-sdk-host.js", import.meta.url));
+
+/** The one place that starts the SDK host. These deps start nothing before the first request of the client. */
+export const liveCursorHostDeps = ({
+  env = process.env, home = homedir(), hostEntry = CURSOR_HOST_ENTRY, locate = locateCursorSdk, modelCatalog, ...options
+}: Parameters<typeof prepareCursorHostFolders>[2] & {
+  /** The compiled model list for the SDK. It stops the model-list call of the SDK. */
+  readonly modelCatalog: string;
+  readonly env?: Readonly<NodeJS.ProcessEnv>;
+  readonly home?: string;
+  readonly hostEntry?: string;
+  readonly locate?: () => ReturnType<typeof locateCursorSdk>;
+  readonly clock?: CursorHostClock;
+}): CursorHostDeps => ({
+  auth: () => selectCursorAuth(cursorHostHome(env, home), { env }),
+  prepare: async () => {
+    const sdk = locate();
+    if (!sdk.ok) return sdk;
+    const folders = await prepareCursorHostFolders(env, home, options);
+    return folders.ok ? ok({ folders: folders.value, roots: [sdk.value.root] }) : folders;
+  },
+  spawn: (folders) => spawn(process.execPath, [hostEntry], {
+    cwd: folders.cwd, env: cursorHostEnv(env, folders, modelCatalog), shell: false, stdio: ["ignore", "ignore", "ignore", "pipe"],
+  }),
+  release: removeCursorHostStore,
+  clock: options.clock ?? {
+    now: systemClock.monotonic, after: (ms, run) => scheduleRoutingTimer(systemClock, run, ms),
+  },
+});
 
 interface CursorStartup {
   readonly stateDir: string;

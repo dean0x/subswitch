@@ -651,15 +651,18 @@ it("Cursor flag control catches all three forbidden flag literals", () => {
 
 const CURSOR_SDK_LOADER = "cursor-sdk-loader.ts";
 const CURSOR_SDK_ERRORS_FILE = "cursor-sdk-errors.ts";
-const CURSOR_SDK_FILE = /^cursor-(?:sdk-[^/]*|host-protocol|program-block)\.ts$/;
+const CURSOR_SDK_FILE = /^cursor-(?:sdk-[^/]*|host(?:-[^/]*)?|program-block)\.ts$/;
 const CURSOR_SDK_PACKAGE = /(["'`])@cursor\/sdk(?:\/[^"'`]*)?\1/;
 const ERROR_TEXT = /\.(?:message|stack|cause)\b|\[\s*["'`](?:message|stack|cause)["'`]\s*\]|(?:\bString\(|\$\{)\s*(?:e|err|error|fault|reason)\s*[)}]|\b(?:e|err|error|fault|reason)\.toString\(|\{[^}]*\bmessage\b[^}]*\}\s*=/;
 const FORBIDDEN_SDK_OPTION = /\b(?:force|systemPrompt|CURSOR_HOST_APP_NAME)\b/;
 const START_ARGUMENT = /\bspawn(?:Sync)?\(\s*([^,)]*)/g;
+/** The file name of the SDK host, and the start of a Node child with that entry. */
+const SDK_HOST_START = /cursor-sdk-host\.[jt]s|\(\s*process\.execPath\s*,\s*\[\s*hostEntry\b/g;
 
 const cursorSdkViolations = (file: string, source: string): string[] => {
   const violations: string[] = [];
   if (file !== CURSOR_SDK_LOADER && CURSOR_SDK_PACKAGE.test(source)) violations.push("names the SDK package outside the loader");
+  if (file !== LIVE_FACTORY_HOME && source.match(SDK_HOST_START) !== null) violations.push("starts the SDK host outside server.ts");
   if (!CURSOR_SDK_FILE.test(file)) return violations;
   const errorText = source.split("\n").filter((line) => ERROR_TEXT.test(line)).length;
   if (errorText > (file === CURSOR_SDK_ERRORS_FILE ? 1 : 0)) violations.push("reads SDK error text outside the refusal check");
@@ -672,13 +675,29 @@ const cursorSdkViolations = (file: string, source: string): string[] => {
 
 it("AC-28: the SDK host source keeps its rules", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-  for (const file of ["cursor-sdk-host.ts", "cursor-sdk-run.ts", "cursor-sdk-chats.ts", CURSOR_SDK_LOADER, CURSOR_SDK_ERRORS_FILE, CURSOR_PROGRAM_BLOCK]) {
+  for (const file of ["cursor-sdk-host.ts", "cursor-sdk-run.ts", "cursor-sdk-chats.ts", "cursor-host.ts", "cursor-host-connection.ts", CURSOR_SDK_LOADER, CURSOR_SDK_ERRORS_FILE, CURSOR_PROGRAM_BLOCK]) {
     assert.ok(files.includes(file) && CURSOR_SDK_FILE.test(file), file);
   }
   assert.match(readSrc(CURSOR_SDK_LOADER), CURSOR_SDK_PACKAGE);
   assert.match(readSrc(CURSOR_SDK_ERRORS_FILE), ERROR_TEXT);
   assert.equal([...readSrc(CURSOR_PROGRAM_BLOCK).matchAll(START_ARGUMENT)].length, 2);
   for (const file of files) assert.deepEqual(cursorSdkViolations(file, readSrc(file)), [], file);
+});
+
+it("AC-28: server.ts starts the SDK host in one place, with no Node option and only the channel", () => {
+  const server = readSrc(LIVE_FACTORY_HOME);
+  assert.equal(server.match(SDK_HOST_START)?.length, 2);
+  assert.match(server, /=> spawn\(process\.execPath, \[hostEntry\], \{\n    cwd: folders\.cwd, env: cursorHostEnv\(env, folders, modelCatalog\), shell: false, stdio: \["ignore", "ignore", "ignore", "pipe"\],\n  \}\)/);
+});
+
+it("AC-28 control: catches a start of the SDK host outside server.ts", () => {
+  for (const sample of ['const entry = new URL("./cursor-sdk-host.js", import.meta.url);', 'import "./cursor-sdk-host.js";',
+    "spawn(process.execPath, [hostEntry], options);", "fork(process.execPath, [ hostEntry, port ]);"]) {
+    for (const file of ["cursor-host.ts", "cli.ts", "cursor-login.ts"]) {
+      assert.deepEqual(cursorSdkViolations(file, sample), ["starts the SDK host outside server.ts"], sample);
+    }
+    assert.deepEqual(cursorSdkViolations(LIVE_FACTORY_HOME, sample), []);
+  }
 });
 
 it("AC-28 control: catches an SDK load outside the loader", () => {
