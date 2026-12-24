@@ -67,7 +67,7 @@ const pinned = (bridge: string, { start, matcher, block }: ReturnType<typeof hoo
   permissions: { deny: ["read", "edit", "write", "grep", "glob", "exec", "Read(**)", "Write(**)", "Exec(*)", "Fetch(*)"],
     allow: ["mcp_list_servers", "mcp_list_tools"], ask: [`mcp__${bridge}__*`] },
   hooks: { SessionStart: [{ hooks: [{ type: "command", command: start }] }],
-    PreToolUse: [{ matcher, hooks: [{ type: "command", command: block, timeout: 60 }] }] },
+    PreToolUse: [{ matcher, hooks: [{ type: "command", command: block, timeout: 60, fail_closed: true }] }] },
 });
 
 it("pins the private config with only the two list tools allowed", async (t) => {

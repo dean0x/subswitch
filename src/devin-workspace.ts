@@ -84,12 +84,13 @@ const otherToolNames = (bridge: string): string => {
 };
 
 // Use only commands that each shell has. A failed record must not change exit code 2, which blocks the tool.
+// With `fail_closed`, Devin also blocks the tool if the hook can not run.
 const pinnedHooks = ({ bridgeName, cwd, hookProof }: DevinWorkspace) => {
   const { ready, blocked } = devinHookFiles(cwd);
   return {
     SessionStart: [{ hooks: [{ type: "command", command: `umask 077; echo ${hookProof} > ${quoted(ready)}` }] }],
     PreToolUse: [{ matcher: otherToolNames(bridgeName),
-      hooks: [{ type: "command", command: `echo 1 > ${quoted(blocked)}; exit 2`, timeout: 60 }] }],
+      hooks: [{ type: "command", command: `echo 1 > ${quoted(blocked)}; exit 2`, timeout: 60, fail_closed: true }] }],
   };
 };
 
