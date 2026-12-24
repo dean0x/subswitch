@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -338,6 +338,10 @@ for (const scenario of ["reconnect", "prompt_connect"]) {
     const root = await mkdtemp(join(await realpath(tmpdir()), "devin-profile-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const fake = await prepareDevinFake(root, scenario);
+    await mkdir(join(root, "devin"), { mode: 0o700 });
+    await writeFile(join(root, "devin/config.json"), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: "command", command: ":" }] }] },
+    }), { mode: 0o600 });
     const env = { PATH: fake.path, TMPDIR: root };
     const launches: (readonly string[])[] = [];
     const children = new Map<number, ReturnType<typeof fake.spawn>>();
