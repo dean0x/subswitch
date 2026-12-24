@@ -166,6 +166,8 @@ class FakeRun {
       this.update({ type: "text-delta", text: `${seen} ` });
     },
     async sleep(ms) { await new Promise((resolve) => { setTimeout(resolve, ms); }); },
+    /** Go on when a file exists. */
+    async file(path) { for (let i = 0; i < 1_000 && !existsSync(path); i++) await new Promise((resolve) => { setTimeout(resolve, 10); }); },
     async hang() { await new Promise(() => {}); },
     repeat(times, update) { for (let i = 0; i < times; i++) this.update(update); },
     end(result) { return result; },

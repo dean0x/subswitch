@@ -172,23 +172,34 @@ export const fixture = async (t: TestContext, options: RelayOptions = {}, fake =
 };
 export type CursorRelay = Awaited<ReturnType<typeof fixture>>;
 
-/** The relay with the real host process, the real client and the fake SDK. The text of the last message is the list of steps. */
-export const realHostFixture = async (t: TestContext, install: FakeSdkInstall, options: RelayOptions = {}) => {
+/** The live deps with the host of this install, the fixture key and a private state folder. The end of the test kills each host. */
+export const realHostDeps = (t: TestContext, install: FakeSdkInstall, home: string, cacheHome: string) => {
   const children: ChildProcess[] = [];
-  const clock = liveCursorHostDeps({ scope: "commands", sweep: () => false, modelCatalog: "[]" }).clock;
-  const relay = await startRelay(t, options, (home) => {
-    const env = { ...process.env, XDG_CACHE_HOME: join(home, "cache"), CURSOR_API_KEY: HOST_KEY };
-    return { clock, stateDir: join(home, "cache/subswitch"), createHost: (hostOptions) => {
-      const deps = liveCursorHostDeps({ ...hostOptions, env, home, hostEntry: install.entry,
+  cleanUp(t, () => { for (const child of children) child.kill("SIGKILL"); });
+  const env = { ...process.env, XDG_CACHE_HOME: cacheHome, CURSOR_API_KEY: HOST_KEY };
+  const deps: CursorSdkDeps = {
+    clock: liveCursorHostDeps({ scope: "commands", sweep: () => false, modelCatalog: "[]" }).clock, stateDir: join(cacheHome, "subswitch"),
+    createHost: (options) => {
+      const live = liveCursorHostDeps({ ...options, env, home, hostEntry: install.entry,
         locate: () => ok({ root: install.roots[0] ?? "", entryUrl: pathToFileURL(install.entry), version: "1.6.1" }) });
-      return createCursorHost({ ...deps, spawn: (folders) => {
-        const child = deps.spawn(folders) as ChildProcess;
+      return createCursorHost({ ...live, spawn: (folders) => {
+        const child = live.spawn(folders) as ChildProcess;
         children.push(child);
         return child;
       } });
-    } };
+    },
+  };
+  return { deps, children };
+};
+
+/** The relay with the real host process, the real client and the fake SDK. The text of the last message is the list of steps. */
+export const realHostFixture = async (t: TestContext, install: FakeSdkInstall, options: RelayOptions = {}) => {
+  let children: readonly ChildProcess[] = [];
+  const relay = await startRelay(t, options, (home) => {
+    const host = realHostDeps(t, install, home, join(home, "cache"));
+    children = host.children;
+    return host.deps;
   });
-  cleanUp(t, () => { for (const child of children) child.kill("SIGKILL"); });
   /** Read what the fake SDK got. */
   const records = async (kind: string): Promise<readonly unknown[]> => {
     const file = join(relay.stateDir, "cursor-sdk", String(relay.port), "cwd/sdk-record.jsonl");

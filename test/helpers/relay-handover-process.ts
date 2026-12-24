@@ -20,6 +20,8 @@ import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { cleanUp } from "./clean-up.js";
 import { buildTestDeps } from "./server-deps.js";
 import { CLI_ENTRY, cliChildCommand, cliChildFolders, cliChildFoldersAt } from "./cli-child.js";
+import type { FakeSdkServeInstall } from "./cursor-fake-sdk.js";
+import { HOST_KEY } from "./cursor-host-child.js";
 import { reserveTestPort } from "./test-port.js";
 
 export { CLI_ENTRY as cli };
@@ -57,14 +59,18 @@ export function launch(t: TestContext, home: string, entry: string, args: string
   readonly shortDrain?: boolean;
   readonly mode?: "foreground" | "detach" | "launchd";
   readonly pair?: "before commit" | "after commit";
+  /** The entry is the program of this install. It can start its SDK host, with the fixture key. */
+  readonly install?: FakeSdkServeInstall;
 } = {}) {
   const preload = options.shortDrain === true ? ["--import", import.meta.resolve("./relay-handover-child-clock.ts")] : [];
   if (options.pair !== undefined) preload.push("--import", import.meta.url);
   const mode = options.mode ?? "detach";
   const env = { SUBSWITCH_CONFIG: join(home, "subswitch.config.json"), SUBSWITCH_LIMIT_RECORDING: "0",
-    SUBSWITCH_MANAGED_BY: mode === "foreground" ? undefined : mode, SUBSWITCH_TEST_RELAY_PAIR: options.pair };
+    SUBSWITCH_MANAGED_BY: mode === "foreground" ? undefined : mode, SUBSWITCH_TEST_RELAY_PAIR: options.pair,
+    ...(options.install === undefined ? {} : { CURSOR_API_KEY: HOST_KEY }) };
   const folders = cliChildFoldersAt(home);
-  const command = cliChildCommand(folders, args, { env });
+  const command = cliChildCommand(folders, args, { env,
+    ...(options.install === undefined ? {} : { allowNodeArgs: [options.install.entry] }) });
   const entryIndex = command.args.indexOf(CLI_ENTRY);
   assert.ok(entryIndex !== -1);
   command.args.splice(entryIndex, 1, ...preload, entry);
@@ -248,18 +254,19 @@ function asHandoverChild(child: ChildProcess, pid: number, onMessage: (raw: unkn
   };
 }
 
-// Only the fake Cursor binary and the loopback HTTP fixture can handle test traffic.
+// Only the fake Cursor SDK and the loopback HTTP fixture can handle test traffic.
 const FixtureConfig = z.strictObject({
   configVersion: z.literal(2).optional(),
   anthropic: z.strictObject({ baseUrl: z.string() }),
-  providers: z.strictObject({ cursor: z.strictObject({ enabled: z.literal(true), binaryPath: z.string() }).optional(),
+  providers: z.strictObject({ cursor: z.strictObject({ enabled: z.literal(true) }).optional(),
     ollama: z.strictObject({ address: z.string() }).optional() }).optional(),
 });
 
 export async function handoverFixture(t: TestContext, options: {
   home: string;
   config: Record<string, unknown>;
-  cursor?: ProviderDepsById["cursor"];
+  /** The Cursor deps of the old relay, and the install that serves the new one. */
+  cursor?: { readonly deps: ProviderDepsById["cursor"]; readonly install: FakeSdkServeInstall };
   childEntry?: string;
   invalidChildConfig?: boolean;
   dropListening?: boolean;
@@ -275,7 +282,7 @@ export async function handoverFixture(t: TestContext, options: {
   assert.ok(parsed.ok);
   await writeFile(configPath, options.invalidChildConfig ? "not JSON" : text, { mode: 0o600 });
   const deps = buildTestDeps(parsed.value.config, undefined,
-    options.cursor === undefined ? {} : { providerDeps: { cursor: options.cursor } });
+    options.cursor === undefined ? {} : { providerDeps: { cursor: options.cursor.deps } });
   assert.ok(deps.ok);
   const nonce = createRelayNonce();
   const server = createProxyServer({ ...deps.value, identity: { pid: process.pid, nonce } });
@@ -309,8 +316,10 @@ export async function handoverFixture(t: TestContext, options: {
   const old = createRelayHandover({ owner: published.value, listener: server, clock,
     readRequest: () => readHandoverRequest(port, home, process.pid, nonce),
     spawn: (request) => {
-      launched = launch(t, home, request.entry, ["serve", "--port", String(port), "--takeover"], true,
-        options.holdCommit === true ? { shortDrain: true } : {});
+      launched = launch(t, home, request.entry, ["serve", "--port", String(port), "--takeover"], true, {
+        ...(options.holdCommit === true ? { shortDrain: true } : {}),
+        ...(options.cursor === undefined ? {} : { install: options.cursor.install }),
+      });
       const pid = launched.child.pid;
       assert.ok(pid !== undefined);
       return ok(asHandoverChild(launched.child, pid, (raw) => {
@@ -345,7 +354,7 @@ export async function handoverFixture(t: TestContext, options: {
     async start() {
       assert.ok((await writeHandoverRequest(port, home, { targetPid: process.pid, nonce, requesterPid: process.pid,
         requestedAt: new Date().toISOString(), expectedVersion: SUBSWITCH_VERSION, execPath: process.execPath,
-        entry: options.childEntry ?? CLI_ENTRY })).ok);
+        entry: options.childEntry ?? options.cursor?.install.cli ?? CLI_ENTRY })).ok);
       old.start();
       const next = launched;
       assert.ok(next !== undefined);
