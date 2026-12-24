@@ -1518,12 +1518,13 @@ A limit before the first prompt also adds a line, with zero counts.
 | `inputTokens`, `outputTokens` | Token counts. See `source` |
 | `cacheReadTokens`, `cacheWriteTokens`, `thoughtTokens`, `totalTokens` | Optional. Present only if Devin sent a valid count |
 | `source` | `acp`: Devin sent the counts. `estimate`: Subswitch divided the bytes of the text by four and rounded up |
-| `countScope` | Optional, only with `source` `acp`. `prompt`: the counts are for this prompt only. Subswitch writes it for the first prompt of each Devin process |
+| `countScope` | Optional, only with `source` `acp`. `prompt`: the counts cover all model requests of this prompt, and no other prompt. Subswitch does not write this field yet |
 | `outcome` | `end_turn`, `max_tokens`, `refusal`, `cancelled`, `error` or `quota` |
 | `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call. This does not prove a limit |
 | `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
 
-For a later prompt of the same Devin process, it is not known if the `acp` counts are for that prompt or for the full session.
+An `acp` record has the last counts that Devin sent in the prompt. In live runs, `inputTokens` was too small for the sum of all model requests of a prompt with tool calls.
+It looked like the input of the last model request only. It is not known what `outputTokens` covers.
 If an `acp` record has no `countScope` field, do not add its counts to the counts of other records.
 Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
 A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.

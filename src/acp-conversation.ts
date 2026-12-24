@@ -274,8 +274,6 @@ export const createAcpConversations = <E extends string, H = never>(
     latest?: AcpCounts;
     started: boolean;
     recorded: boolean;
-    /** The first prompt of this process. A total for the session is then also the total for the prompt. */
-    readonly first: boolean;
     mcpSession?: object;
     silence?: Disarm;
     deadline?: Disarm;
@@ -313,7 +311,6 @@ export const createAcpConversations = <E extends string, H = never>(
     /** Calls that the relay ignored. They get no permission. */
     skippedCalls?: Map<string, { readonly parts: ObjectValue }>;
     skips: number;
-    prompted: boolean;
     stopSource?: AcpStopSource;
   }
 
@@ -393,9 +390,7 @@ export const createAcpConversations = <E extends string, H = never>(
     turn.recorded = true;
     const usage = usageFrom(ZERO_COUNTS, turn) ?? estimateUsage(turn.inputBytes, promptOutputBytes(turn));
     const resolvedModel = slot.session?.resolvedModel?.();
-    const onlyPrompt = policy.usageScope === "record_only" && usage.source === "acp" && turn.first;
-    deps.recordUsage?.({ model: slot.model, ...(resolvedModel === undefined ? {} : { resolvedModel }), ...usage,
-      ...(onlyPrompt ? { countScope: "prompt" } : {}), outcome,
+    deps.recordUsage?.({ model: slot.model, ...(resolvedModel === undefined ? {} : { resolvedModel }), ...usage, outcome,
       ...(limitBasis === undefined ? {} : { limitBasis, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) }) });
   };
   const stop = (slot: Slot, cause?: Failure, cancel = true, replyError = true, detail?: string, retryAfterSeconds?: number): void => {
@@ -800,7 +795,7 @@ export const createAcpConversations = <E extends string, H = never>(
     keys: new Set([key]), budget, priorOutputBytes: budget.outputBytes, permissionRound: 0,
     segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, maxBytes) },
-    buffer: [], bufferedBytes: 0, inputBytes: 0, maxBytes, started: false, recorded: false, first: !slot.prompted };
+    buffer: [], bufferedBytes: 0, inputBytes: 0, maxBytes, started: false, recorded: false };
     slot.turn = turn;
     return turn;
   };
@@ -821,7 +816,6 @@ export const createAcpConversations = <E extends string, H = never>(
       turn.inputBytes = Buffer.byteLength(text);
       turn.segment.inputBytes = turn.inputBytes;
       turn.started = true;
-      slot.prompted = true;
       reply.begin?.(segmentUsage(turn));
       silence(slot, turn);
       void session.prompt(text, left).then(
@@ -1123,7 +1117,7 @@ export const createAcpConversations = <E extends string, H = never>(
     if (!text.ok) return replaced?.state.type === "held" ? refuse(replaced, text.error) : text;
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
     const slot: Slot = { id: `${policy.conversationIdPrefix}${++next}`, model, tools: { names: new Set(body.tools.map(({ name }) => name)), digest: body.toolDigest },
-      systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply }, skips: 0, prompted: false };
+      systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply }, skips: 0 };
     const previous = policy.restartKeepsLimits && replaced?.state.type === "held" ? replaced.turn : undefined;
     const budget = previous === undefined ? undefined : { ...previous.budget,
       outputBytes: previous.budget.outputBytes + previous.bufferedBytes };

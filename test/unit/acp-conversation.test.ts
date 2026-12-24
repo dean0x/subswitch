@@ -360,19 +360,6 @@ it("refuses a prompt that is too large with the tool guide", async () => {
   assert.deepEqual(reply.errors, [["prompt_too_large", undefined]]);
 });
 
-for (const [scope, expected] of [["record_only", ["prompt", undefined]], ["prompt", [undefined, undefined]]] as const) {
-  it(`gives a count scope only for the first prompt of a process in usage mode ${scope}`, async () => {
-    const h = rig({ ...tolerantPolicy, usageScope: scope });
-    const { history, peer: p } = await begin(h);
-    p.usage(3);
-    await nextTurn(h, history, p);
-    p.usage(4);
-    p.end();
-    await tick();
-    assert.deepEqual(h.usage.map(sample => [object(sample)?.source, object(sample)?.countScope]), expected.map(value => ["acp", value]));
-  });
-}
-
 it("TP-137: waits for the input of a named report", async () => {
   const h = rig(waitsForInput, { requestTimeoutMs: 5_000, streamIdleTimeoutMs: 5_000 });
   const { peer: p, reply } = await begin(h);
@@ -601,7 +588,7 @@ for (const scope of ["prompt", "record_only"] as const) {
     await tick();
     assert.deepEqual(reply.ends, [scope === "prompt" ? "max_tokens" : "end_turn"]);
     assert.deepEqual(h.usage, [{ model: "sample", source: "acp", inputTokens: 2, outputTokens: 1001,
-      ...(scope === "record_only" ? { countScope: "prompt" } : {}), outcome: scope === "prompt" ? "max_tokens" : "end_turn" }]);
+      outcome: scope === "prompt" ? "max_tokens" : "end_turn" }]);
   });
 }
 

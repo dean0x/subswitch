@@ -280,13 +280,12 @@ it("states the results and limits of the Devin live runs", () => {
 });
 
 for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", policy]] as const) {
-  it(`states the unconfirmed Devin failure behavior in ${doc}`, () => {
-    for (const claim of ["If Devin reports that a client tool call failed before it started, the chat continues. The relay runs nothing for such a report.",
-      "So the chat also continues after a failed call to a different server.",
-      "So the relay can not prove that a failed call did not run, or that it does not come later.",
-      "This rule is only for a report with no input.", "A failed report with input gets the same checks as the start of a tool call.",
-      "With this rule, the chat stops if the relay gave a permission for that call. It also stops if a call of that tool came through with no report that accounts for it.",
-      "With this rule, each later report for that call ID stops the chat. No live run has confirmed this behavior."]) {
+  it(`states when a Devin chat stops or continues in ${doc}`, () => {
+    for (const claim of ["If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.",
+      "If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.",
+      "A call through the bridge always needs the permissions of Claude Code, also after such a report.",
+      "So Devin can report a call as failed and Claude Code can still run it.", "If Devin then calls the tool again, the action can occur twice.",
+      "The limit of 256 tool calls for one message includes the refused calls."]) {
       assert.ok(text.includes(claim), `${doc}: missing ${claim}`);
     }
   });

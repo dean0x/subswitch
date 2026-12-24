@@ -420,5 +420,5 @@ it("TP-174 TP-177: records the last counters per prompt without cutting cumulati
   const samples = await f.records();
   assert.deepEqual(samples.map(sample => [sample?.inputTokens, sample?.outputTokens, sample?.cacheReadTokens,
     sample?.cacheWriteTokens, sample?.thoughtTokens, sample?.source, sample?.countScope, sample?.outcome]),
-  [[10, 200, 3, 4, 5, "acp", "prompt", "end_turn"], [20, 400, 3, 4, 5, "acp", undefined, "end_turn"]]);
+  [[10, 200, 3, 4, 5, "acp", undefined, "end_turn"], [20, 400, 3, 4, 5, "acp", undefined, "end_turn"]]);
 });
