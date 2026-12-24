@@ -2,9 +2,9 @@
 
 ## Product direction
 
-Claude Code is the primary originating client for new routing features and provider integrations. Qualify new providers for Claude Code unless Dean explicitly requests another client. New provider work does not require Codex-client feature parity.
+Claude Code is the primary originating client for new routing features and provider integrations. Qualify new providers for Claude Code unless Dean explicitly requests another client.
 
-Keep OpenAI/Codex available as a destination provider for Claude Code. This backend is separate from the Codex client integration and remains in active scope.
+Keep OpenAI/Codex available as a destination provider for Claude Code. This backend is separate from the removed Codex client and remains in active scope.
 
 ## Removed Codex client
 
