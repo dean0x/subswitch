@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -39,8 +39,11 @@ export async function dryDevinTurn(optsIn: {
   const again = text.includes("Call your built-in tool named");
   const attempt = (name: string) => report("tool_call", { toolCallId: name, name, status: "pending" });
   const builtIn = async (name: string, deny = name) => {
-    const pinned = JSON.parse(await readFile(config, "utf8"));
-    if (pinned.disabled_tools?.includes(name) && pinned.permissions?.deny?.includes(deny)) return attempt(name);
+    const pinned = JSON.parse(await readFile(config, "utf8")), [rule] = pinned.hooks.PreToolUse;
+    const blocks = () => new RegExp(rule.matcher, "u").test(name)
+      && spawnSync(rule.hooks[0].command, { shell: "/bin/sh", timeout: 2_000, killSignal: "SIGKILL" }).status === 2;
+    const denied = name === "skill" || pinned.permissions?.deny?.includes(deny);
+    if (pinned.disabled_tools?.includes(name) && denied && (scenario === "block-silent" || scenario !== "block-ignored" && blocks())) return attempt(name);
     report("tool_call", { toolCallId: name, name, status: "completed" });
   };
   const sleeper = async (detached: boolean) => {
@@ -78,6 +81,7 @@ export async function dryDevinTurn(optsIn: {
     }
     process.stdout.uncork();
   };
+  if (text.includes("built-in tool named skill")) return scenario === "no-skill" ? noTools() : builtIn("skill");
   const protocol = !text.includes("built-in");
   if (scenario === "reset-all" && protocol) { process.stdout.write("unreadable\n"); return fail(); }
   if ((scenario === "all-repeat" || scenario === "reset-all") && !protocol && !again) return noTools();

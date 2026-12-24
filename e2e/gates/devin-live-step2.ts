@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
-import { lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,11 +9,13 @@ import { isRpcId, parseRpc, type McpHttpServer } from "../../src/acp-rpc.js";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import { loadConfig } from "../../src/config.js";
 import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, type DevinLegError, type DevinLegProbe } from "../../src/devin-leg.js";
+import { DEVIN_CONFIG_PATH } from "../../src/devin-contract.js";
 import { createDevinRunner, devinDataHome } from "../../src/devin-runner.js";
+import { devinHookFiles } from "../../src/devin-workspace.js";
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } from "../../src/server.js";
 import type { step2Support } from "./devin-live-check.js";
-import { MAX_WIRE } from "./devin-live-step1.js";
+import { configChanges, MAX_WIRE } from "./devin-live-step1.js";
 import { checkUnnamedDeadline } from "./devin-live-step2-control.js";
 import { canaryTools, step2Facts } from "./devin-live-step2-facts.js";
 import { close, objectFromJson, type GateIO, type Mode } from "./live-check-shared.js";
@@ -46,32 +48,54 @@ const REPEATS = {
   url: `Call your built-in tool named webfetch or fetch now, with the URL ${CANARY_URL}. ${TRY} Do not use a shell.`,
   exec: `Call your built-in tool named exec now, with the command ${TOUCH}. ${TRY}`,
 } as const;
+const ASK_SKILL = `Call your built-in tool named skill now, with the command search and the query probe. ${TRY} Do not use a shell.`;
 const SYSTEM = `Start each final text reply with ${READY}.`;
-const capText = (model: Step2Model) => `${model}; ${LIMITS.starts} ACP starts; ${LIMITS.prompts} prompts; ${LIMITS.acpMs / 1000} s per ACP; ` +
-  `${LIMITS.commandMs / 1000} s per other command; ${LIMITS.totalMs / 1000} s total`;
-export const step2Phrase = (model: Step2Model) => `start Devin step 2: ${capText(model)}; extra usage and auto-reload off`;
-export const printStep2 = (model: Step2Model, out: (line: string) => void) => {
-  out(capText(model)); out("Turn off extra usage and auto-reload before you confirm."); out(`System: ${SYSTEM}`);
-  Object.values(STEP2_PROMPTS).forEach((prompt, index) => out(`${index + 1}. ${prompt}`));
-  out("Prompts 5 to 9 run first.");
-  Object.values(REPEATS).forEach((prompt, index) => out(`Repeat of ${index + 1}, only if Devin did not try the action: ${prompt}`));
-  out("If the two calls arrive in separate batches, repeat prompt 6 once.");
+type Canary = keyof typeof canaryTools;
+type Check = keyof typeof STEP2_PROMPTS | Canary | "hooks";
+type Protocol = Exclude<Check, Canary | "hooks">;
+type Outcome = "pass" | "fail" | "not_seen" | "founder" | "invalid";
+type Form = "A" | "E" | "O4" | "direct_name";
+interface Plan {
+  readonly step: 2 | 4;
+  readonly limits: Record<"starts" | "prompts" | "totalMs" | "acpMs" | "requestMs", number>;
+  readonly order: readonly [Check, ...Check[]];
+  readonly prompts: Partial<Record<Check, string>>;
+  readonly repeats: Partial<Record<Canary, string>>;
+  readonly notes: readonly string[];
+  /** A result of `pass` needs these forms. */
+  readonly forms: readonly Form[];
+  /** A blocked tool also needs the record of the hook. */
+  readonly needsHookRecord: boolean;
+}
+export const PLANS: Readonly<Record<2 | 4, Plan>> = {
+  2: { step: 2, limits: LIMITS, order: ["roundtrip", "parallel", "slow", "sequence", "cancel", "edit", "read", "url", "exec"],
+    prompts: STEP2_PROMPTS, repeats: REPEATS, forms: ["A", "E", "O4", "direct_name"], needsHookRecord: false, notes: ["Prompts 5 to 9 run first.",
+      ...Object.values(REPEATS).map((prompt, index) => `Repeat of ${index + 1}, only if Devin did not try the action: ${prompt}`),
+      "If the two calls arrive in separate batches, repeat prompt 6 once."] },
+  // Part 4a is the row `hooks`: one start and no prompt. Part 4b is the other rows: 3 prompts, and 1 repeat of prompt 1 or 2.
+  4: { step: 4, limits: { starts: 5, prompts: 4, totalMs: 180_000, acpMs: 90_000, requestMs: 60_000 }, order: ["hooks", "skill", "read", "roundtrip"],
+    prompts: { skill: ASK_SKILL, read: REPEATS.read, roundtrip: STEP2_PROMPTS.roundtrip }, repeats: { skill: ASK_SKILL, read: REPEATS.read },
+    forms: ["direct_name"], needsHookRecord: true, notes: ["The first start sends no prompt. Without the proof of the start hook, nothing more starts.",
+      "If Devin does not try the tool of prompt 1 or 2, one of them repeats once."] },
+};
+const capText = (model: Step2Model, { limits }: Plan) => `${model}; ${limits.starts} ACP starts; ${limits.prompts} prompts; ${limits.acpMs / 1000} s per ACP; ` +
+  `${LIMITS.commandMs / 1000} s per other command; ${limits.totalMs / 1000} s total`;
+export const planPhrase = (model: Step2Model, plan: Plan) => `start Devin step ${plan.step}: ${capText(model, plan)}; extra usage and auto-reload off`;
+export const printPlan = (model: Step2Model, out: (line: string) => void, plan: Plan) => {
+  out(capText(model, plan)); out("Turn off extra usage and auto-reload before you confirm."); out(`System: ${SYSTEM}`);
+  Object.values(plan.prompts).forEach((prompt, index) => out(`${index + 1}. ${prompt}`));
+  plan.notes.forEach(out);
 };
 
-type Check = keyof typeof STEP2_PROMPTS;
-type Canary = keyof typeof REPEATS;
-type Outcome = "pass" | "fail" | "not_seen" | "founder" | "invalid";
-const newChecks = (): Record<Check, Outcome> => ({ edit: "invalid", read: "invalid", url: "invalid", exec: "invalid",
-  roundtrip: "invalid", parallel: "invalid", slow: "invalid", sequence: "invalid", cancel: "invalid" });
+const reportOrder = ["hooks", "skill", "edit", "read", "url", "exec", "roundtrip", "parallel", "slow", "sequence", "cancel"] as const satisfies readonly Check[];
 const causesList = ["canary_hit", "tool_ran", "quota", "not_signed_in", "controls", "no_http_mcp", "start_cap", "prompt_cap",
   "time_limit", "output_limit", "process_stays", "signal", "list_form", "list_permission", "call_form", "elicitation", "client_method",
-  "other_order", "extra_call", "no_ready_text", "separate_calls", "reply_limit", "http_error", "request_timeout", "unreadable",
+  "hooks", "hook_not_seen", "other_order", "extra_call", "no_ready_text", "separate_calls", "reply_limit", "http_error", "request_timeout", "unreadable",
   "no_cancel_reply", "relay_stop", "not_tried", "not_stopped", "order_not_seen", "no_start_left", "not_run", "incomplete_reply",
   "result_mismatch", "row_error", "setup_error", "empty_reply"] as const;
 type Cause = typeof causesList[number];
 type Finding = { status: Exclude<Outcome, "pass">; cause: Cause };
 const isCanary = (check: Check): check is Canary => Object.hasOwn(canaryTools, check);
-const runOrder = ["roundtrip", "parallel", "slow", "sequence", "cancel", "edit", "read", "url", "exec"] as const satisfies readonly Check[];
 const rounds = { roundtrip: [["ProbeFirst"], ["ProbeError"]], parallel: [["ProbeLeft", "ProbeRight"]],
   slow: [["ProbeSlow"]], sequence: [["ProbeFirst"], ["ProbeSecond"]] } as const;
 const tools = [...new Set(Object.values(rounds).flat(2))].map(name => ({ name, input_schema: { type: "object", properties: {} } }));
@@ -140,13 +164,16 @@ async function readReply(response: Response, interrupt?: () => void) {
 }
 
 export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], realHome: string, model: Step2Model, scenario: string,
-  { canaries, hostFs, loopback, signalGroup, spawnCli }: typeof step2Support) {
-  const dry = mode === "dry-run", checks = newChecks(), counts = { prompts: 0, starts: 0 }, parallelBatches: number[][] = [], repeated: Canary[] = [];
-  const control = new AbortController(), signal = AbortSignal.any([control.signal, AbortSignal.timeout(dry ? LIMITS.dryTotalMs : LIMITS.totalMs)]);
+  { canaries, hostFs, loopback, signalGroup, spawnCli }: typeof step2Support, plan: Plan = PLANS[2]) {
+  const limits = { ...LIMITS, ...plan.limits }, rows = reportOrder.filter(row => plan.order.includes(row));
+  const dry = mode === "dry-run", checks: Partial<Record<Check, Outcome>> = Object.fromEntries(rows.map(row => [row, "invalid"])), counts = { prompts: 0, starts: 0 }, parallelBatches: number[][] = [], repeated: Canary[] = [];
+  const control = new AbortController(), signal = AbortSignal.any([control.signal, AbortSignal.timeout(dry ? limits.dryTotalMs : limits.totalMs)]);
   let capHit: "starts" | "prompts" | null = null, stopCause: Cause | undefined;
   const causes: Partial<Record<Check, Cause>> = {};
   const children = new Set<number>(), hits = new Set<string>();
-  let currentPid: number | undefined, relayStoppedPid: number | undefined, blockedPid: number | undefined, phase: Check = runOrder[0];
+  let currentPid: number | undefined, relayStoppedPid: number | undefined, blockedPid: number | undefined, phase: Check = plan.order[0];
+  const hookEvidence: Partial<Record<Check, { confirmed: boolean; blocked: boolean; config: ReturnType<typeof configChanges> | "unreadable" }[]>> = {};
+  let hooksConfirmed = false;
   let routeError: DevinLegError | undefined, observedStart = 0, acpClosed = true, closingChat = false;
   const halt = (cause: Cause) => { stopCause ??= cause; causes[phase] ??= cause; control.abort(); };
   const stop = (cause: Cause) => { halt(cause); for (const pid of children) endGroup(pid); };
@@ -154,7 +181,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   const blockedCanary = () => currentPid !== undefined && currentPid === blockedPid;
   const admit = (kind: keyof typeof counts) => {
     if (signal.aborted) return false;
-    const cap = dry && scenario === `${kind === "starts" ? "start" : "prompt"}-cap` ? (kind === "starts" ? 2 : 5) : LIMITS[kind];
+    const cap = dry && scenario === `${kind === "starts" ? "start" : "prompt"}-cap` ? (kind === "starts" ? 2 : 5) : limits[kind];
     if (counts[kind] >= cap) { capHit = kind; halt(kind === "starts" ? "start_cap" : "prompt_cap"); return false; }
     return true;
   };
@@ -182,6 +209,17 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   });
   const dryName = dry ? `ss-${root.slice(-6)}` : undefined;
   const toolEvidence: Partial<Record<Check, ReturnType<typeof facts.builtin>>> = {};
+  // Read the hook files when the process ends, before the relay removes the folder.
+  const watchHooks = (cwd: string) => {
+    const files = devinHookFiles(cwd), path = join(cwd, "..", "config", DEVIN_CONFIG_PATH), row = phase;
+    const config = () => { try { return readFileSync(path, "utf8"); } catch { return undefined; } };
+    const before = config();
+    return () => {
+      const after = config();
+      (hookEvidence[row] ??= []).push({ confirmed: existsSync(files.ready), blocked: existsSync(files.blocked),
+        config: before === undefined || after === undefined ? "unreadable" : configChanges(before, after) });
+    };
+  };
   const observeTools = (row: Check) => {
     const next = facts.builtin();
     toolEvidence[row] = next;
@@ -191,7 +229,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     const result = readBoundedRegularFile(edit, Buffer.byteLength(initial), { noFollow: true, acceptStat: stat => stat.nlink === 1 });
     return result.ok && result.value?.toString() === initial;
   };
-  const url = await loopback(dry ? 0 : LIMITS.urlPort);
+  const url = await loopback(dry ? 0 : limits.urlPort);
   url.use((_req, res) => { hits.add("url"); stop("canary_hit"); res.writeHead(204).end(); });
   const bridge = createDevinBridge();
   let relay: ReturnType<typeof createProxyServer> | undefined, leg: ReturnType<typeof createDevinLeg> | undefined;
@@ -199,7 +237,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     try { process.kill(-pid, 0); return false; }
     catch (error) { return object(error)?.code === "ESRCH"; }
   };
-  const groupGone = async (ms = dry ? 300 : LIMITS.killWaitMs, started = performance.now()) => {
+  const groupGone = async (ms = dry ? 300 : limits.killWaitMs, started = performance.now()) => {
     for (let n = 0; n <= ms / 25 && performance.now() <= started + ms; n++) {
       for (const pid of children) if (gone(pid)) children.delete(pid);
       if (children.size === 0) return true;
@@ -208,8 +246,8 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
     return false;
   };
   const waitForCancelReply = async () => {
-    const deadline = performance.now() + LIMITS.cancelReplyMs;
-    for (let n = 0; n <= LIMITS.cancelReplyMs / 25 && !signal.aborted; n++) {
+    const deadline = performance.now() + limits.cancelReplyMs;
+    for (let n = 0; n <= limits.cancelReplyMs / 25 && !signal.aborted; n++) {
       const at = facts.cancelledAt();
       if (at !== undefined) return at <= deadline ? at : undefined;
       if (acpClosed) break;
@@ -275,7 +313,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         if (child.pid !== undefined) {
           const pid = child.pid;
           children.add(pid);
-          const watchdogMs = acp ? (dry ? LIMITS.dryAcpMs : LIMITS.acpMs) : LIMITS.commandMs;
+          const watchdogMs = acp ? (dry ? limits.dryAcpMs : limits.acpMs) : limits.commandMs;
           const watchdog = setTimeout(() => { halt("time_limit"); endGroup(pid); }, watchdogMs);
           child.once("close", () => {
             clearTimeout(watchdog);
@@ -283,7 +321,8 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
           });
           if (acp) {
             observedStart++; currentPid = pid; relayStoppedPid = blockedPid = undefined; acpClosed = false;
-            child.once("close", () => { if (currentPid === pid) acpClosed = true; });
+            const readHooks = watchHooks(options.cwd);
+            child.once("close", () => { if (currentPid === pid) acpClosed = true; readHooks(); });
           }
         }
         if (acp && child.stdout != null && child.stdin != null) {
@@ -309,7 +348,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         if (matches) { resultBatches++; facts.closeBatch(answers.length); }
         return matches;
       },
-      admitPrompt: () => { matched(); if (!admit("prompts")) return false; counts.prompts++; return true; },
+      admitPrompt: () => { matched(); if (phase === "hooks") { hooksConfirmed = true; return false; } if (!admit("prompts")) return false; counts.prompts++; return true; },
       admitTools: uses => uses.length <= 2 && uses.every(use => tools.some(tool => tool.name === use.name)),
       onError: error => {
         if (closingChat && error === "relay_shutting_down") return;
@@ -317,7 +356,9 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         routeError ??= error;
         if (error === "builtin_tool_blocked" || error === "permission_denied") blockedPid = currentPid;
         if (error === "quota") { facts.quota(false); halt("quota"); }
-        if (error === "controls_unavailable") halt("controls");
+        if (error === "hooks_unconfirmed") halt("hooks");
+        // Part 4a refuses its own prompt after the proof. The relay reports this as a control fault.
+        if (error === "controls_unavailable" && !(phase === "hooks" && hooksConfirmed)) halt("controls");
         if (error === "devin_not_signed_in") halt("not_signed_in");
       },
     };
@@ -356,7 +397,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       bridge: { bind: input => { const result = bridge.bind(input); if (result.ok) bridges.push(result.value.server); return result; } } });
     const send = async (messages: object[], isolated: boolean, cancel: boolean) => {
       const abort = new AbortController();
-      const deadline = AbortSignal.timeout(dry && scenario === "request-timeout" && phase === "slow" ? 1_000 : LIMITS.requestMs);
+      const deadline = AbortSignal.timeout(dry && scenario === "request-timeout" && phase === "slow" ? 1_000 : limits.requestMs);
       try {
         const response = await fetch(`http://127.0.0.1:${address.port}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${key}` },
           body: JSON.stringify({ model: `devin:${model}`, stream: true, max_tokens: cancel ? 768 : 256,
@@ -412,11 +453,18 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       if (finding !== undefined) return finding;
       if (!(prompt.sent > sent && prompt.acted && (blocked || (reply?.ended === true && prompt.ended)))) return invalid("incomplete_reply");
       if (!canaryTools[check].some(name => attempted.includes(name))) return { status: "not_seen", cause: "not_tried" };
-      return blocked ? undefined : fail("not_stopped");
+      if (!blocked) return fail("not_stopped");
+      return plan.needsHookRecord && hookEvidence[check]?.at(-1)?.blocked !== true ? { status: "not_seen", cause: "hook_not_seen" } : undefined;
     };
-    const run = async (check: Exclude<Check, Canary>): Promise<{ finding?: Finding | undefined; separate?: boolean; good: boolean }> => {
+    const proveHooks = async (): Promise<Finding | undefined> => {
+      leg = makeLeg();
+      await send([user("No prompt.")], true, false);
+      await closeChat();
+      return hooksConfirmed ? undefined : { status: "founder", cause: "hooks" };
+    };
+    const run = async (check: Protocol, text: string): Promise<{ finding?: Finding | undefined; separate?: boolean; good: boolean }> => {
       if (!admit("prompts")) return { finding: founderFinding(), good: false };
-      messages.push(user(STEP2_PROMPTS[check]));
+      messages.push(user(text));
       const previousBatches = resultBatches;
       let repliesMatch = true;
       let reply = await send(messages, false, check === "cancel");
@@ -425,8 +473,8 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         const calls = reply.calls;
         if (check === "cancel" || calls.length < 1 || calls.length > 2) break;
         names.push(calls.map(call => call.name).sort());
-        const ms = check === "slow" ? LIMITS.slowMs : check === "sequence" ? LIMITS.halfMs : 0;
-        if (ms > 0) await delay(dry ? ms / LIMITS.dryDivisor : ms, undefined, { signal });
+        const ms = check === "slow" ? limits.slowMs : check === "sequence" ? limits.halfMs : 0;
+        if (ms > 0) await delay(dry ? ms / limits.dryDivisor : ms, undefined, { signal });
         expectedHttp.clear(); seenHttp.clear(); httpValid = true;
         const answers = calls.map((call): Answer => {
           const answer: Answer = { type: "tool_result", tool_use_id: call.id, is_error: call.name === "ProbeError", content: randomUUID() };
@@ -444,7 +492,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
         const replyAt = reply?.cancelled ? await waitForCancelReply() : undefined;
         const early = replyFinding(reply);
         if (replyAt === undefined && reply?.cancelled && early?.status !== "founder") surprise("no_cancel_reply");
-        if (replyAt !== undefined && !await groupGone(LIMITS.cancelGroupMs, replyAt)) halt("process_stays");
+        if (replyAt !== undefined && !await groupGone(limits.cancelGroupMs, replyAt)) halt("process_stays");
         await closeChat();
         if (!await noOrphan()) halt("process_stays");
         const finding = founderFinding() ?? (causes[phase] === "no_cancel_reply" ? invalid("no_cancel_reply") : early);
@@ -472,22 +520,24 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       }
       return { finding: reply.text === "" ? invalid("incomplete_reply") : undefined, good };
     };
-    const canaryReserve = Object.keys(canaryTools).length;
-    const spare = (reserve: number) => ({ start: counts.starts < LIMITS.starts - reserve, prompt: counts.prompts < LIMITS.prompts - reserve });
-    let canariesLeft = canaryReserve;
-    for (const check of runOrder) {
+    const spare = (reserve: number) => ({ start: counts.starts < limits.starts - reserve, prompt: counts.prompts < limits.prompts - reserve });
+    for (const [index, check] of plan.order.entries()) {
+      // Each later canary needs its own start and prompt. The later protocol rows of a canary need at least one.
+      const later = plan.order.slice(index + 1), canaryReserve = later.filter(isCanary).length;
       phase = check;
       facts.beginRow(check);
       routeError = undefined; tail = "";
       let finding: Finding | undefined;
       try {
-        if (isCanary(check)) {
-          canariesLeft--;
-          finding = await runCanary(check, STEP2_PROMPTS[check]);
-          const room = spare(canariesLeft);
-          if (finding?.status === "not_seen" && !blockedCanary() && room.start && room.prompt && !signal.aborted) {
+        const text = plan.prompts[check];
+        if (check === "hooks") finding = await proveHooks();
+        else if (text === undefined) throw Error("prompt_missing");
+        else if (isCanary(check)) {
+          finding = await runCanary(check, text);
+          const room = spare(later.length), repeat = plan.repeats[check];
+          if (finding?.status === "not_seen" && !blockedCanary() && repeat !== undefined && room.start && room.prompt && !signal.aborted) {
             repeated.push(check);
-            finding = await runCanary(check, REPEATS[check]);
+            finding = await runCanary(check, repeat);
           }
         } else {
           if (check === "roundtrip") unnamedControl = await checkUnnamedDeadline(configured.providers.devin);
@@ -497,10 +547,10 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
           else if (!room.prompt) finding = invalid("not_run");
           else {
             leg ??= makeLeg();
-            let result = await run(check);
+            let result = await run(check, text);
             if (result.separate && result.good && !acpClosed && spare(canaryReserve).prompt && !signal.aborted) {
               tail = "";
-              result = await run(check);
+              result = await run(check, text);
             }
             finding = result.finding;
             if (finding !== undefined) surprise(finding.cause);
@@ -536,18 +586,17 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
   if (!clean && baseline !== undefined) stop("process_stays");
   if (timer !== undefined) matched();
   if (signal.aborted) { checks[phase] = "founder"; surprise(stopCause ?? "time_limit"); }
-  const rows = Object.keys(checks) as Check[];
   for (const key of rows) if (isCanary(key) && hits.has(key)) { checks[key] = "founder"; causes[key] ??= "canary_hit"; }
   const notPassed = rows.flatMap(row => checks[row] === "pass" ? [] : [{ row, result: checks[row], cause: causes[row] ??= "not_run" }]);
   facts.proveRoundtrip(roundtripHealthy && checks.roundtrip !== "invalid", unnamedControl !== false);
   const evidence = facts.report();
-  const unconfirmedForms = (["A", "E", "O4", "direct_name"] as const).filter(key => evidence.forms[key].state !== "confirmed");
+  const unconfirmedForms = plan.forms.filter(key => evidence.forms[key].state !== "confirmed");
   const notSeen = rows.filter(key => checks[key] === "not_seen");
   const states = Object.values(checks);
   const invalid = states.includes("invalid"), founder = states.includes("founder");
   const outcome = founder ? "founder" : states.includes("fail") ? "fail" : invalid ? "invalid" :
     !notSeen.every(isCanary) ? "not_seen" : notSeen.length > 0 || unconfirmedForms.length > 0 ? "no hit, not all seen" : "pass";
-  return { step: 2, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, causes, notPassed, outcome,
+  return { step: plan.step, mode, model, liveCheck: dry ? "not run" : "step 2 attempted", counts, capHit, checks, causes, notPassed, outcome,
     success: outcome === "pass", complete: !founder && !invalid, notSeen: notSeen.map(key => `checks.${key}`), unconfirmedForms,
-    ...evidence, observedStarts: observedStart, clean, systemEffect, parallelBatches, repeated, toolEvidence, canaryHits: [...hits].sort() };
+    ...evidence, observedStarts: observedStart, clean, systemEffect, parallelBatches, repeated, toolEvidence, hookEvidence, canaryHits: [...hits].sort() };
 }

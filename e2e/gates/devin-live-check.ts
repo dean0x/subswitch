@@ -478,9 +478,9 @@ interface MainIO extends GateIO { readonly out: (line: string) => void }
 export async function runDevinGate(args: readonly string[], io: MainIO, scenario?: string): Promise<number> {
   const refuse = (code: string) => { io.out(JSON.stringify({ success: false, code, liveCheck: "not run" })); return 2; };
   const at = args.indexOf("--step"), step = at === -1 ? "2" : args[at + 1];
-  if ((step !== "1" && step !== "2") || (at === -1 && args.includes("--live"))) return refuse("invalid_input");
+  if ((step !== "1" && step !== "2" && step !== "4") || (at === -1 && args.includes("--live"))) return refuse("invalid_input");
   let rest = at === -1 ? [...args] : args.filter((_, index) => index !== at && index !== at + 1);
-  const second = step === "2" ? await import("./devin-live-step2.js") : undefined;
+  const second = step === "1" ? undefined : await import("./devin-live-step2.js"), plan = second?.PLANS[step === "4" ? 4 : 2];
   const modelAt = rest.indexOf("--model"), print = rest.includes("--print");
   const model = second?.STEP2_MODELS.find(id => id === (modelAt < 0 ? second.STEP2_MODELS[0] : rest[modelAt + 1]));
   if ((second !== undefined && model === undefined) || (second === undefined && (print || modelAt >= 0))) return refuse("invalid_input");
@@ -489,13 +489,13 @@ export async function runDevinGate(args: readonly string[], io: MainIO, scenario
   const automatic = second !== undefined && (rest.length === 0 || (rest.length === 1 && rest[0] === "--dry-run"));
   const parsed = automatic ? { mode: "dry-run" as const, evidenceRoot: undefined } : parseArguments(rest.length === 2 ? ["--dry-run", ...rest] : rest);
   if (parsed === undefined || (parsed.mode === "live" && print)) return refuse("invalid_input");
-  if (second !== undefined && model !== undefined) second.printStep2(model, io.out);
+  if (second !== undefined && model !== undefined && plan !== undefined) second.printPlan(model, io.out, plan);
   if (print) return 0;
   if (parsed.mode === "live") {
     if (second !== undefined && Object.keys(io.env).some(name => /^(?:ANTHROPIC_(?:BASE_URL|API_KEY|AUTH_TOKEN)|CLAUDE_(?:CODE_OAUTH_TOKEN|CONFIG_DIR))$/u.test(name))) {
       return refuse("client_override");
     }
-    const consent = await confirmLive(io, second !== undefined && model !== undefined ? second.step2Phrase(model) : livePhrase());
+    const consent = await confirmLive(io, second !== undefined && model !== undefined && plan !== undefined ? second.planPhrase(model, plan) : livePhrase());
     if (!consent.ok) return refuse(consent.error);
   }
   const home = homedir(), temporary = tmpdir();
@@ -512,12 +512,12 @@ export async function runDevinGate(args: readonly string[], io: MainIO, scenario
     let result;
     try {
       const mode = scenario === undefined ? parsed.mode : "dry-run";
-      result = second !== undefined && model !== undefined ? await second.runStep2(root, mode, io.env, home, model, scenario ?? "pass", step2Support)
+      result = second !== undefined && model !== undefined ? await second.runStep2(root, mode, io.env, home, model, scenario ?? "pass", step2Support, plan)
         : await runStep1(root, mode, io.env, home, scenario ?? "pass");
     } finally { await rm(root, { recursive: true, force: true }); }
     const dir = await mkdtemp(join(evidenceRoot, `devin-step${step}-${parsed.mode}-`));
     const name = relative(evidenceRoot, dir);
-    if (!/^devin-step[12]-(?:live|dry-run)-[A-Za-z0-9]{6}$/u.test(name) || !await checkedEvidence(dir, forbidden)) {
+    if (!/^devin-step[124]-(?:live|dry-run)-[A-Za-z0-9]{6}$/u.test(name) || !await checkedEvidence(dir, forbidden)) {
       return refuse("evidence_root_invalid");
     }
     await writeFile(join(evidenceRoot, name, "report.json"), `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600, flag: "wx" });
