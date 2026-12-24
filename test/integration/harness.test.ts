@@ -15,10 +15,9 @@
  */
 import { describe, it, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { claudeCredentialLocation } from "../../src/claude-auth.js";
 import { loadConfig, type Config } from "../../src/config.js";
 import type { LogLevel, LogFields } from "../../src/logger.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
@@ -117,20 +116,7 @@ const testAuthDir = (path: string, provider: string): string => {
   return dir;
 };
 
-const claudeFilePath = (config: Config): string => {
-  const claude = claudeCredentialLocation(config.codexIngress.claude, {}, "darwin");
-  assert.ok(claude.kind === "file", "Claude auth must use a file on darwin");
-  return claude.path;
-};
-
-const checkedAuthDir = (config: Config): string => {
-  const codexFile = config.providers.codex.authFile;
-  const dir = testAuthDir(codexFile, "Codex");
-  const claudeFile = claudeFilePath(config);
-  assert.equal(testAuthDir(claudeFile, "Claude"), dir);
-  assert.notEqual(claudeFile, codexFile);
-  return dir;
-};
+const checkedAuthDir = (config: Config): string => testAuthDir(config.providers.codex.authFile, "Codex");
 
 const post = (url: string, path: string, body: unknown) => fetch(`${url}${path}`, {
   method: "POST",
@@ -146,10 +132,16 @@ describe("startSubswitch auth files", () => {
   it("defaults to absent files and returns local auth errors for both routes", async (t) => {
     const upstream = await startFakeUpstream((_req, res) => res.end());
     t.after(upstream.close);
+    const profileFolder = await mkdtemp(join(tmpdir(), "subswitch-test-profile-"));
+    t.after(() => rm(profileFolder, { recursive: true, force: true }));
     let dir = "";
     const proxy = await startSubswitch({
+      anthropic: { baseUrl: upstream.url },
       providers: { codex: { baseUrl: upstream.url } },
-      codexIngress: { enabled: true, claude: { enabled: true, baseUrl: upstream.url } },
+      configVersion: 2,
+      accessProfiles: { fixture: { provider: "claude", product: "claude-code", billing: "subscription", account: "fixture",
+        baseUrl: upstream.url, credential: { kind: "native-oauth", authFile: join(profileFolder, "absent-claude.json") } } },
+      routes: { fixture: { clients: ["claude-code"], primary: { profile: "fixture", model: "claude-sonnet-5", effort: "high" } } },
     }, { checkConfig: (config) => { dir = checkedAuthDir(config); } });
     try {
       assert.equal((await stat(dir)).mode & 0o077, 0);
@@ -164,10 +156,17 @@ describe("startSubswitch auth files", () => {
           message: "Subswitch did not find the Codex sign-in. Run `codex login` in your own Terminal.",
         },
       });
-      const claude = await post(proxy.url, "/codex/v1/responses", { model: "sonnet", input: "hi" });
+      const removed = await post(proxy.url, "/codex/v1/responses", { model: "sonnet", input: "hi" });
+      assert.equal(removed.status, 400);
+      assert.match(await removed.text(), /subswitch_codex_client_removed/);
+      const claude = await post(proxy.url, "/v1/messages", messages("fixture"));
       assert.equal(claude.status, 503);
-      assert.match(await claude.text(), /Cannot read Claude subscription credentials/);
-      assert.equal(upstream.requests.length, 0);
+      assert.match(await claude.text(), /profile_credentials_missing/);
+      assert.equal(upstream.connectionCount, 0);
+      const control = await fetch(`${proxy.url}/v1/models`);
+      assert.equal(control.status, 200);
+      await control.text();
+      assert.equal(upstream.requests.length, 1);
     } finally {
       await proxy.close();
     }
@@ -176,25 +175,16 @@ describe("startSubswitch auth files", () => {
 
   it("uses unique folders and preserves each explicit auth file path", async (t) => {
     let firstDir = "";
-    const first = await startSubswitch({
-      providers: { codex: { authFile: undefined } },
-      codexIngress: { claude: { authFile: undefined } },
-    }, { checkConfig: (config) => { firstDir = checkedAuthDir(config); } });
+    const first = await startSubswitch({ providers: { codex: { authFile: undefined } } },
+      { checkConfig: (config) => { firstDir = checkedAuthDir(config); } });
     t.after(first.close);
     const codexFile = join(firstDir, "explicit-codex.json");
-    const claudeFile = join(firstDir, "explicit-claude.json");
     const second = await startSubswitch({ providers: { codex: { authFile: codexFile } } }, {
-      checkConfig(config) {
-        assert.equal(config.providers.codex.authFile, codexFile);
-        assert.notEqual(testAuthDir(claudeFilePath(config), "Claude"), firstDir);
-      },
+      checkConfig(config) { assert.equal(config.providers.codex.authFile, codexFile); },
     });
     t.after(second.close);
-    const third = await startSubswitch({ codexIngress: { claude: { authFile: claudeFile } } }, {
-      checkConfig(config) {
-        assert.notEqual(testAuthDir(config.providers.codex.authFile, "Codex"), firstDir);
-        assert.equal(claudeFilePath(config), claudeFile);
-      },
+    const third = await startSubswitch({}, {
+      checkConfig(config) { assert.notEqual(checkedAuthDir(config), firstDir); },
     });
     await third.close();
     assert.ok((await stat(firstDir)).isDirectory());

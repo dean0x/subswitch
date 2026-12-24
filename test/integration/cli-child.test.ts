@@ -52,8 +52,11 @@ describe("CLI child helper", () => {
     const folders = await freshFolders(t);
     const command = cliChildCommand(folders, ["models"], { env: { NO_COLOR: "1" } });
     assert.equal(command.env["HOME"], folders.home);
+    assert.equal(command.env["CODEX_HOME"], join(folders.home, ".codex"));
     assert.equal(command.env["XDG_CONFIG_HOME"], join(folders.home, "xdg-config"));
     assert.equal(command.env["XDG_CACHE_HOME"], join(folders.home, "xdg-cache"));
+    assert.equal(command.env["XDG_STATE_HOME"], join(folders.home, "xdg-state"));
+    assert.equal(command.env["XDG_DATA_HOME"], join(folders.home, "xdg-data"));
     assert.equal(command.env["SUBSWITCH_CONFIG"], folders.configFile);
     assert.equal(await readFile(folders.configFile, "utf8"), "{}");
     assert.equal(command.env["NO_COLOR"], "1");
@@ -166,7 +169,12 @@ describe("CLI child helper", () => {
     const result = await runCliChild(folders, ["doctor"], { env: { NO_COLOR: "1" }, recordFsUnder: codex });
     assert.equal(doctorRow(result.stdout, "codex.authFile:"), join(codex, "auth.json"), result.stdout + result.stderr);
     const calls = (await readExecLog(folders)).filter((line) => line.startsWith("fs"));
-    assert.deepEqual(calls, [`fs/promises.readFile ${join(codex, "auth.json")}`]);
+    const file = join(codex, "config.toml");
+    assert.deepEqual(calls, [
+      `fs/promises.readFile ${join(codex, "auth.json")}`,
+      `fs.openSync ${file}`,
+      ...[1, 2, 3, 4, 5].map(number => `fs.lstatSync ${file}.subswitch-backup-${number}`),
+    ]);
   });
 
   it("reads the user configuration from the fresh XDG_CONFIG_HOME when SUBSWITCH_CONFIG is empty", { timeout: 30_000 }, async (t) => {

@@ -40,23 +40,14 @@ async function rig(rejectModel = false) {
           aliases: { sol: future, worker: future }, authFile,
           baseUrl: `${origin.url}/codex`, oauthTokenUrl: `${origin.url}/unexpected-refresh`,
         } },
-        codexIngress: {
-          subscriptionBaseUrl: `${origin.url}/unexpected-subscription`, apiBaseUrl: `${origin.url}/unexpected-api`,
-          claude: {
-            baseUrl: `${origin.url}/unexpected-claude`, oauthTokenUrl: `${origin.url}/unexpected-claude-refresh`,
-            authFile: join(root, "absent-claude.json"), configDir: join(root, "absent-claude-config"),
-          },
-        },
       }),
     });
     assert.ok(loaded.ok);
     const config = loaded.value.config;
     for (const endpoint of [config.anthropic.baseUrl, config.providers.codex.baseUrl,
-      config.providers.codex.oauthTokenUrl, config.codexIngress.subscriptionBaseUrl,
-      config.codexIngress.apiBaseUrl, config.codexIngress.claude.baseUrl, config.codexIngress.claude.oauthTokenUrl])
+      config.providers.codex.oauthTokenUrl])
       assert.equal(new URL(endpoint).origin, origin.url);
-    for (const path of [config.providers.codex.authFile, config.codexIngress.claude.authFile!, config.codexIngress.claude.configDir!])
-      assert.ok(path.startsWith(`${root}/`));
+    assert.ok(config.providers.codex.authFile.startsWith(`${root}/`));
     const deps = buildTestDeps(loaded.value.config, noopLogger);
     assert.ok(deps.ok);
     const proxy = createProxyServer(deps.value);

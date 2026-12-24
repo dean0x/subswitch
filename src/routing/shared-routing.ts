@@ -1,12 +1,8 @@
-import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
-import type { ScopedSocket } from "./scoped-lifecycle.js";
 import { deliverResponse } from "./response-delivery.js";
 import { writeRoutedHttp } from "./http-ingress.js";
 import { ActionIngress } from "./action-ingress.js";
 import { ActionStore } from "./action-store.js";
-import { ContinuationStore } from "./continuation-store.js";
 import { RequestHistory } from "./request-history.js";
 import { SelectionQueue } from "./selection-queue.js";
 import { QuotaStore, scopeKey } from "./quota-store.js";
@@ -25,7 +21,6 @@ import {
   type RoutedPrepared,
 } from "./routed-attempt.js";
 import { routeChain } from "./routing-config.js";
-import { destinationProtocol } from "./destination-catalog.js";
 import { validateTargetCapabilities } from "./target-capabilities.js";
 import { object, ownValue } from "../plain-object.js";
 import {
@@ -36,19 +31,17 @@ import {
   type ClassifiedFailure,
   type Item,
   type OriginatingClient,
-  type WireProtocol,
 } from "./routing-types.js";
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
 import { decodePortableHistory } from "./portable-history.js";
 import { UsageCoordinator, type UsageDriver } from "./usage-coordinator.js";
 
-/** One selection, quota and continuation owner for both originating protocols. */
+/** Owns route selection, quota and replay. */
 export class SharedRouting {
   readonly actions = new ActionStore();
   readonly quota: QuotaStore;
-  readonly continuations = new ContinuationStore();
-  private readonly history = new RequestHistory(this.continuations);
+  private readonly history = new RequestHistory();
   readonly attempts: RoutedAttempts;
   readonly usage: UsageCoordinator;
   private readonly controllers = new Set<AbortController>();
@@ -78,29 +71,7 @@ export class SharedRouting {
     for (const c of this.controllers) c.abort();
   }
   match(body: Item, client: OriginatingClient): string | undefined {
-    const previous = body["previous_response_id"];
-    if (
-      typeof previous === "string" &&
-      previous.startsWith("resp_subswitch_route_")
-    ) {
-      const route = this.continuations.route(previous)!;
-      const policy = ownValue(this.config.routes, route);
-      if (!policy?.clients.includes(client))
-        throw new RoutingError("continuation_scope_mismatch", 409);
-      const model = body["model"];
-      if (
-        model !== undefined &&
-        model !== route &&
-        !routeChain(policy).some((target) => target.model === model)
-      )
-        throw new RoutingError("continuation_model_mismatch", 409);
-      return route;
-    }
-    const name =
-      body["model"] ??
-      (typeof body["previous_response_id"] === "string"
-        ? this.continuations.route(body["previous_response_id"])
-        : undefined);
+    const name = body["model"];
     return typeof name === "string" &&
       ownValue(this.config.routes, name)?.clients.includes(client)
       ? name
@@ -119,13 +90,6 @@ export class SharedRouting {
   }
   admissionSignal(req: IncomingMessage): AbortSignal | undefined {
     return this.actionIngress.signal(req);
-  }
-  scopedSocket(
-    req: IncomingMessage,
-    socket: Duplex,
-    client: OriginatingClient,
-  ): ScopedSocket | undefined {
-    return this.actionIngress.socket(req, socket, client);
   }
   context(
     req: IncomingMessage,
@@ -146,44 +110,9 @@ export class SharedRouting {
     admissionSignal?: AbortSignal,
   ): AsyncGenerator<Item> {
     const policy = ownValue(this.config.routes, routeName);
-    if (!policy) throw new RoutingError("unknown_route");
-    const protocol: WireProtocol =
-      client === "codex" ? "responses" : "messages";
-    if (body["generate"] === false) {
-      // No action, affinity, credential resolution or quota observation for a warmup.
-      if (protocol === "responses") {
-        const { conversation, full, priorOwner } = this.history.resolve(
-          body,
-          client,
-          routeName,
-          protocol,
-          context,
-        );
-        const id = this.continuations.put({
-          conversation,
-          route: routeName,
-          request: full,
-          output: [],
-          owner: priorOwner ?? "warmup",
-          protocol,
-          scope: context ? "explicit" : "single-target",
-        });
-        const response = {
-          id,
-          object: "response",
-          model: routeName,
-          status: "completed",
-          output: [],
-        };
-        yield {
-          type: "response.created",
-          response: { ...response, status: "in_progress" },
-          sequence_number: 0,
-        };
-        yield { type: "response.completed", response, sequence_number: 1 };
-      }
-      return;
-    }
+    if (!policy?.clients.includes(client)) throw new RoutingError("unknown_route");
+    const protocol = "messages";
+    if (body["generate"] === false) return;
     context = context ? Object.freeze({ ...context }) : undefined;
     const chain = routeChain(policy);
     if (chain.length > 1 && !context)
@@ -214,7 +143,7 @@ export class SharedRouting {
         releaseSelection = await this.selections.acquire(key, combined);
       }
       if (context) this.attempts.validateAction(context, client, requestSignal);
-      const { conversation, full, priorOwner } = this.history.resolve(
+      const { conversation, full } = this.history.resolve(
         body,
         client,
         routeName,
@@ -226,17 +155,7 @@ export class SharedRouting {
         : undefined;
       if (Buffer.byteLength(JSON.stringify(full)) > 32 * 1024 * 1024)
         throw new RoutingError("reconstructed_request_too_large", 413);
-      if (protocol === "responses")
-        this.continuations.preparePut({
-          conversation,
-          route: routeName,
-          request: full,
-          output: [],
-          owner: "0".repeat(64),
-          protocol,
-          scope: context ? "explicit" : "single-target",
-        }, `resp_subswitch_route_${randomUUID()}`);
-      const transcript = decodePortableHistory(full, protocol);
+      const transcript = decodePortableHistory(full);
       const refreshes = new Set<string>();
       let failure: ClassifiedFailure | undefined,
         committed = false;
@@ -250,7 +169,6 @@ export class SharedRouting {
         const target = chain[index]!,
           profile = ownValue(this.config.accessProfiles, target.profile);
         if (!profile) throw new RoutingError("unknown_profile");
-        const destination = destinationProtocol(profile, protocol);
         const validateAction = () => this.attempts.validateAction(context, client, requestSignal);
         if (context) validateAction();
         const pinned =
@@ -276,8 +194,6 @@ export class SharedRouting {
             profile,
             target,
             full,
-            protocol,
-            destination,
             transcript.tools.length > 0,
           );
         } catch (error) {
@@ -335,7 +251,6 @@ export class SharedRouting {
         }
         let prepared: RoutedPrepared | undefined;
         try {
-          const localId = `resp_subswitch_route_${randomUUID()}`;
           this.diagnostic(routeName, target.profile, index, "attempt_started", scope);
           prepared = await this.attempts.prepare({
             profile,
@@ -353,16 +268,12 @@ export class SharedRouting {
             ...(context ? { action: Object.freeze({ ...context }), admissionSignal: requestSignal } : {}),
             // Import only native same-provider full history, never a fallback candidate.
             allowNativeThinkingReplay: chain.length === 1 && index === 0,
-            ...(priorOwner ? { priorOwner } : {}),
             ...(pinned && affinity?.selectedOwner
               ? { expectedOwner: affinity.selectedOwner }
               : {}),
           });
           const ready = prepared;
           yield* deliverResponse(ready, {
-            protocol,
-            responseId: localId,
-            model: target.model,
             streaming: body["stream"] !== false,
             signal: combined,
             checkDeadline: () => {
@@ -384,29 +295,8 @@ export class SharedRouting {
                 scope,
               );
             },
-            onTerminal: (response) => {
-              let publishContinuation: (() => void) | undefined;
-              if (
-                protocol === "responses" &&
-                response &&
-                Array.isArray(response["output"])
-              ) {
-                publishContinuation = this.continuations.preparePut(
-                  {
-                    conversation,
-                    route: routeName,
-                    request: full,
-                    output: response["output"] as Item[],
-                    owner: ready.owner,
-                    protocol,
-                    scope: context ? "explicit" : "single-target",
-                  },
-                  localId,
-                );
-              }
-              // These operations are synchronous: budgets are checked before either store is published.
+            onTerminal: () => {
               ready.commit();
-              publishContinuation?.();
               quotaAttempt.succeed();
             },
           });

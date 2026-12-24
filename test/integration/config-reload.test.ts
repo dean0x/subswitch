@@ -52,7 +52,8 @@ async function expectError(response: Response, status: number, message: string) 
 }
 
 test("serve reloads its explicit file after the gate and keeps the health identity", async t => {
-  const initial = { hints: { notEnabled: "First fixture hint." }, providers: { cursor: { enabled: false } } };
+  const initial = { hints: { notEnabled: "First fixture hint." }, providers: { cursor: { enabled: false } },
+    codexIngress: { enabled: "invalid", unknown: true } };
   const relay = await startRelayChild({ config: initial });
   t.after(relay.cleanup);
   await relay.waitFor("subswitch ready");
@@ -61,7 +62,7 @@ test("serve reloads its explicit file after the gate and keeps the health identi
   assert.equal(before.pid, relay.child.pid);
   await expectError(await post(url, cursorModel), 400, `Cursor is not turned on. ${initial.hints.notEnabled}`);
 
-  const next = { ...initial, hints: { notEnabled: "Next fixture hint." } };
+  const next = { ...initial, codexIngress: null, hints: { notEnabled: "Next fixture hint." } };
   await writeFile(relay.folders.configFile, JSON.stringify({ ...next, port: relay.port }));
   await delay(1050, undefined, { signal: t.signal });
   await expectError(await post(url, cursorModel), 400, `Cursor is not turned on. ${next.hints.notEnabled}`);
@@ -240,8 +241,7 @@ test("refuses taken project alias names and applies a new name when the user fil
 
 test("warns about a Together host override only when the reload accepts it", async t => {
   const files = await configFiles(t);
-  const base = { providers: { codex: { authFile: join(files.root, "codex.json") } },
-    codexIngress: { claude: { authFile: join(files.root, "claude.json") } } };
+  const base = { providers: { codex: { authFile: join(files.root, "codex.json") } } };
   await files.write(base);
   const prepared = prepareConfigReload(files.source);
   assert.ok(prepared.ok);
@@ -298,8 +298,7 @@ test("adds and removes the Together fallback row with its block at reload", asyn
   const files = await configFiles(t, true);
   const model = "together:fixture/reload";
   const base = { authFallbacks: { [model]: { claudeModel: "opus" }, "reload-alias": { claudeModel: "sonnet" } },
-    providers: { codex: { authFile: join(files.root, "codex.json") } },
-    codexIngress: { claude: { authFile: join(files.root, "claude.json") } } };
+    providers: { codex: { authFile: join(files.root, "codex.json") } } };
   await files.write(base);
   const prepared = prepareConfigReload(files.source);
   assert.ok(prepared.ok);
@@ -618,11 +617,11 @@ test("checks candidate hosts before redirect collisions and keeps traffic on the
   assert.deepEqual(relay.events(), [rejected("host")]);
 });
 
-test("the next request uses the hot body limit and Codex ingress requires restart", async t => {
+test("the next request uses the hot body limit without a restart", async t => {
   const files = await configFiles(t);
   const upstream = await startFakeUpstream(sseHandler(textTurn("stop")));
   t.after(upstream.close);
-  const base = { codexIngress: { enabled: true }, providers: { together: { baseUrl: `${upstream.url}/v1` } } };
+  const base = { providers: { together: { baseUrl: `${upstream.url}/v1` } } };
   await files.write(base);
   const relay = await watched(t, files.source, { providerDeps: { together: togetherFixture } });
   const send = () => post(relay.url, "together:fixture/window", "/v1/messages", { messages: [{ role: "user", content: "x".repeat(1024) }] });
@@ -633,7 +632,7 @@ test("the next request uses the hot body limit and Codex ingress requires restar
   relay.nextGate();
   await expectError(await send(), 413, "request body exceeds 256 bytes");
   assert.equal(upstream.requests.length, 1);
-  assert.deepEqual(relay.events(), [restart, reloaded]);
+  assert.deepEqual(relay.events(), [reloaded]);
 });
 
 test("the next translated request uses the edited request timeout", async t => {

@@ -92,7 +92,6 @@ const loadFixture = (folder: string, overrides: Record<string, unknown>) => {
     logLevel: "error",
     ...overrides,
     providers: { codex: { authFile: join(folder, "codex.json") }, ...(overrides["providers"] as object | undefined) },
-    codexIngress: { claude: { authFile: join(folder, "claude.json") } },
   });
   const loaded = loadConfig({ configPath: "kimi-fixture.json", globalConfigPath: false, env: {}, readFile: () => text });
   if (!loaded.ok) throw new Error(loaded.error.message);

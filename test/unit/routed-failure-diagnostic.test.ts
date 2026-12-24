@@ -1,6 +1,8 @@
 /** Fabricated transport and credentials only; never invokes a network transport. */
 import { nativeCredential } from "../fixtures/native-profile.js";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+
 import { test } from "node:test";
 import { createConsoleLogger, type Logger, type LogFields } from "../../src/logger.js";
 import { logProviderFailure } from "../../src/routing/provider-failure.js";
@@ -8,7 +10,7 @@ import { ProfileAuth } from "../../src/routing/profile-auth.js";
 import { AttemptFailure, RoutedAttempts } from "../../src/routing/routed-attempt.js";
 import { RoutingError, type AccessProfile, type Item, type WireProtocol } from "../../src/routing/routing-types.js";
 
-const secret = "fabricated-private-token-code-prompt";
+const secret = `fabricated-${randomUUID()}`;
 const sse = (event: Item) => new Response(`data: ${JSON.stringify(event)}\n\n`, {
   headers: { "content-type": "text/event-stream", "x-fabricated-secret": secret },
 });
@@ -24,12 +26,10 @@ async function attempt(protocol: WireProtocol, transport: typeof fetch, logger: 
   const model = protocol === "messages" ? "claude-sonnet-5" : "gpt-6.2-sol";
   const auth = new ProfileAuth({ fixture: profile }, logger);
   const attempts = new RoutedAttempts(auth, logger, transport);
-  const body: Item = protocol === "messages"
-    ? { model: "fixture", max_tokens: 256, system: secret, messages: [{ role: "user", content: secret }] }
-    : { model: "fixture", instructions: secret, input: [{ role: "user", content: secret }] };
+  const body = { model: "fixture", max_tokens: 256, system: secret, messages: [{ role: "user", content: secret }] };
   const prepared = await attempts.prepare({
     profile, target: { profile: "fixture", model, effort: "high" },
-    body: bodyOverride ?? body, protocol, conversation: "fabricated-conversation", signal, refreshes: new Set(),
+    body: bodyOverride ?? body, protocol: "messages", conversation: "fabricated-conversation", signal, refreshes: new Set(),
   });
   try {
     for await (const _ of prepared.events) assert.fail("error must not yield a provider event");
@@ -143,10 +143,9 @@ test("transport, abort and malformed SSE keep their existing errors without a fa
 test("400 diagnostics leave exact caller tools/history/request bytes, classifier and quota observations intact", async t => {
   t.mock.method(globalThis, "fetch", () => assert.fail("real transport forbidden"));
   const requests: string[] = [], failures: unknown[] = [], observations: unknown[] = [], fields: LogFields[] = [];
-  const body: Item = { model: "fixture", instructions: secret, input: [{ role: "user", content: secret }],
-    tools: [{ type: "custom", name: "fixture", format: { type: "grammar", syntax: "lark", definition: secret } },
-      { type: "namespace", name: "fixture", tools: [{ type: "function", name: "fixture", parameters: { type: "object" } }] }],
-    reasoning: { effort: "high" }, text: { verbosity: "low" }, parallel_tool_calls: true };
+  const schema = { type: "object", properties: { text: { type: "string" } } };
+  const body = { model: "fixture", max_tokens: 256, system: secret,
+    messages: [{ role: "user", content: secret }], tools: [{ name: "fixture", description: secret, input_schema: schema }] };
   const original = structuredClone(body);
   for (const capture of [false, true]) {
     let calls = 0;
@@ -154,8 +153,8 @@ test("400 diagnostics leave exact caller tools/history/request bytes, classifier
       recordLimit(value) { observations.push(value); } };
     await assert.rejects(attempt("responses", async (_url, options) => {
       calls++; requests.push(String(options?.body));
-      return Response.json({ error: { code: "invalid_value", param: "tools[0].type",
-        message: `Invalid value: 'custom'. ${secret}` } }, { status: 400 });
+      return Response.json({ error: { code: "invalid_value", param: "tools[0].name",
+        message: `Invalid value: 'fixture'. ${secret}` } }, { status: 400 });
     }, logger, undefined, body), error => {
       assert.ok(error instanceof AttemptFailure);
       failures.push(error.failure);
@@ -165,8 +164,10 @@ test("400 diagnostics leave exact caller tools/history/request bytes, classifier
     assert.equal(calls, 1);
   }
   assert.equal(requests[0], requests[1]);
-  assert.deepEqual(JSON.parse(requests[0]!).tools, body["tools"]);
-  assert.deepEqual(JSON.parse(requests[0]!).input, body["input"]);
+  assert.deepEqual(JSON.parse(requests[0]!).tools,
+    [{ type: "function", name: "fixture", description: secret, parameters: schema, strict: false }]);
+  assert.deepEqual(JSON.parse(requests[0]!).input,
+    [{ type: "message", role: "user", content: [{ type: "input_text", text: secret }] }]);
   assert.deepEqual(body, original);
   assert.deepEqual(failures[0], failures[1]);
   assert.equal((failures[0] as { kind: string }).kind, "unknown");

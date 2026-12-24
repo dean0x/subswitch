@@ -2,7 +2,7 @@ import type { ProviderId } from "../models.js";
 
 /** Explicit-route contracts. Legacy provider identifiers retain their existing meaning. */
 export type DestinationProviderId = "codex" | "claude";
-export type OriginatingClient = "claude-code" | "codex";
+export type OriginatingClient = "claude-code";
 export type WireProtocol = "messages" | "responses";
 export type CredentialReference = { kind: "native-oauth"; authFile: string };
 export interface AccessProfile {

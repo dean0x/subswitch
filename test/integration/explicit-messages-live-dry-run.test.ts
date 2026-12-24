@@ -8,21 +8,17 @@ import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { dryTransport, main, runCheck } from "../../e2e/gates/explicit-messages-live-check.js";
 import type { DryScenario } from "../../e2e/gates/explicit-messages-live-fake-upstream.js";
-import { createClaudeCredentialStore, type ClaudeStoreDeps } from "../../src/claude-auth.js";
 import { isPlainObject } from "../../src/plain-object.js";
 import { ProfileAuth } from "../../src/routing/profile-auth.js";
 
 const nativeReadRecorder = async (t: TestContext) => {
-  const exec = t.mock.fn<NonNullable<ClaudeStoreDeps["exec"]>>(async () => ({ stdout: "{}", stderr: "" }));
-  const native = createClaudeCredentialStore({}, { env: {}, platform: "darwin", exec });
   const blocked = new Error("The dry run must not use native profile auth.");
-  // Record a fallthrough to native profile auth without opening any real store.
-  t.mock.method(ProfileAuth.prototype, "get", async () => { await native.read(); throw blocked; });
+  const get = t.mock.method(ProfileAuth.prototype, "get", async () => { throw blocked; });
   const auth = new ProfileAuth({}, { log: () => undefined });
   await assert.rejects(auth.get("claude", new AbortController().signal), blocked);
-  assert.equal(exec.mock.callCount(), 1);
-  exec.mock.resetCalls();
-  return exec;
+  assert.equal(get.mock.callCount(), 1);
+  get.mock.resetCalls();
+  return get;
 };
 
 const runDry = async (t: TestContext, scenario: DryScenario) => {

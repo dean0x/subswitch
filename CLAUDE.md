@@ -2,17 +2,13 @@
 
 ## Product direction
 
-Claude Code is the primary originating client for new routing features and provider integrations. Qualify new providers for Claude Code unless Dean explicitly requests another client. New provider work does not require Codex-client feature parity.
+Claude Code is the primary originating client for new routing features and provider integrations. Qualify new providers for Claude Code unless Dean explicitly requests another client.
 
-Keep OpenAI/Codex available as a destination provider for Claude Code. This backend is separate from the Codex client integration and remains in active scope.
+Keep OpenAI/Codex available as a destination provider for Claude Code. This backend is separate from the removed Codex client and remains in active scope.
 
-## Codex client maintenance mode
+## Removed Codex client
 
-The existing opt-in Codex client integration is in maintenance mode. Preserve its current documented behavior and configuration compatibility. Fix security issues, regressions and shared-code defects that affect existing supported behavior.
-
-Do not expand Codex-client features, add new-provider support for that client, or require new Codex native compatibility certification for each Claude Code feature unless Dean explicitly requests it. Keep known Codex-only limitations documented with truthful errors; do not silently alter instructions or history to hide them.
-
-Codex-only unsupported cases do not block delivery of a Claude Code-only feature. Relevant security checks and shared regression coverage still apply. Do not remove the Codex client integration or delete Codex-named modules as part of this policy; removal is a separate decision, and some modules provide the OpenAI destination used by Claude Code.
+The Codex CLI client is removed. Codex stays a destination for Claude Code. Keep the config repair and the old config keys until 1.0.0. Keep the local reply for `/codex`.
 
 ## Quality and delivery
 

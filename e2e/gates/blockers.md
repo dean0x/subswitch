@@ -1,10 +1,8 @@
 # Exact constraints and the alternative now demonstrated
 
-The core production flow is now implemented and verified. See
-[production parity acceptance](production-parity.md); the remaining shared gaps are
-tracked in issues #45–#48. This file retains the earlier research chronology.
+The core production flow passed its verification. This file records the earlier research.
 
-**Update, 2026-09-07:** the [live reverse prototype](live-reverse.md) now passes
+**Update, 2026-09-07:** the live reverse prototype passed
 OpenAI parent → native Claude-backed Codex child → native tool/result → parent,
 including same-child follow-up, both transports, and native subscription auth.
 The discovered preamble behavior is sufficient for these real Codex tasks. Its
@@ -27,7 +25,7 @@ However, the same definitions under `subswitch_collaboration`, with the three
 annotations false, are accepted and generate the exact readable Sonnet task.
 The restriction is specific to the reserved namespace, not plaintext tool calling.
 
-An experimental [namespace adapter](namespace-adapter.ts) now maps structured
+An experimental namespace adapter mapped structured
 definitions, tool choices, and replayed calls upstream, and restores native call
 names and plaintext metadata downstream. It leaves prompt text and opaque reasoning
 untouched, rejects namespace collisions, and rejects malformed or explicitly

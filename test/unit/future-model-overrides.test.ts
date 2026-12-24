@@ -24,13 +24,6 @@ function fixture(t: TestContext, aliases: Record<string, unknown> = { sol: futur
         aliases, authFile: join(root, "absent-auth.json"),
         baseUrl: "http://127.0.0.1:1/codex", oauthTokenUrl: "http://127.0.0.1:1/refresh",
       } },
-      codexIngress: {
-        subscriptionBaseUrl: "http://127.0.0.1:1/subscription", apiBaseUrl: "http://127.0.0.1:1/api",
-        claude: {
-          baseUrl: "http://127.0.0.1:1/claude", oauthTokenUrl: "http://127.0.0.1:1/claude-refresh",
-          authFile: join(root, "absent-claude.json"), configDir: join(root, "absent-claude-config"),
-        },
-      },
     }),
   });
   assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
@@ -65,7 +58,7 @@ describe("explicit future Codex model overrides", () => {
         assert.deepEqual(resolution, { kind: "resolved", target: { id: future, provider: "codex" } });
         assert.equal(resolution.kind, "resolved");
         assert.deepEqual(reasoningEffortsForModel(MODEL_REGISTRY, resolution.target.id), ["low", "medium", "high", "xhigh", "max"]);
-      } finally { deps.value.forwardAnthropic.close?.(); deps.value.forwardOpenai?.close(); }
+      } finally { deps.value.forwardAnthropic.close?.(); }
     });
   }
 

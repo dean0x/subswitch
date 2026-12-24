@@ -95,7 +95,7 @@ export interface SubswitchInstance {
  * Start a Subswitch proxy for integration tests.
  *
  * @param overrides - Config fields. The defaults set logLevel to "error" and use
- *   absent Codex and Claude auth files in a private folder.
+ *   an absent Codex auth file in a private folder.
  * @param options.logger - Send logs from the server and its handlers to this logger.
  * @param options.resolve - Use this resolver instead of the registry resolver.
  * @param options.providerDeps - Inject provider deps. Defaults refuse store calls and local program starts.
@@ -131,7 +131,6 @@ export const startSubswitch = async (
     const defaults = {
       logLevel: "error",
       providers: { codex: { authFile: join(authDir, "codex.json") } },
-      codexIngress: { claude: { authFile: join(authDir, "claude.json") } },
     };
     // Omit undefined override values before the merge.
     const input: unknown = JSON.parse(JSON.stringify(overrides));
@@ -144,14 +143,11 @@ export const startSubswitch = async (
         if (!loaded.ok) return loaded;
         const { config } = loaded.value;
         const { codex } = config.providers;
-        const { claude } = config.codexIngress;
         return ok({ ...loaded.value, config: {
           ...config,
           providers: { ...config.providers, codex: { ...codex,
             authFile: codex.authFile === join(homedir(), DEFAULT_CODEX_AUTH_FILE.slice(2))
               ? defaults.providers.codex.authFile : codex.authFile } },
-          codexIngress: { ...config.codexIngress, claude: { ...claude,
-            authFile: claude.authFile ?? defaults.codexIngress.claude.authFile } },
         } });
       },
     });

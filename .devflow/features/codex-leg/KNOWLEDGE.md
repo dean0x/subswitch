@@ -19,7 +19,7 @@ updated: 2026-12-21
 - **KB-INV-4** `childEnvWithoutTogetherKey` drops every env name whose upper-case form equals `TOGETHER_API_KEY_ENV`; `KEY_NAME_CONSTANT_USES` in `test/unit/source-text-guards.test.ts` pins that line.
 - **KB-AP-3** Do not run a "no Keychain read" check on linux: the reader returns before exec there, so a zero-exec check cannot fail. Use platform `"darwin"`, env `{}` and a positive control.
 - **KB-INV-5** With the Together block in user config, a workspace file can name a Together model (a `together:` name, or the id or family of a catalog row) and so spend the user's Together balance; `subswitch doctor` lists such a pin only when no usable key is found.
-- **KB-INV-6** Use `buildTestDeps` from `test/helpers/server-deps.ts` for tests that call `buildDeps` directly. By default, `startSubswitch` gives each instance absent Codex and Claude auth files in a private folder. `refusingProviderDeps` records and refuses Together and Kimi store calls and Cursor starts unless the test supplies other deps.
+- **KB-INV-6** Use `buildTestDeps` from `test/helpers/server-deps.ts` for tests that call `buildDeps` directly. By default, `startSubswitch` gives each instance an absent Codex auth file in a private folder. `refusingProviderDeps` records and refuses Together and Kimi store calls and Cursor starts unless the test supplies other deps.
 - **KB-INV-7** `forceRefresh` in `src/provider-auth.ts`: the manager bounds its own token request, body read and write-back, and never passes the caller signal to them. The refresh queue waits for the previous operation to settle, write-back included.
 - **KB-INV-8** An absent Kimi block selects auto mode and the global sign-in slot. Only a Kimi request reads the slot. Set `enabled: false` for the fixed local off reply. An enabled block is required for mainland-cn or a redirect to Kimi.
 - **KB-INV-9** Only `liveKimiStoreDeps` in `src/server.ts` makes the file store (`createKimiNativeStore`); guard G2 in `test/unit/source-text-guards.test.ts` pins that. Making a store reads and writes nothing.
@@ -65,7 +65,7 @@ updated: 2026-12-21
 
 ## Overview
 
-subswitch translates Anthropic Messages API requests into OpenAI Responses API calls against `https://chatgpt.com/backend-api/codex/responses`. Routing is decided by `resolveModel` (in `src/models.ts`) and `decideRoute` (in `src/router.ts`), with `MODEL_REGISTRY` as the sole source of routable models (applies ADR-006). Everything else passes through to the Anthropic leg unchanged.
+subswitch translates Anthropic Messages API requests into OpenAI Responses API calls at `/responses` under `https://chatgpt.com/backend-api/codex`. Routing is decided by `resolveModel` (in `src/models.ts`) and `decideRoute` (in `src/router.ts`), with `MODEL_REGISTRY` as the sole source of routable models (applies ADR-006). Everything else passes through to the Anthropic leg unchanged.
 
 The pipeline has three stages: **resolve** in `server.ts`, **route** in `router.ts`, and **send**. `codex-handler.ts` translates the request. `translated-leg.ts` sends it and manages the response. The router accepts a typed `ModelResolution`, not a raw string.
 
@@ -144,7 +144,7 @@ Credential state is deliberately **not** an input to `buildRoutingTable`: gating
 
 `reasoningEffortsForModel(registry, model)` is TOTAL: it returns the matching entry's own `reasoningEfforts` when the registry declares one, otherwise `DEFAULT_REASONING_EFFORTS`. Every consumer does one positive membership test against one authority rather than branching between two. **The `model` argument MUST be the canonical registry id** — an alias misses the internal `find` and silently falls back to the wider default set, which would let a model that declares a narrower vocabulary accept an effort it should reject. This precondition is the same one ADR-007 documents for conversation-key derivation; `handleMessages` substitutes the canonical id before `translateRequest` runs, and `translateEffort` (the only call site, in `codex-request.ts`) inherits that guarantee.
 
-`gpt-6-astra` (family `astra`, `gen: [6]`) is the first registry entry to declare a narrower `reasoningEfforts` set: `["low", "medium", "high", "xhigh", "max"]` — five values, deliberately excluding `ultra`. `test/fixtures/native/codex-0.153.3-model.json` (the native Codex CLI's own model catalog, captured on the reverse-ingress leg) advertises a sixth value (`ultra`), but that is **not** evidence for adding it here: the reverse adapter rejects `ultra` with `unsupported_reasoning_effort`, and the two legs describe different backends and are allowed to disagree. Do not add a registry-vs-fixture equality test (avoids PF-004, PF-023).
+`gpt-6-astra` (family `astra`, `gen: [6]`) is the first registry entry to declare a narrower `reasoningEfforts` set: `["low", "medium", "high", "xhigh", "max"]` — five values, deliberately excluding `ultra`. The former Codex CLI model catalog advertised `ultra`. It does not define the efforts of the Subswitch Codex destination. Do not require the catalogs to match.
 
 `buildRoutingTable`'s self-check pass also flags any registry entry whose `reasoningEfforts` contains a value outside `DEFAULT_REASONING_EFFORTS` — reported as `unknownReasoningEfforts: { id, efforts }[]` on `RoutingTableBuild` (a narrowing set can only shrink the backend vocabulary, so a value outside it is unreachable and almost certainly a typo). `buildDeps` logs each as `warn registry_entry_unknown_effort`, alongside the other `buildRoutingTable` diagnostics (`alias_rejected`, `alias_dangling_target`, `ambiguous_family`, `registry_entry_uses_reserved_name`).
 
@@ -182,7 +182,6 @@ A `modelRedirects` rule in the user config moves a Claude model name (for exampl
 - **Metered target.** An `api-key` target (Together) needs `metered: true` (KB-INV-24). `oauth-file` targets (Codex, Kimi) are not metered. Doctor and the banner mark a metered rule `(metered)`.
 - **No client credentials.** The target request uses the target provider's own credential and fixed or allow-listed headers. Client auth headers and signed `thinking` blocks do not reach the target (KB-INV-25). The handler contract in `src/provider-handler.ts` states this, and `PROVIDER-ISOLATION Codex`, `PROVIDER-ISOLATION Together` and `PROVIDER-ISOLATION Kimi` redirect tests pin it. Without the isolation, a signed block from the Claude turn would reach a non-Claude backend.
 - **Log.** `request_complete` and `client_disconnected` carry `redirect=<marker>` only for a matched request (`LogFields.redirect` and `FIELD_KEYS` in `src/logger.ts`). An unredirected request has no `redirect` field. A request over the buffer window that names a matched source gets the usual local 413 on a translated leg. If the model key is beyond the sniff window, the relay logs `model_redirect_unsniffed` and fails open to Anthropic.
-- **Codex ingress.** The reverse leg (`codexIngress`) does not use the redirect table.
 
 For a named `primary` rule, the relay sends the rewrite to Anthropic only (KB-INV-42). A buffered match with two top-level `model` keys gets a local 400. Above the buffer limit, the relay can rewrite only the first top-level `model` value if it fits in the sniff prefix. The relay cannot detect a duplicate in the rest of that body. Neither that body nor a `count_tokens` body can use fallback.
 
@@ -395,7 +394,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 
 ### Tests and gates
 
-- `test/integration/kimi-leg.test.ts` runs the real file store on a fabricated home, with fake upstreams for Kimi, the token service, Anthropic, Codex, Together and the OpenAI side. Its groups cover the opt-in gate, the leak rows, the Claude and Kimi session, renewal after a 401, no fallback and the Codex ingress. `test/integration/kimi-wiring.test.ts` covers the gate, the startup checks, the refusing defaults and the agreement of doctor and `buildDeps`.
+- `test/integration/kimi-leg.test.ts` runs the real file store on a fabricated home, with fake upstreams for Kimi, the token service, Anthropic, Codex, Together and the OpenAI side. Its groups cover the opt-in gate, the leak rows, the Claude and Kimi session, renewal after a 401 and no fallback. `test/integration/kimi-wiring.test.ts` covers the gate, the startup checks, the refusing defaults and the agreement of doctor and `buildDeps`.
 - `test/integration/fake-upstreams.ts` and `test/helpers/server-deps.ts` give every other test refusing Kimi deps (`refusingProviderDeps`) that record each store member, the queue key, fetch and the clock, and throw. Making the store is not a call.
 - `e2e/gates/kimi-live-check.ts` is the live check and its offline dry run. The live mode runs only by the owner, in the owner's own Terminal. It loads the user config as `run-action` does and needs that config to hold no `providers.kimi` block, which exists only in the in-process config of the check. Guard G5 in `source-text-guards.test.ts` keeps it from setting the Claude Code base URL or sign-in variables. The `tool_call` probe requires a `tool_use` block. The live check sends only `"auto"`. No live run tested `"any"` or `"none"`.
 
@@ -435,7 +434,7 @@ The manager has two deadlines: the renewal (`RENEWAL_DEADLINE_MS`, under the loc
 
 **Re-deriving the reasoning-effort vocabulary instead of calling `reasoningEffortsForModel`.** `DEFAULT_REASONING_EFFORTS` has exactly one home in `models.ts`. A second hardcoded list — the deleted `CODEX_EFFORT_VALUES` was exactly this — drifts the moment one copy is updated.
 
-**Hand-listing reserved OpenAI names on the Claude ingress leg instead of deriving them from `MODEL_REGISTRY`.** `isOpenaiModelName` is built by `buildOpenaiModelNamePredicate(MODEL_REGISTRY)` precisely so a family added to the registry (e.g. `astra`) is automatically reserved against `codexIngress.claude.aliases` — the mirror image of PF-007 on the reverse leg. A hand-written alternation silently misses new registry entries.
+**Use the registry to identify OpenAI names.** `isOpenaiModelName` derives its names from `MODEL_REGISTRY`. The legacy Claude alias check uses it. Do not keep a separate list.
 
 **Falling back to `PROVIDER_IDS[0]` for an unknown provider.** The declaring provider is always in hand — `collectAliasDeclarations` carries it. A first-provider assumption is correct only by coincidence while `PROVIDER_IDS.length === 1`.
 
@@ -467,7 +466,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 
 **KB-INV-4 — The key-name guard pins exact source lines.** `test/unit/source-text-guards.test.ts` lets the Together key-name constant appear outside `src/together-auth.ts` only on the exact trimmed lines in `KEY_NAME_CONSTANT_USES` (an import from the key reader is also permitted). The guard also rejects the literal key name and computed env reads outside the key reader, so the env filter must use the constant. The `src/run-action.ts` entry is the line `if (name.toUpperCase() === TOGETHER_API_KEY_ENV)`. If you change that line, change the guard entry in the same commit. A related guard (G3 in the same file) lets only `test/helpers/cli-child.ts` and the guard file name the CLI entry file; it matches the file name with a pattern and an allow list, and it does not find computed names or a start through the package bin. The G2 guard header states its scope: only `src/server.ts` defines a live deps factory, and the guard does not find every function that opens a real store.
 
-**KB-INV-6 — Test deps refuse credential stores.** `buildTestDeps` (`test/helpers/server-deps.ts`) calls `buildDeps` with a Together fake that has platform `"darwin"`, an empty env and an `exec` that records `together.exec` in `refusedStoreCalls` and throws. A test can pass its own `providerDeps` to replace it. `startSubswitch` (`test/integration/fake-upstreams.ts`) uses the same fake and sets `providers.codex.authFile` and `codexIngress.claude.authFile` to absent files in a private temp folder for each instance. `ProviderDepsById` in `src/server.ts` needs one entry for each provider id, so a new provider must state its test deps. `test/helpers/cli-child.ts` starts the CLI child with a fresh HOME, separate XDG folders and the preload `test/helpers/deny-exec-file.ts`. That preload intercepts seven named `child_process` functions. It is not a sandbox. The helper rejects on a timeout, a signal, an output overflow or a start failure, and it refuses location variables that point outside the child folders.
+**KB-INV-6 — Test deps refuse credential stores.** `buildTestDeps` (`test/helpers/server-deps.ts`) calls `buildDeps` with a Together fake that has platform `"darwin"`, an empty env and an `exec` that records `together.exec` in `refusedStoreCalls` and throws. A test can pass its own `providerDeps` to replace it. `startSubswitch` (`test/integration/fake-upstreams.ts`) uses the same fake and sets `providers.codex.authFile` to an absent file in a private temp folder for each instance. `ProviderDepsById` in `src/server.ts` needs one entry for each provider id, so a new provider must state its test deps. `test/helpers/cli-child.ts` starts the CLI child with a fresh HOME, scratch CODEX_HOME, separate XDG folders and the preload `test/helpers/deny-exec-file.ts`. That preload intercepts seven named `child_process` functions. It is not a sandbox. The helper rejects on a timeout, a signal, an output overflow or a start failure, and it refuses location variables that point outside the child folders.
 
 **KB-INV-5 — A workspace file can select the Together route.** Only the user config or an explicit `SUBSWITCH_CONFIG` can set the `providers.together` block, the routes and the profiles. But a project `.claude/agents/*.md` file or a project Claude Code setting can name a Together model: a `together:` name, or the bare id or family of one of the six `TOGETHER_MODELS` rows. When a key is available, those requests go to Together and spend the user's balance. `subswitch doctor` lists a Together agent pin only when no usable key is found (`keyRequiredProviders` in `src/doctor.ts`). README and SECURITY.md tell users to check a cloned repository for such names.
 
@@ -525,7 +524,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 
 **KB-INV-36 / KB-INV-37 — Cooldown and pin edge cases.** Two Anthropic sign-ins share one cooldown for a source model (one account for each relay). The explicit-route profile and the passthrough use two scopes for one allowance, so a limit on one path does not tell the other. A late success from an older request does not undo a newer limit (`isCurrent` and the observation revision give `stale`). A reset that does not parse uses the store backoff. All sessions fall back together and each starts a cold cache on the target.
 
-**KB-INV-38 — Pin loss and order moves.** A change of the system prompt or the first user message changes the conversation key and loses the pin; a tool-loop turn can then reach Anthropic with turns from another vendor, and Anthropic can refuse them (its reply relays unchanged). On a boundary turn the fallbacks use list order, so a conversation pinned to fallback 2 moves to fallback 1 when fallback 1 is ready. Codex ingress gets no fallback.
+**KB-INV-38 — Pin loss and order moves.** A change of the system prompt or the first user message changes the conversation key and loses the pin; a tool-loop turn can then reach Anthropic with turns from another vendor, and Anthropic can refuse them (its reply relays unchanged). On a boundary turn the fallbacks use list order, so a conversation pinned to fallback 2 moves to fallback 1 when fallback 1 is ready.
 
 ## Key Files
 
@@ -538,7 +537,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 - `src/server.ts` — Wiring site for resolve→route→send; `liveKimiStoreDeps` and `createKimiProvider` (built for each requestable Kimi slice); the startup refusal of a loopback Kimi URL; `buildDeps` calls `buildRoutingTable` once and logs its diagnostics (`alias_rejected`, `alias_dangling_target`, `ambiguous_family`, `registry_entry_uses_reserved_name`, `registry_entry_unknown_effort`); `deps.resolve` closure; `deps.providers[decision.provider].handleMessages` dispatch; ambiguous fail-open policy; `IngestError` (server-local, single variant `client_disconnected`, not `ProxyError`); `readBodyForRouting` + over-window routing (Anthropic→stream, Codex→413); `drainRejectedUpload` in `dispatch().catch` for paused-req safety; `applyInboundPolicy` (from `src/inbound-policy.ts`) owns `SERVER_TUNING` + `clientError` handler
 - `src/model-redirect.ts` — `buildRedirectTable` (startup rule check and canonical target), `redirectVerdict` (refuse a matched request that does not route to the rule's provider), `RedirectSummarySchema`; `server.ts` matches it before `resolveModel`
 - `src/models.ts` — Pure registry module (no repo imports); `MODEL_REGISTRY` (`gpt-6-astra` is the first entry with per-model `reasoningEfforts`), `PROVIDER_IDS`, `AliasesByProvider`, `DEFAULT_REASONING_EFFORTS`, `reasoningEffortsForModel`, `buildRoutingTable` (`unknownReasoningEfforts` diagnostic), `resolveModel`, `isReservedAnthropicName`, `routableModelCount`, `formatModelsReport`, `buildModelRows` (`ModelRow.reasoningEfforts`), `buildAliasRows`
-- `src/claude-models.ts` — Reverse-leg (Claude ingress) model registry; `buildOpenaiModelNamePredicate(registry)` derives `isOpenaiModelName` from `MODEL_REGISTRY` (mirror of PF-007 on the reverse leg — `astra` is now automatically reserved); `validClaudeAlias` (the only gate on `codexIngress.claude.aliases`); `claudeResolver`, `claudeModelRows`, `augmentCodexModels` (advertises each model's own `defaultEffort` as `default_reasoning_level`, levels low..max); `CLAUDE_MODELS` entries carry REQUIRED capability fields (`maxOutputTokens`, `thinkingAlwaysOn`, `forcedToolChoice`, `defaultEffort`); `claudeModel(id)` lookup; `isClaudeModelName` (the `claude-`/`claude:` namespace, case-insensitive) and `displayModelName` (bounded, charset-neutralized echo of a client-supplied name)
+- `src/claude-models.ts` — Claude model registry and alias checks for explicit Claude targets. The legacy alias check uses OpenAI names from `MODEL_REGISTRY`.
 - `src/router.ts` — Pure routing decision; accepts `ModelResolution` (not raw string); zero name matching; exhaustive switch; classification only — policy lives in server.ts
 - `src/codex-handler.ts` — `createCodexHandler`, `buildHeaders`, canonical model substitution, stable session ID, and `handleCountTokens`.
 - `src/translated-leg.ts` — `runTranslatedLeg` manages aborts, timers, the retry limit, both limit observers, and response delivery. A rejected credential load logs `credentialLoadFailed` with the cause name only and replies 500. An aborted wait gets the timeout reply.
@@ -592,7 +591,7 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 - PF-004: `output_config.effort` → `reasoning.effort` propagation; also why `gpt-6-astra` deliberately excludes `ultra` from its `reasoningEfforts`
 - PF-005: The `e2e/README.md` parity table is the WRONG transport — do not use it to change header **names or values** in `buildHeaders`; it does **not** govern header **order**
 - PF-006: Doctor's non-zero exit is load-bearing; never assert doctor exits 0
-- PF-007: Alias targets validated, not just keys — a `claude-*` target becomes routable and misroutes main-thread traffic; `buildOpenaiModelNamePredicate` is the mirror image on the reverse leg
+- PF-007: Alias targets validated, not just keys — a `claude-*` target becomes routable and misroutes main-thread traffic
 - PF-008: An upstream without a per-item done event needs a synthesized close, or `aggregateFrames` returns a 200 with empty content; `flush()` now emits terminal frames when content is recoverable
 - PF-011: A green suite proves nothing until each control has been proven RED against the mutation it claims to catch
 - PF-012: The mutation-proof pass needs its own controls
@@ -604,59 +603,15 @@ For a body hook failure result, declare each fixed code in `prepareErrorCodes`. 
 - `.devflow/features/cli-ux/KNOWLEDGE.md` — CLI UX layer; `subswitch models` command; doctor agent-scan; N-provider fan-out; `ProviderEvents<P>` compile-time log-injection control; the doctor Kimi row and the serve banner mark for a provider without its block
 - Decisions that shape the Kimi leg, in words: sign-in credentials come from the user's subscription sign-in (Kimi: read, renew and write back the CLI file under its lock); every credential-bearing URL is vetted against its expected host at startup; credential-bearing config keys come only from the user config or `SUBSWITCH_CONFIG`; credentials are redacted once at the error render site; Kimi thinking replays from a bounded server-side cache; tests of shared behaviour stay out of provider-named test files.
 
-## Native Codex → Claude ingress (2026-09-08)
+## Removed Codex client
 
-The forward leg described above remains the default. `Config.codexIngress` adds an
-opt-in reverse leg, enabled by `init --client codex|all`. Claude models and aliases
-resolve by exact membership; `decideCodexRoute` consumes a typed resolution for both
-HTTP and WebSockets. `CodexGateway` wires `CodexUpstream`, `CodexWebSockets`, native auth,
-and `ClaudeHandler`. Both HTTP directions use `createRawHttpForwarder`; only complete
-native requests with substituted credentials may refresh and retry once after 401.
+The relay replies locally to `/codex` requests. It tells the user to restart Codex and sends no request upstream.
+On relay startup, the repair checks the exact saved address and the port in the top-level `openai_base_url`.
+Before it removes the line or restores an accepted earlier address, it keeps a private copy.
+If the entry does not match or the file checks fail, it does not change the config. The relay can still start.
+Text `doctor` reports a copy or a remaining line without a change to the file.
 
-`src/claude-models.ts`'s `isOpenaiModelName` is derived from `MODEL_REGISTRY` via
-`buildOpenaiModelNamePredicate` rather than a hand-written alternation, so a family added
-to the registry (`astra`, and any future one) is automatically reserved against
-`codexIngress.claude.aliases` with no corresponding code change required.
-
-`CLAUDE_MODELS` (2026-11-18): claude-sonnet-5, claude-sonnet-5-5, claude-haiku-5-5,
-claude-opus-5, claude-opus-5-5, claude-fable-5, claude-fable-5-1, claude-fable-5-2.
-Family defaults by `gen`: `opus` -> claude-opus-5-5, `fable` -> claude-fable-5-2,
-`sonnet` -> claude-sonnet-5-5, `haiku` -> claude-haiku-5-5. Older exact IDs remain routable.
-Each entry declares its capabilities. `claude-adapter.ts` enforces them on the resolved ID.
-Effort `none` on a `thinkingAlwaysOn` model returns a 400 `reasoning_effort_unsupported_by_model`.
-These models are fable-5, fable-5-1, fable-5-2, opus-5-5, and sonnet-5-5.
-Forced tool choice (`required` or a named tool) returns a 400 `tool_choice_unsupported_by_model` when tools are present.
-This applies to fable-5-1, fable-5-2, opus-5-5, and sonnet-5-5 (`forcedToolChoice: false`).
-The adapter refuses the request; it does not rewrite it.
-The adapter caps `max_tokens` at the entry's `maxOutputTokens`.
-A target with no catalog entry has no capability data, so these limits do not apply.
-`ReverseContractError` accepts an optional `detail` that `claudeFailure` uses instead of the generic message.
-
-A `claude-*`/`claude:*` name (case-insensitive) that is neither a catalog id nor a configured
-alias or target resolves to `{ kind: "unregistered" }`, which `decideCodexRoute` turns into a
-400 `unregistered_claude_model` on HTTP, WebSocket and the over-window path - it is never
-forwarded to OpenAI (applies ADR-011: OpenAI could not act on it). The echoed name passes
-through `displayModelName`. This is refusal, not wildcard routing (ADR-005 holds). `codex
-doctor` uses the same `isClaudeModelName` predicate to flag agent models the gateway refuses.
-
-Claude credential infrastructure is created in `buildDeps`. Native token substitution
-is restricted to exact native endpoints and matching account IDs. `errors.ts` owns both
-wire protocols' redaction. `claude-errors.ts` maps each failure code to an explicit status.
-`ClaudeCache` shares the configured `codexIngress.claude.reasoningCache` budget across
-continuation snapshots, thinking replay, and adaptation markers. Missing state returns
-409. `content-encoding.ts` owns async codecs and the native zstd capability check.
-
-`claude-adapter.ts` translates complete histories; `claude-stream.ts` tracks explicit
-stream phases and per-block state, then commits executable tools only at a valid terminal.
-Collaboration namespace adaptation applies to OpenAI turns too when Claude routing is
-enabled. All `/codex` paths are reserved even when disabled. Raw TCP connect budgets do
-not impose TLS, HTTP-header, WebSocket-handshake, or established-stream deadlines.
-
-CLI `--client` defaults and merged configuration provenance are documented in the CLI UX
-KB. Both directions use `allowInsecureBaseUrl` for explicit custom-host trust. Native
-upgraded sockets keep a separate capacity slot until the client connection closes.
-
-Native cancellation keeps an empty, bounded replay placeholder until a valid terminal.
-The ordered `<turn_aborted>` notice and readable partial history can then continue
-without replaying unfinished thinking or tools. Missing relay-side Claude credentials
-return 503 so native Codex does not refresh its unrelated OpenAI login.
+Keep the repair and old config keys until 1.0.0. Keep the local reply.
+`codexIngress.claude.aliases` still applies to routes with a Claude target.
+Keep a legacy block if it holds an earlier address that the user still needs.
+Routes that list only `codex` are not used. Routes that list both clients apply only to Claude Code.

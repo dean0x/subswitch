@@ -1,6 +1,6 @@
 import type { ProviderId } from "./models.js";
 
-type EventScope = ProviderId | "claude" | "openai" | "anthropic" | "ollama" | "devin";
+type EventScope = ProviderId | "claude" | "anthropic" | "ollama" | "devin";
 
 /**
  * Log event names for one provider leg, derived from that provider's id.
@@ -159,14 +159,7 @@ const scopedEvents = <P extends EventScope>(providerId: P): ProviderEvents<P> =>
 });
 
 export const providerEvents = <P extends ProviderId>(providerId: P): ProviderEvents<P> => scopedEvents(providerId);
-export const CLAUDE_EVENTS = {
-  ...scopedEvents("claude"), requestFailed: "claude_request_failed", requestComplete: "claude_request_complete",
-  toolCall: "claude_tool_call", toolResult: "claude_tool_result",
-} as const;
-export const OPENAI_EVENTS = {
-  ...scopedEvents("openai"), responseComplete: "codex_response_complete", websocketRejected: "openai_websocket_rejected",
-  compatOverWindowPassthrough: "codex_compat_over_window_passthrough", upstreamTimeout: "openai_upstream_timeout",
-} as const;
+export const CLAUDE_EVENTS = scopedEvents("claude");
 export const ANTHROPIC_EVENTS = scopedEvents("anthropic");
 export const ZAI_EVENTS = providerEvents("zai");
 export const AGY_EVENTS = {

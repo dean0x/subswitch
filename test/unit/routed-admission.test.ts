@@ -17,13 +17,14 @@ const profile: AccessProfile = {
   provider: "codex", product: "chatgpt-codex", billing: "subscription",
   account: "synthetic", credential: nativeCredential("codex"),
 };
+const body = { model: "work", max_tokens: 128, messages: [{ role: "user", content: "synthetic" }] };
 
 for (const moment of ["forged", "auth", "dispatch", "commit"] as const)
   it(`rejects an unavailable ordinary attempt receipt at ${moment}`, async t => {
     const actions = new ActionStore();
     const controller = new AbortController();
-    const action = actions.create("codex", "owned-invocation");
-    const context = actions.context(action.id, "codex");
+    const action = actions.create("claude-code", "owned-invocation");
+    const context = actions.context(action.id, "claude-code");
     const release = actions.admit(context, controller);
     const auth = new ProfileAuth({ fixture: profile }, noopLogger);
     const get = auth.get.bind(auth);
@@ -48,8 +49,8 @@ for (const moment of ["forged", "auth", "dispatch", "commit"] as const)
         headers: { "content-type": "text/event-stream" },
       });
     }, systemClock, "subswitch", actions);
-    const request: AttemptRequest = { profile, target, protocol: "responses", conversation: "owned-invocation",
-      route: "work", body: { model: "work", input: "synthetic" }, action: context,
+    const request: AttemptRequest = { profile, target, protocol: "messages", conversation: "owned-invocation",
+      route: "work", body, action: context,
       admissionSignal: moment === "forged" ? new AbortController().signal : controller.signal,
       signal: new AbortController().signal, refreshes: new Set() };
     try {
@@ -74,8 +75,8 @@ const opaque = { type: "reasoning", id: "rs_fixture", summary: [], encrypted_con
 
 function refreshAttempt(t: TestContext, reply: () => Response, rotate = false) {
   const actions = new ActionStore();
-  const action = actions.create("codex", "refresh-invocation");
-  const context = actions.context(action.id, "codex");
+  const action = actions.create("claude-code", "refresh-invocation");
+  const context = actions.context(action.id, "claude-code");
   const receipt = new AbortController();
   const release = actions.admit(context, receipt);
   t.after(() => { release(); actions.close(); });
@@ -97,8 +98,8 @@ function refreshAttempt(t: TestContext, reply: () => Response, rotate = false) {
   const cache = new ClaudeCache();
   Object.defineProperty(attempts, "replay", { value: cache });
   const writes = t.mock.method(cache, "putBatch");
-  const request: AttemptRequest = { profile, target, protocol: "responses", conversation: context.conversationId,
-    route: "work", body: { model: "work", input: "synthetic" }, action: context,
+  const request: AttemptRequest = { profile, target, protocol: "messages", conversation: context.conversationId,
+    route: "work", body, action: context,
     admissionSignal: receipt.signal, signal: caller.signal, refreshes: new Set() };
   return { actions, action, release, caller, auth, refresh, sends, attempts, request, cache, writes };
 }
@@ -159,7 +160,7 @@ for (const rotate of [false, true]) {
       try {
         const types: unknown[] = [];
         for await (const event of ready.events) types.push(event.payload.type);
-        assert.equal(types.at(-1), "response.completed");
+        assert.equal(types.at(-1), "message_stop");
         assert.equal(ready.owner, ownerKey(profile, target, "responses", credential.generation));
         assert.equal(f.cache.size, 0, "output is not published before commit");
         ready.commit();

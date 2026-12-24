@@ -35,6 +35,8 @@ The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 Defense-in-depth controls built into the proxy:
 
 - **Loopback binding.** The server binds `127.0.0.1` and does not listen on other interfaces.
+  The relay requires a loopback `Host` and, if present, a loopback `Origin`.
+  It checks both headers on HTTP and upgrade requests.
   Claude Code uses a plain HTTP local URL. Client traffic to subswitch stays on the machine.
   The Cursor CLI connects to Cursor directly.
   Loopback is not authentication. The relay has no local token.
@@ -94,7 +96,7 @@ Static-analysis findings that are intentional given the loopback threat model
 (e.g. plain-HTTP local binding, relaying bounded upstream error detail to the
 local client) are documented with rationale in [`.snyk`](.snyk).
 
-## Bidirectional development probes
+## Development probes
 
 The opt-in source-checkout command `npm run probe:compat` reads only the selected
 provider's credential store or named API-key environment variable. It does not
@@ -103,14 +105,12 @@ tools, or switch billing modes. Requests use fixed fabricated messages and offic
 provider endpoints; redirects are rejected. Reports omit raw errors, content,
 credentials, thinking, and signatures. See the [gate results and limits](e2e/gates/README.md).
 
-The separate native-client probes create temporary configuration directories and
-OS-assigned loopback listeners. `probe:native-codex` uses fabricated credentials
-and local upstreams, with a fixed native `printf` tool check. `probe:native-claude`
-uses the published Claude CLI, passes an existing subscription token in its token
-environment variable, and enables only Agent/Read for a temporary file check.
-Neither changes shared client configuration or writes a shared credential store.
-Each runner owns its process group and removes its temporary files. These controls
-do not certify direct third-party subscription inference.
+The `probe:native-claude` runner creates temporary configuration folders and uses OS-assigned loopback ports.
+It uses the published Claude CLI and passes an existing subscription token in its token environment variable.
+It enables only Agent and Read for a temporary file check.
+It does not change shared client configuration or write to a shared credential store.
+It owns its process group and removes its temporary files.
+These controls do not certify direct third-party subscription inference.
 
 The native Claude runner's explicit `--openai` variant checks the existing forward
 translator using a temporary Codex access-token file outside its working directory.
@@ -118,51 +118,20 @@ It omits the real refresh token and sends refresh attempts only to a local rejec
 endpoint, so shared Codex login state cannot be rotated. The temporary file is mode
 0600 inside the run's private directory and is removed at cleanup.
 
-## Codex ingress and Claude subscription routing
+## Sign-in settings
 
-`codexIngress.enabled` enables the native Codex ingress. The separate
-`codexIngress.claude.enabled` switch enables Claude model routing; both default
-to false. Host/Origin checks also cover upgrades. Foreign upstreams require an
-explicit opt-in, and remote destinations require TLS.
+Only the user config or a file that `SUBSWITCH_CONFIG` selects can set sign-in addresses,
+credential file or folder keys such as `providers.codex.authFile`, and `allowInsecureBaseUrl` opt-ins.
+If a project `subswitch.config.json` sets one of these keys, the load fails and the error names the key.
+This rule also applies to retired sign-in keys.
 
-Sign-in addresses, credential file and folder keys (`providers.codex.authFile`,
-`codexIngress.claude.authFile` and `codexIngress.claude.configDir`), and the
-`allowInsecureBaseUrl` opt-ins load only from the user configuration or a file
-selected with `SUBSWITCH_CONFIG`. A project
-`subswitch.config.json` that sets one of these keys fails to load, and the error
-names the key.
+## Codex config repair
 
-Native OpenAI credentials are preserved when present. Native Codex can omit the
-bearer token on a local endpoint; subscription ingress then uses the existing Codex
-credential manager only when the native account ID matches its configured store.
-API ingress never substitutes a subscription credential. The manager is shared
-with the forward translator to keep refresh single-flight across both directions.
-
-Claude requests use only the selected Claude store: native Keychain on macOS or
-the native file-backed store elsewhere, with explicit config-directory/file
-overrides available. Incoming OpenAI credentials never reach Anthropic. Refresh
-preserves unrelated credential fields, checks external rotation, and verifies
-Keychain writes. Password data is sent to the Keychain command through stdin,
-not process arguments. No credential is written into project configuration.
-
-Reverse-enabled collaboration schemas/history are mapped through a SubSwitch
-namespace. Only known-plaintext calls receive native plaintext markers. Claude
-subscription requests include the native identity system preamble; this is explicit
-compatibility behavior, not a client binary patch or an upstream support commitment.
-Provider credential-use policies and billing classification still apply.
-
-Claude thinking/signatures are retained in bounded process-local state referenced
-by authenticated opaque handles. Replay verifies associated message/tool content.
-Missing or altered state fails explicitly; durable state and translated compaction
-are outside this parity change. Executable tool calls are committed only after a
-valid terminal provider event. Native Codex executes the tools under its own
-permissions; SubSwitch does not run an agent or tool runtime.
-
-The production acceptance runner uses temporary access-only credential files,
-real model discovery, and isolated native settings. It tests actual upstreams
-without rotating shared stores. Its HTTP control rejects WebSocket upgrades and
-otherwise relays bytes, exercising native fallback without changing client flags.
-See [production acceptance](e2e/gates/production-parity.md).
+At relay startup, Subswitch checks the top-level `openai_base_url` in the user's Codex `config.toml`.
+It removes only its own address for the relay's port, or replaces it with an accepted earlier address.
+Before the change, it keeps a private copy of the original file next to it.
+If the address does not match or the file checks fail, it leaves the config unchanged.
+It does not change Codex agent files.
 
 ## Together AI API key
 

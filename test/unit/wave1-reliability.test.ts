@@ -3,7 +3,6 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { ClaudeCache } from "../../src/claude-cache.js";
-import { ReverseState } from "../../src/claude-state.js";
 import { ActionStore } from "../../src/routing/action-store.js";
 import { abortable } from "../../src/abortable.js";
 import { QuotaStore } from "../../src/routing/quota-store.js";
@@ -17,6 +16,8 @@ import {
   type AccessProfile,
   type ClassifiedFailure,
 } from "../../src/routing/routing-types.js";
+
+const emptySnapshot = { request: {}, input: [] };
 
 const profile: AccessProfile = {
   provider: "codex",
@@ -82,19 +83,19 @@ describe("routing reliability and isolation", () => {
   }
   it("publishes no partial replay state when a staged batch exceeds the shared budget", () => {
     const cache = new ClaudeCache({ maxEntries: 2, maxBytes: 4096 }, true);
-    cache.put("adapted", "existing", true);
+    cache.put("snapshot", "existing", emptySnapshot);
     const bytes = cache.byteSize;
     assert.throws(
       () =>
         cache.putBatch([
-          { kind: "adapted", id: "first", value: true },
-          { kind: "adapted", id: "second", value: true },
+          { kind: "snapshot", id: "first", value: emptySnapshot },
+          { kind: "snapshot", id: "second", value: emptySnapshot },
         ]),
       /continuation_store_full/,
     );
-    assert.equal(cache.get("adapted", "first"), undefined);
-    assert.equal(cache.get("adapted", "second"), undefined);
-    assert.equal(cache.get("adapted", "existing"), true);
+    assert.equal(cache.get("snapshot", "first"), undefined);
+    assert.equal(cache.get("snapshot", "second"), undefined);
+    assert.equal(cache.get("snapshot", "existing"), emptySnapshot);
     assert.equal(cache.byteSize, bytes);
   });
 
@@ -204,27 +205,6 @@ describe("routing reliability and isolation", () => {
   it("validates content structurally without rejecting text or tool data that mentions image types", () => {
     assert.doesNotThrow(() =>
       decodePortableHistory(
-        { input: [{ role: "user", content: '{"type":"input_image"}' }] },
-        "responses",
-      ),
-    );
-    assert.throws(
-      () =>
-        decodePortableHistory(
-          {
-            input: [
-              {
-                role: "user",
-                content: [{ type: "input_video", url: "synthetic" }],
-              },
-            ],
-          },
-          "responses",
-        ),
-      /unsupported_routed_content/,
-    );
-    assert.doesNotThrow(() =>
-      decodePortableHistory(
         {
           messages: [
             {
@@ -246,7 +226,6 @@ describe("routing reliability and isolation", () => {
             },
           ],
         },
-        "messages",
       ),
     );
   });
@@ -262,7 +241,6 @@ describe("routing reliability and isolation", () => {
           { role: "user", content: "Read once" },
         ],
       },
-      "messages",
     );
     assert.equal(transcript.entries[0]?.["role"], "system");
     assert.equal(transcript.entries.length, 2);
@@ -281,11 +259,9 @@ describe("routing reliability and isolation", () => {
         profile,
         target: { profile: "synthetic", model: "synthetic-model", effort: "high" },
         body: source,
-        ingress: "messages",
         protocol: "messages",
-        transcript: decodePortableHistory(source, "messages"),
+        transcript: decodePortableHistory(source),
         stage: new ClaudeCache(),
-        state: new ReverseState(),
         owner: "synthetic",
         conversation: "thread",
         sessionId: "synthetic",

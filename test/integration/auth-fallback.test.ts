@@ -409,12 +409,14 @@ test("a primary-rule hop does not switch back to Claude on a missing key", async
     assert.deepEqual(rig.events("auth_fallback"), []);
 });
 
-test("Codex ingress sends a keyed request only to its configured upstream", async t => {
+test("refuses the old path without auth fallback", async t => {
   const api = await fake(t, (_req, res) => res.writeHead(401).end("Codex ingress denial"));
   const rig = await relay(t, { codexIngress: { enabled: true, apiBaseUrl: `${api.url}/v1` }, authFallbacks: authRows("terra") });
   const text = body("terra");
-  await expectReply(await post(rig.url, text, "/codex/v1/responses"), 401, "Codex ingress denial");
-  expectBodies(api.requests, [text]);
+  const reply = await post(rig.url, text, "/codex/v1/responses");
+  assert.equal(reply.status, 400);
+  assert.match(await reply.text(), /subswitch_codex_client_removed/);
+  assert.equal(api.connectionCount, 0);
   assert.equal(rig.anthropic.requests.length, 0);
   assert.deepEqual(rig.events("auth_fallback"), []);
   await expectReply(await post(rig.url, text), 401, error(missing));

@@ -158,19 +158,14 @@ describe("action owner reclamation", () => {
     const lostContext = store.context(lost.id, "claude-code");
     const liveContext = store.context(live.id, "claude-code");
     const lostRequest = new AbortController(), liveRequest = new AbortController();
-    let lostTransportClosed = false, liveTransportClosed = false;
     const releaseLost = store.admit(lostContext, lostRequest);
     const releaseLive = store.admit(liveContext, liveRequest);
-    store.attachTransport(lostContext, () => { lostTransportClosed = true; });
-    store.attachTransport(liveContext, () => { liveTransportClosed = true; });
     try {
       dead.add(71);
       time.advance(24 * 60 * 60 * 1000);
       assert.equal(lostRequest.signal.aborted, true);
-      assert.equal(lostTransportClosed, true);
       assert.throws(() => store.context(lost.id, "claude-code"), /action_state_lost/);
       assert.equal(liveRequest.signal.aborted, false);
-      assert.equal(liveTransportClosed, false);
       assert.deepEqual(store.context(live.id, "claude-code"), liveContext);
       releaseLost();
       releaseLost();

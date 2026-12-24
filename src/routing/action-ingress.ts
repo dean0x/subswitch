@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Duplex } from "node:stream";
 import { ActionStore } from "./action-store.js";
-import { ScopedLifecycle, type ScopedSocket } from "./scoped-lifecycle.js";
+import { ScopedLifecycle } from "./scoped-lifecycle.js";
 import { object } from "../plain-object.js";
 import { respondJson } from "../provider-transport.js";
 import { toAnthropicErrorBody } from "../errors.js";
@@ -32,14 +31,6 @@ export class ActionIngress {
     if (signal) return signal;
     const context = this.context(req, client, {});
     return context ? this.lifecycle.admitHttp(req, res, context) : undefined;
-  }
-  socket(
-    req: IncomingMessage,
-    socket: Duplex,
-    client: OriginatingClient,
-  ): ScopedSocket | undefined {
-    const context = this.context(req, client, {});
-    return context ? this.lifecycle.socket(req, socket, context) : undefined;
   }
   stripPrefix(req: IncomingMessage): void {
     const match =
@@ -102,7 +93,7 @@ export class ActionIngress {
         const body = object(JSON.parse(Buffer.concat(parts).toString("utf8")));
         if (
           !body ||
-          !["claude-code", "codex"].includes(String(body["client"])) ||
+          body["client"] !== "claude-code" ||
           typeof body["conversationId"] !== "string" ||
           (body["ownerPid"] !== undefined && typeof body["ownerPid"] !== "number")
         )
@@ -112,7 +103,7 @@ export class ActionIngress {
           201,
           JSON.stringify(
             this.store.create(
-              body["client"] as OriginatingClient,
+              body["client"],
               body["conversationId"],
               "explicit",
               body["ownerPid"],

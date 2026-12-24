@@ -191,7 +191,7 @@ describe("usage limit classification", () => {
     }]));
     let count = 0;
     const routing = new SharedRouting(config({ configVersion: 2, accessProfiles: profiles, routes: { work: {
-      clients: ["codex"], primary: { profile: "a", model: "gpt-6-sol", effort: "high" },
+      clients: ["claude-code"], primary: { profile: "a", model: "gpt-6-sol", effort: "high" },
       fallbacks: [{ profile: "b", model: "gpt-6-sol", effort: "high" }],
     } } }), noopLogger, clock, async () => {
       if (++count === 1) return Response.json({ error: { type: "usage_limit_reached" } }, { status: 429 });
@@ -204,9 +204,10 @@ describe("usage limit classification", () => {
       });
     }, undefined, quota);
     t.after(() => routing.close());
-    const action = routing.actions.create("codex", "fixture");
+    const action = routing.actions.create("claude-code", "fixture");
     const signal = new AbortController().signal;
-    const events = routing.events({ model: "work", stream: false }, "codex", "work", signal, routing.actions.context(action.id, "codex"));
+    const body = { model: "work", max_tokens: 128, stream: false, messages: [{ role: "user", content: "fixture" }] };
+    const events = routing.events(body, "claude-code", "work", signal, routing.actions.context(action.id, "claude-code"));
     const outcome = [];
     for await (const event of events) outcome.push(event);
     assert.equal(count, 2);

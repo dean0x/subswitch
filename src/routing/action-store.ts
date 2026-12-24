@@ -22,7 +22,6 @@ interface Action {
   context: ActionContext;
   phase: ActionAffinity["phase"];
   requests: Map<AbortSignal, { controller: AbortController; agentId?: string }>;
-  transports: Set<() => void>;
   affinities: Map<string, ActionAffinity>;
 }
 /** Live owners keep their actions; only confirmed dead owners lose admitted work. */
@@ -100,7 +99,6 @@ export class ActionStore {
       },
       phase: "active",
       requests: new Map(),
-      transports: new Set(),
       affinities: new Map(),
     });
     if (ownerPid !== undefined) this.watchOwners();
@@ -187,17 +185,6 @@ export class ActionStore {
       this.finalize(context.actionId, action);
     };
   }
-  /** Idle transports do not keep an invocation active; admitted requests do. */
-  attachTransport(context: ActionContext, close: () => void): () => void {
-    this.context(context.actionId, context.client);
-    const action = this.actions.get(context.actionId)!;
-    if (action.transports.size >= 16)
-      throw new RoutingError("action_transport_limit", 503);
-    action.transports.add(close);
-    return () => {
-      action.transports.delete(close);
-    };
-  }
   complete(id: string): void {
     const a = this.actions.get(id);
     if (!a) throw new RoutingError("action_state_lost", 409);
@@ -210,8 +197,6 @@ export class ActionStore {
     a.phase = "cancelled";
     for (const { controller } of a.requests.values())
       controller.abort(new RoutingError("action_cancelled", 499));
-    for (const close of a.transports) close();
-    a.transports.clear();
     this.finalize(id, a);
   }
   private finalize(id: string, action: Action): void {
@@ -219,8 +204,6 @@ export class ActionStore {
   }
   private remove(id: string, action: Action): void {
     if (this.actions.get(id) !== action) return;
-    for (const close of action.transports) close();
-    action.transports.clear();
     this.actions.delete(id);
     this.affinityCount -= action.affinities.size;
   }

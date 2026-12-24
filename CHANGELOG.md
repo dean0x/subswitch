@@ -41,6 +41,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed
 
+- **BREAKING:** Subswitch no longer gives Claude models to the Codex CLI. This removes `--client codex`, `all` and `both`, the `codexIngress` health field, and `models` schema 2. The `/codex` address gives only a local reply with the next steps. OpenAI models in Claude Code work as before.
+  At its next start, Subswitch removes its own line from your Codex config, and keeps a copy. If you had another address before, it puts that address back.
+  Restart Codex. Change Claude model names in your Codex agent files to OpenAI models.
+  If you do not start Subswitch again, remove the `openai_base_url` line from your Codex `config.toml` if its address starts with `http://127.0.0.1:4141/codex/`. If your relay uses another port, look for that port.
+  An old config still loads. In `codexIngress`, `claude.aliases` still works for routes with a Claude target.
+  The repair reads `subscriptionBaseUrl`, `apiBaseUrl` and `allowInsecureBaseUrl` to put an earlier address back. All other `codexIngress` settings have no effect: `enabled`, `connectTimeoutMs`, `maxUpstreamSockets` and the other `claude` settings.
+  To go back to 0.15.1, run `subswitch init --client codex` again there.
 - The Gemini sign-in route and the Gemini live check.
 - Requests for `gemini:` names, registered bare Gemini IDs, `hydrogen`, `neon` or `carbon` get a fixed removal reply.
 
@@ -86,6 +93,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The Together route uses a short text for a picture in a tool result or a user picture with an invalid source.
   More than 1,500 replaced pictures in one request cause HTTP 400.
   If the model does not support pictures, a user picture still causes HTTP 400.
+- If an OpenAI target of a configured routing group reports a failure in the middle of a reply, Claude Code gets all text that came before the report.
+  Before, some of that text could get lost. The group could then send the request to the next target. If the connection breaks instead, some text can still get lost.
 - The Codex route no longer follows a redirect answer.
 - The Codex sign-in renewal goes only to the sign-in address.
 

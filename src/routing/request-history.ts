@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { inputItems } from "../codex-body.js";
-import type { ContinuationStore } from "./continuation-store.js";
+import { object } from "../plain-object.js";
 import {
   RoutingError,
   type ActionContext,
@@ -12,56 +11,32 @@ import {
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 
-/** Resolves scoped continuation history without mutating caller-owned requests. */
+/** Resolves conversation scope and copies the request. */
 export class RequestHistory {
-  constructor(private readonly continuations: ContinuationStore) {}
-
   resolve(
     body: Item,
-    client: OriginatingClient,
+    _client: OriginatingClient,
     route: string,
-    protocol: WireProtocol,
+    _protocol: WireProtocol,
     context?: ActionContext,
-  ): { conversation: string; full: Item; priorOwner?: string } {
+  ): { conversation: string; full: Item } {
     const previous = body["previous_response_id"];
     const requestedConversation = context
-      ? this.conversationKey(body, client, route, context)
+      ? this.conversationKey(body, route, context)
       : undefined;
     if (previous === undefined || previous === null)
       return {
         conversation:
-          requestedConversation ?? this.conversationKey(body, client, route),
+          requestedConversation ?? this.conversationKey(body, route),
         full: structuredClone(body),
       };
     if (typeof previous !== "string")
       throw new RoutingError("invalid_continuation_id");
-    const snapshot = this.continuations.get(
-      previous,
-      requestedConversation,
-      route,
-      protocol,
-    );
-    const incoming = structuredClone(body);
-    const full: Item = {
-      ...snapshot.request,
-      ...incoming,
-      input: [
-        ...inputItems(snapshot.request["input"]),
-        ...snapshot.output,
-        ...inputItems(incoming["input"]),
-      ],
-    };
-    delete full["previous_response_id"];
-    return {
-      conversation: snapshot.conversation,
-      full,
-      ...(snapshot.owner === "warmup" ? {} : { priorOwner: snapshot.owner }),
-    };
+    throw new RoutingError("continuation_state_lost", 409);
   }
 
   private conversationKey(
     body: Item,
-    client: OriginatingClient,
     route: string,
     context?: ActionContext,
   ): string {
@@ -70,7 +45,7 @@ export class RequestHistory {
       : inputItems(body["input"])[0];
     return hash(
       JSON.stringify([
-        client,
+        "claude-code",
         context?.namespace ?? "single-target",
         context?.conversationId ?? hash(JSON.stringify(firstInput) ?? ""),
         context?.agentId ?? "root",
@@ -79,3 +54,12 @@ export class RequestHistory {
     );
   }
 }
+
+const inputItems = (input: unknown): Item[] => {
+  if (Array.isArray(input)) return input.map((value) => {
+    const item = object(value);
+    if (!item) throw new Error("invalid_input_item");
+    return item;
+  });
+  return typeof input === "string" ? [{ type: "message", role: "user", content: input }] : [];
+};

@@ -354,12 +354,14 @@ test("keeps the exact primary-hop reply and does not switch back to Claude", asy
   assert.deepEqual(rig.anthropic.requests.map(req => req.body), [Buffer.from(body(claudeModel)), Buffer.from(body(claudeModel))]);
 });
 
-test("keeps the exact Codex ingress reply on its own path", async t => {
+test("refuses the old path before auth fallback", async t => {
   const upstream = await fake(t, reply(401, "fixture Codex ingress refusal"));
   const rig = await codexRefusal(t, { codexIngress: { enabled: true, apiBaseUrl: `${upstream.url}/v1` } });
-  await expectReply(await rig.send({}, "/codex/v1/responses"), 401, "fixture Codex ingress refusal");
+  const refused = await rig.send({}, "/codex/v1/responses");
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /subswitch_codex_client_removed/);
   rig.empty();
-  assert.deepEqual(upstream.requests.map(req => req.body), [Buffer.from(body(codexModel))]);
+  assert.equal(upstream.connectionCount, 0);
   await expectReply(await rig.send(), 200, success);
   rig.forwarded();
 });

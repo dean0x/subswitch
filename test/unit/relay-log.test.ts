@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { createConsoleLogger } from "../../src/logger.js";
-import { createRelayLogger, truncateLaunchdStderr, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync } from "../../src/relay-log.js";
+import { createRelayLogger, truncateLaunchdStderr, writeCodexRepairLineSync, writeDrainDeadlineLineSync, writeFatalLineSync, writeStopLineSync } from "../../src/relay-log.js";
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z /;
 
@@ -50,6 +50,23 @@ for (const mode of ["detach", "launchd"] as const) {
     assert.deepEqual(await logLines(directory), ["level=info event=request_complete"]);
   });
 }
+
+it("records only the file, copy number and refused key for a repair", async (t) => {
+  const directory = await privateDir(t);
+  const file = join(directory, "Codex home", "config.toml");
+  const changed = { kind: "changed", file, copy: `${file}.subswitch-backup-1`, copyNumber: 1,
+    key: "apiBaseUrl", message: "This text does not belong in the log." } as const;
+  writeCodexRepairLineSync(directory, { ...changed, earlier: "restored" } as const);
+  writeCodexRepairLineSync(directory, { ...changed, earlier: "refused" } as const);
+  writeCodexRepairLineSync(directory, { kind: "manual", file, lines: ["Not a log field"], message: changed.message });
+  writeCodexRepairLineSync(directory, { kind: "manual", lines: [], message: changed.message });
+  assert.deepEqual(await logLines(directory), [
+    `level=info event=codex_config_changed path="${file}" copyNumber=1`,
+    `level=info event=codex_config_changed path="${file}" eventType=apiBaseUrl copyNumber=1`,
+    `level=warn event=codex_config_manual path="${file}"`,
+    "level=warn event=codex_config_manual",
+  ]);
+});
 
 it("truncates only regular stderr files above 256 KiB", async (t) => {
   const directory = await privateDir(t);

@@ -6,15 +6,17 @@ import { ClaudeCache } from "../../src/claude-cache.js";
 const median = (values: number[]) =>
   values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
 const results: { entries: number; commitMs: number }[] = [];
+const snapshot = { request: {}, input: [] };
 for (const entries of [256, 512, 1024, 2048]) {
-  const cache = new ClaudeCache({ maxEntries: 2048, maxBytes: 32 * 1024 * 1024 }, true);
+  // Each snapshot uses 22 more bytes than a marker. Keep the same byte headroom.
+  const cache = new ClaudeCache({ maxEntries: 2048, maxBytes: 32 * 1024 * 1024 + 22 * entries }, true);
   for (let index = 0; index < entries; index++)
-    cache.put("adapted", `synthetic-${index}`, true);
+    cache.put("snapshot", `synthetic-${index}`, snapshot);
   const samples: number[] = [];
   for (let sample = 0; sample < 7; sample++) {
     const start = performance.now();
     for (let update = 0; update < 1000; update++)
-      cache.putBatch([{ kind: "adapted", id: `synthetic-${update % 16}`, value: true }]);
+      cache.putBatch([{ kind: "snapshot", id: `synthetic-${update % 16}`, value: snapshot }]);
     samples.push(performance.now() - start);
   }
   assert.equal(cache.size, entries);

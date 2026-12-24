@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { ClaudeCache } from "../../src/claude-cache.js";
-import { ReverseState } from "../../src/claude-state.js";
 import { decodePortableHistory } from "../../src/routing/portable-history.js";
 import { StagedCache } from "../../src/routing/replay-cache.js";
 import { adaptRequest } from "../../src/routing/request-adapter.js";
@@ -16,8 +15,8 @@ const profile: AccessProfile = {
 const owner = "synthetic-owner", conversation = "synthetic-conversation";
 const adapt = (body: Item, stage = new StagedCache(new ClaudeCache()), target = profile): Item => adaptRequest({
   profile: target, target: { profile: "synthetic", model: "claude-sonnet-5", effort: "high" },
-  body, ingress: "messages", protocol: "messages", transcript: decodePortableHistory(body, "messages"),
-  stage, state: new ReverseState(), owner, conversation, sessionId: "synthetic-session",
+  body, protocol: "messages", transcript: decodePortableHistory(body),
+  stage, owner, conversation, sessionId: "synthetic-session",
 }).outbound;
 
 const context_management = { edits: [{ type: "clear_thinking_20251015", keep: "all" }] };

@@ -1,4 +1,4 @@
-import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, type Config, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, type Config, type LoadConfigResult, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -7,6 +7,8 @@ import {
 import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
 import { devinRouteReport } from "./devin-models.js";
+import { CONTROL_CHARS } from "./logger.js";
+import { redactCredentials } from "./errors.js";
 import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
 const bannerHost = (credential: ProviderRuntimeConfig): string => {
@@ -64,6 +66,42 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
 
 export const serveTermsNotice = (config: Config): string | undefined =>
   directRequestable(config, "zai") ? `  zai terms: ${ZAI_TERMS_NOTICE}` : undefined;
+
+export const displayConfigPath = (path: string): string =>
+  redactCredentials(path.replace(CONTROL_CHARS, "").replace(/[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ""));
+
+export function codexConfigNotices(result: LoadConfigResult): string[] {
+  return (result.ignoredCodexIngress ?? []).flatMap(({ path, earlierAddressKeys, usesClaudeAlias, hasOtherSettings }) => {
+    const notices: string[] = [];
+    if (usesClaudeAlias) {
+      notices.push("codexIngress.claude.aliases still applies to routes with a Claude target. Write the claude-* model ID in the route. A later version stops reading this key.");
+      if (!hasOtherSettings) return notices;
+    }
+    const from = displayConfigPath(path);
+    const retired = usesClaudeAlias ? "The other codexIngress settings are" : "codexIngress is";
+    const setting = usesClaudeAlias ? "them" : "it";
+    if (earlierAddressKeys.length === 0) {
+      notices.push(`${retired} not used any more. You can remove ${setting} from ${from}.`);
+      return notices;
+    }
+    const subject = usesClaudeAlias ? "They still have" : "It still has";
+    const addresses = earlierAddressKeys.length === 1 ? "an earlier Codex address" : "earlier Codex addresses";
+    const needed = earlierAddressKeys.length === 1 ? "that address" : "those addresses";
+    const keys = earlierAddressKeys.map(key => `codexIngress.${key}`).join(" and ");
+    notices.push(`${retired} not used any more. ${subject} ${addresses} in ${keys}. Remove ${setting} from ${from} only when you do not need ${needed}.`);
+    return notices;
+  });
+}
+
+function retiredRouteNotices(result: LoadConfigResult): string[] {
+  const notices = (result.codexOnlyRoutes ?? []).map(name => `Route ${name} is not used: it lists only the codex client.`);
+  if (result.hasMixedRouteClients) notices.push("Routes that list both clients apply only to claude-code.");
+  return notices;
+}
+
+export function retiredConfigNotices(result: LoadConfigResult): string[] {
+  return [...codexConfigNotices(result), ...retiredRouteNotices(result)];
+}
 
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
 

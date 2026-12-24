@@ -809,8 +809,8 @@ it("does not send a Codex client request to the Z.ai leg", async t => {
   const body = JSON.stringify({ model: MODEL, input: "fixture", stream: false });
   const response = await rig.send(body, "/codex/v1/responses", { ...jsonHeaders, authorization: "Bearer FAKE-ZAI-CODEX-CLIENT" });
   assert.equal(response.status, 400);
-  assert.match(await response.text(), /model_not_found/);
-  assert.equal(openai.requests[0]?.body.toString(), body);
+  assert.match(await response.text(), /subswitch_codex_client_removed/);
+  assert.equal(openai.connectionCount, 0);
   assert.deepEqual(rig.calls, []);
   assert.deepEqual(rig.reads, []);
   const control = await rig.send(request());

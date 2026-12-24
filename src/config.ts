@@ -645,51 +645,15 @@ const LimitsSchema = z
   })
   .prefault({});
 
-const ClaudeProviderSchema = z.strictObject({
-  enabled: z.boolean().default(false),
-  baseUrl: z.url().refine(requireHttpsOrLoopback, { message: HTTPS_REQUIRED_MESSAGE }).default("https://api.anthropic.com"),
-  oauthTokenUrl: z.url().refine(requireHttpsOrLoopback, { message: HTTPS_REQUIRED_MESSAGE }).default("https://platform.claude.com/v1/oauth/token"),
-  configDir: z.string().min(1).optional(),
-  authFile: z.string().min(1).optional(),
-  aliases: AliasRecordSchema.refine(value =>
-    Object.entries(value).every(([key, target]) => validClaudeAlias(key, target)),
-  { message: "Claude aliases must target claude-* IDs and must not claim OpenAI model names" }).default({}),
-  allowInsecureBaseUrl: z.boolean().default(false),
-  requestTimeoutMs: z.number().int().positive().default(600_000),
-  streamIdleTimeoutMs: z.number().int().positive().default(300_000),
-  maxSseEventBytes: z.number().int().positive().default(4 * 1024 * 1024),
-  maxAggregateBytes: z.number().int().positive().default(64 * 1024 * 1024),
-  reasoningCache: z.strictObject({ maxEntries: z.number().int().positive().default(4096), maxBytes: z.number().int().positive().default(64 * 1024 * 1024) }).prefault({}),
-}).superRefine((value, ctx) => {
-  for (const key of ["baseUrl", "oauthTokenUrl"] as const) {
-    const url = new URL(value[key]);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-      ctx.addIssue({ code: "custom", path: [key], message: "use an HTTP(S) URL without credentials, query, or fragment" });
-  }
-}).prefault({});
-export type ClaudeProviderConfig = z.infer<typeof ClaudeProviderSchema>;
+const ClaudeAliasesSchema = AliasRecordSchema.refine(value =>
+  Object.entries(value).every(([key, target]) => validClaudeAlias(key, target)),
+{ message: "Claude aliases must target claude-* IDs and must not claim OpenAI model names" }).default({});
 
-/** Native Codex ingress, with opt-in Claude routing. */
-const CodexIngressSchema = z.strictObject({
-  enabled: z.boolean().default(false),
-  subscriptionBaseUrl: z.url().refine(requireHttpsOrLoopback, { message: HTTPS_REQUIRED_MESSAGE })
-    .default("https://chatgpt.com/backend-api/codex"),
-  apiBaseUrl: z.url().refine(requireHttpsOrLoopback, { message: HTTPS_REQUIRED_MESSAGE })
-    .default("https://api.openai.com/v1"),
-  connectTimeoutMs: z.number().int().positive().default(10_000),
-  maxUpstreamSockets: z.number().int().positive().default(256),
-  allowInsecureBaseUrl: z.boolean().default(false),
-  claude: ClaudeProviderSchema,
-}).superRefine((value, ctx) => {
-  for (const key of ["subscriptionBaseUrl", "apiBaseUrl"] as const) {
-    const url = new URL(value[key]);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      ctx.addIssue({ code: "custom", path: [key], message: "use an HTTP(S) base URL without credentials, query, or fragment" });
-    }
-  }
-}).prefault({});
-
-export type CodexIngressConfig = z.infer<typeof CodexIngressSchema>;
+const CodexIngressSchema = z.preprocess(raw => ({ claude: isPlainObject(raw) ? ownValue(raw, "claude") : undefined }), z.object({
+  claude: z.preprocess(raw => ({ aliases: isPlainObject(raw) ? ownValue(raw, "aliases") : undefined }), z.object({
+    aliases: ClaudeAliasesSchema,
+  })),
+}));
 
 const HintsSchema = z.strictObject({
   notEnabled: z.string()
@@ -712,27 +676,40 @@ export const FileConfigSchema = z.strictObject({
   providers: ProvidersSchema,
   limits: LimitsSchema,
   codexIngress: CodexIngressSchema,
-}).superRefine((file, ctx) => {
-  if ((Object.keys(file.accessProfiles).length || Object.keys(file.routes).length) && file.configVersion !== 2)
-    ctx.addIssue({ code: "custom", message: "explicit profiles/routes require configVersion: 2" });
-  for (const route of Object.values(file.routes)) {
-    for (const target of [route.primary, ...route.fallbacks]) {
-      const profile = ownValue(file.accessProfiles, target.profile);
-      const aliases = profile?.provider === "codex" ? file.providers.codex.aliases :
-        profile?.provider === "claude" ? file.codexIngress.claude.aliases : {};
-      const alias = ownValue(aliases, target.model);
-      if (alias) {
-        if (ownValue(aliases, alias)) ctx.addIssue({ code: "custom", message: "alias chains and cycles are forbidden in explicit routes" });
-        else target.model = alias;
-      }
-    }
-  }
-  for (const message of validateExplicitConfig(file.accessProfiles, file.routes, isLoopbackHost))
-    ctx.addIssue({ code: "custom", message });
 });
 
 /** Raw on-disk config shape — what FileConfigSchema.safeParse() produces. */
 export type FileConfig = z.infer<typeof FileConfigSchema>;
+
+function resolveFileRoutes(file: FileConfig, claudeAliases: Config["claudeAliases"]) {
+  const errors: string[] = [];
+  const usedClaudeAliases = new Set<string>();
+  const codexOnlyRoutes: string[] = [];
+  let hasMixedClients = false;
+  if ((Object.keys(file.accessProfiles).length || Object.keys(file.routes).length) && file.configVersion !== 2)
+    errors.push("explicit profiles/routes require configVersion: 2");
+  const aliases = { codex: file.providers.codex.aliases, claude: claudeAliases };
+  const resolveTarget = (target: RoutePolicy["primary"]) => {
+    const provider = ownValue(file.accessProfiles, target.profile)?.provider;
+    const names = provider === undefined ? undefined : aliases[provider];
+    const model = ownValue(names, target.model);
+    if (!model) return target;
+    if (ownValue(names, model)) {
+      errors.push("alias chains and cycles are forbidden in explicit routes");
+      return target;
+    }
+    if (provider === "claude") usedClaudeAliases.add(target.model);
+    return { ...target, model };
+  };
+  const routes: Record<string, RoutePolicy> = Object.fromEntries(Object.entries(file.routes).map(([name, route]) => {
+    const clients = route.clients.filter(client => client === "claude-code");
+    if (clients.length === 0) codexOnlyRoutes.push(name);
+    else if (clients.length !== route.clients.length) hasMixedClients = true;
+    return [name, { ...route, clients, primary: resolveTarget(route.primary), fallbacks: route.fallbacks.map(resolveTarget) }];
+  }));
+  errors.push(...validateExplicitConfig(file.accessProfiles, routes, isLoopbackHost));
+  return { routes, errors, usedClaudeAliases, codexOnlyRoutes, hasMixedClients };
+}
 
 // ---------------------------------------------------------------------------
 // Resolved Config interface (runtime shape)
@@ -840,7 +817,7 @@ export interface Config {
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
-  readonly codexIngress: CodexIngressConfig;
+  readonly claudeAliases: Readonly<Record<string, string>>;
   /**
    * The privileged default leg, not a peer provider: it has no model list, no auth
    * config of its own (the client's credential is forwarded verbatim, applies ADR-002),
@@ -1365,16 +1342,16 @@ const PROVIDER_RESOLVERS: {
  * `configuredProviders` comes from detectConfiguredProviders. A provider's `optedIn`
  * comes only from this set.
  */
-export const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
-  authFallbackOrder: readonly string[]): Config => ({
-  ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes: file.routes } : {}),
+const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<ProviderId>,
+  authFallbackOrder: readonly string[], claudeAliases: Config["claudeAliases"], routes: Record<string, RoutePolicy>): Config => ({
+  ...(file.configVersion === 2 ? { configVersion: 2 as const, accessProfiles: file.accessProfiles, routes } : {}),
   modelRedirects: file.modelRedirects,
   authFallbacks: file.authFallbacks,
   authFallbackOrder,
   ...(file.hints === undefined ? {} : { hints: { ...file.hints } }),
   port: file.port,
   logLevel: file.logLevel,
-  codexIngress: file.codexIngress,
+  claudeAliases,
   anthropic: {
     baseUrl: file.anthropic.baseUrl,
     connectTimeoutMs: file.anthropic.connectTimeoutMs,
@@ -1473,6 +1450,9 @@ export function mergeConfigObjects(base: Record<string, unknown>, overlay: Recor
 }
 
 export interface LoadConfigResult {
+  readonly ignoredCodexIngress?: readonly IgnoredCodexIngress[];
+  readonly codexOnlyRoutes?: readonly string[];
+  readonly hasMixedRouteClients?: true;
   /** Loaded source paths in precedence order (user defaults, then project). */
   readonly configPaths: readonly string[];
   readonly config: Config;
@@ -1559,6 +1539,55 @@ const ownObject = (record: Record<string, unknown> | undefined, key: string): Re
   const value = ownValue(record, key);
   return isPlainObject(value) ? value : undefined;
 };
+
+function validProjectCodexIngress(project: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(project, "codexIngress")) return true;
+  const ingress = ownObject(project, "codexIngress");
+  if (ingress === undefined || Object.keys(ingress).some(key =>
+    !["enabled", "connectTimeoutMs", "maxUpstreamSockets", "claude"].includes(key))) return false;
+  if (!Object.hasOwn(ingress, "claude")) return true;
+  const claude = ownObject(ingress, "claude");
+  if (claude === undefined || Object.keys(claude).some(key =>
+    !["enabled", "aliases", "requestTimeoutMs", "streamIdleTimeoutMs", "maxSseEventBytes", "maxAggregateBytes", "reasoningCache"].includes(key))) return false;
+  const cache = ownObject(claude, "reasoningCache");
+  return cache === undefined || Object.keys(cache).every(key => key === "maxEntries" || key === "maxBytes");
+}
+
+const earlierCodexEndpoints = [
+  ["subscriptionBaseUrl", "https://chatgpt.com/backend-api/codex"],
+  ["apiBaseUrl", "https://api.openai.com/v1"],
+] as const;
+
+type ConfigSource = { readonly path: string; readonly raw: unknown };
+interface IgnoredCodexIngress {
+  readonly path: string;
+  readonly earlierAddressKeys: readonly (typeof earlierCodexEndpoints)[number][0][];
+  readonly usesClaudeAlias: boolean;
+  readonly hasOtherSettings: boolean;
+}
+
+function ignoredCodexIngress(sources: readonly ConfigSource[], usedAliases: ReadonlySet<string>): IgnoredCodexIngress[] {
+  const remaining = new Set(usedAliases);
+  return sources.slice().reverse().flatMap(({ path, raw }) => {
+    if (!isPlainObject(raw) || !Object.hasOwn(raw, "codexIngress")) return [];
+    const ingress = ownObject(raw, "codexIngress");
+    const claude = ownObject(ingress, "claude");
+    const aliases = ownObject(claude, "aliases");
+    let usesClaudeAlias = false;
+    if (aliases !== undefined) {
+      for (const alias of Object.keys(aliases)) {
+        if (remaining.delete(alias)) usesClaudeAlias = true;
+      }
+    }
+    const earlierAddressKeys = earlierCodexEndpoints.flatMap(([key, standard]) => {
+      const address = ownValue(ingress, key);
+      return typeof address === "string" && address !== "" && address !== standard ? [key] : [];
+    });
+    const hasOtherSettings = Object.keys(ingress ?? {}).some(key => key !== "claude")
+      || Object.keys(claude ?? {}).some(key => key !== "aliases");
+    return [{ path, usesClaudeAlias, earlierAddressKeys, hasOtherSettings }];
+  }).reverse();
+}
 
 /** Check each source before project filtering or an overlay can hide an invalid alias. */
 function ollamaConfigAliasError(raw: unknown, path: string): LoadConfigError | undefined {
@@ -1699,7 +1728,7 @@ const readAuthFallbackOrder = (text: string | undefined, fallbacks: Config["auth
 };
 
 export const explicitAliasConflicts = (config: Config): string[] => Object.keys(config.routes ?? {})
-  .filter(name => Object.hasOwn(config.providers.codex.aliases, name) || Object.hasOwn(config.codexIngress.claude.aliases, name))
+  .filter(name => Object.hasOwn(config.providers.codex.aliases, name) || Object.hasOwn(config.claudeAliases, name))
   .map(name => `${name}: conflicting legacy/explicit declaration; remove the legacy alias to migrate`);
 
 export const routingNameCollisions = (config: Config): readonly string[] => {
@@ -1716,7 +1745,7 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
         : source;
       errors.push(`${path}: source collides with routing name ${name}`);
     }
-    if (Object.hasOwn(config.codexIngress.claude.aliases, source))
+    if (Object.hasOwn(config.claudeAliases, source))
       errors.push(`${path}: source is also a Claude ingress alias (codexIngress.claude.aliases.${source})`);
     if (config.routes !== undefined && Object.hasOwn(config.routes, source))
       errors.push(`${path}: source is also a routes key (routes.${source})`);
@@ -1837,8 +1866,11 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
         `or select a file with SUBSWITCH_CONFIG.`,
     });
   }
+  if (project !== undefined && !validProjectCodexIngress(project)) return err({
+    kind: "translate", reason: "schema", message: `invalid codexIngress block in project configuration at ${resolvedPath}`,
+  });
 
-  const sources: { path: string; raw: unknown }[] = fileFound ? [{ path: resolvedPath, raw }] : [];
+  const sources: ConfigSource[] = fileFound ? [{ path: resolvedPath, raw }] : [];
   if (isProject && options.allowProjectPort === false && isPlainObject(raw)) {
     raw = Object.fromEntries(Object.entries(raw).filter(([key]) => key !== "port"));
   }
@@ -1913,18 +1945,30 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     });
   }
 
+  const claudeAliases = parsed.data.codexIngress.claude.aliases;
+  const { routes, errors, usedClaudeAliases, codexOnlyRoutes, hasMixedClients } = resolveFileRoutes(parsed.data, claudeAliases);
+  if (errors.length > 0) return err({
+    kind: "translate",
+    reason: "schema",
+    message: `invalid config: ${errors.join("; ")} (sources: ${sources.map(source => source.path).join(" + ") || resolvedPath})`,
+  });
+  const ignoredIngress = ignoredCodexIngress(sources, usedClaudeAliases);
+
   const hasAuthFallbacks = isPlainObject(raw) && Object.hasOwn(raw, "authFallbacks");
   const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
   if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
 
   const { configuredProviders, ignoredGeminiKeys } = detectConfiguredProviders(raw, parsed.data);
-  const config = resolveConfig(parsed.data, configuredProviders, order.value);
+  const config = resolveConfig(parsed.data, configuredProviders, order.value, claudeAliases, routes);
   return ok({
     config: {
       ...config,
       ...(rejectedProjectAliases.length === 0 ? {} : { rejectedProjectAliases }),
       ...(ignoredGeminiKeys.length === 0 ? {} : { ignoredGeminiKeys }),
     },
+    ...(ignoredIngress.length === 0 ? {} : { ignoredCodexIngress: ignoredIngress }),
+    ...(codexOnlyRoutes.length === 0 ? {} : { codexOnlyRoutes }),
+    ...(hasMixedClients ? { hasMixedRouteClients: true } : {}),
     configPaths: sources.map(source => source.path),
     configPath: !fileFound && loadedGlobal ? loadedGlobal : resolvedPath,
     fileFound: fileFound || loadedGlobal !== undefined,

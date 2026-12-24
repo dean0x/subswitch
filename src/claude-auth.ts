@@ -1,20 +1,14 @@
-import type { Readable, Writable } from "node:stream";
 import { CLAUDE_EVENTS } from "./provider-events.js";
-import { execFile, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { readFile, open, rename, unlink } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { promisify } from "node:util";
-import { object } from "./claude-contract.js";
-import { expandHome, type ClaudeProviderConfig } from "./config.js";
+import { object } from "./plain-object.js";
+import { expandHome } from "./config.js";
 import { ok, err, type Result } from "./result.js";
 import type { ProxyError } from "./errors.js";
 import type { Logger } from "./logger.js";
 import { readBoundedText } from "./provider-transport.js";
 import { coordinateNativeRefresh, nativeAuthFilePath } from "./native-auth-coordination.js";
 
-const exec = promisify(execFile);
 const authError = (message: string): ProxyError => ({ kind: "auth", message });
 export interface ClaudeCredential {
   readonly provider: "claude";
@@ -32,53 +26,14 @@ export interface ClaudeAuth {
   forceRefresh(): Promise<Result<ClaudeCredential, ProxyError>>;
 }
 
-export function claudeCredentialLocation(
-  config: Pick<ClaudeProviderConfig, "authFile" | "configDir">,
-  env = process.env,
-  platform = process.platform,
-) {
-  if (config.authFile) return { kind: "file" as const, path: expandHome(config.authFile) };
-  const configured = config.configDir ?? env["CLAUDE_CONFIG_DIR"];
-  const directory = configured === undefined ? join(homedir(), ".claude") : expandHome(configured);
-  if (platform !== "darwin") return { kind: "file" as const, path: join(directory, ".credentials.json") };
-  const service =
-    "Claude Code-credentials" +
-    (configured === undefined ? "" : `-${createHash("sha256").update(resolve(directory)).digest("hex").slice(0, 8)}`);
-  return { kind: "keychain" as const, service };
-}
-
-interface StoreProcess {
-  stdin: Writable;
-  stderr: Readable;
-  kill(signal: "SIGKILL"): unknown;
-  once(event: "error", listener: () => void): unknown;
-  once(event: "close", listener: (code: number | null) => void): unknown;
-}
-export interface ClaudeStoreDeps {
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  exec?: (
-    file: string,
-    args: string[],
-    options: { timeout: number; maxBuffer: number },
-  ) => Promise<{ stdout: string; stderr: string }>;
-  spawn?: (file: string, args: string[]) => StoreProcess;
-}
 const STORE_TIMEOUT_MS = 10_000;
 const STORE_MAX_BYTES = 1024 * 1024;
 const EXPIRY_SKEW_MS = 120_000;
 const FORCED_REFRESH_COOLDOWN_MS = 30_000;
 
-export function createClaudeCredentialStore(
-  config: Pick<ClaudeProviderConfig, "authFile" | "configDir">,
-  deps: ClaudeStoreDeps = {},
-): ClaudeCredentialStore {
-  const location = claudeCredentialLocation(config, deps.env, deps.platform);
-  const execute = deps.exec ?? exec;
-  const start =
-    deps.spawn ?? ((file: string, args: string[]) => spawn(file, args, { stdio: ["pipe", "ignore", "pipe"] }));
-  if (location.kind === "file") {
-    const storagePath = nativeAuthFilePath(location.path);
+export const createClaudeCredentialStore =
+  (config: { authFile: string }): ClaudeCredentialStore => {
+    const storagePath = nativeAuthFilePath(expandHome(config.authFile));
     return {
       coordinationKey: `file:${storagePath}`,
       read: () => readFile(storagePath, "utf8"),
@@ -98,68 +53,7 @@ export function createClaudeCredentialStore(
         }
       },
     };
-  }
-  const read = async () => {
-    const output = (
-      await execute("security", ["find-generic-password", "-s", location.service, "-w"], {
-        timeout: STORE_TIMEOUT_MS,
-        maxBuffer: STORE_MAX_BYTES,
-      })
-    ).stdout.trimEnd();
-    // security emits non-ASCII password data as bare hex. Native credential data is JSON.
-    return /^7b(?:[0-9a-f]{2})+$/i.test(output) ? Buffer.from(output, "hex").toString("utf8") : output;
   };
-  return {
-    coordinationKey: `keychain:${location.service}`,
-    read,
-    async write(raw) {
-      const metadata = await execute("security", ["find-generic-password", "-s", location.service], {
-        timeout: STORE_TIMEOUT_MS,
-        maxBuffer: STORE_MAX_BYTES,
-      });
-      const account = /"acct"<blob>=(?:("(?:[^"\\]|\\.)*")|0x([0-9a-f]+))/i.exec(metadata.stdout + metadata.stderr);
-      if (!account) throw new Error("keychain_account_unavailable");
-      const accountName: unknown = account[1]
-        ? JSON.parse(account[1])
-        : Buffer.from(account[2]!, "hex").toString("utf8");
-      if (typeof accountName !== "string" || /["\\\u0000-\u001f]/.test(accountName))
-        throw new Error("keychain_account_unavailable");
-      // Security's interactive command parser receives the secret on stdin, never argv.
-      // -X avoids the interactive parser's non-shell backslash/quote semantics.
-      const command = `add-generic-password -U -s "${location.service}" -a "${accountName}" -X ${Buffer.from(raw).toString("hex")}\n`;
-      await new Promise<void>((resolve, reject) => {
-        const child = start("security", ["-i"]);
-        let bytes = 0,
-          failed = false;
-        const timer = setTimeout(() => {
-          failed = true;
-          child.kill("SIGKILL");
-        }, STORE_TIMEOUT_MS);
-        child.stderr.on("data", (chunk: Buffer) => {
-          bytes += chunk.length;
-          if (bytes > STORE_MAX_BYTES) {
-            failed = true;
-            child.kill("SIGKILL");
-          }
-        });
-        child.stdin.on("error", () => {
-          failed = true;
-        });
-        child.once("error", () => {
-          failed = true;
-        });
-        child.once("close", (code) => {
-          clearTimeout(timer);
-          if (failed || code !== 0) reject(new Error("keychain_write_failed"));
-          else resolve();
-        });
-        child.stdin.end(command);
-      });
-      // Interactive security can exit zero after a command failure. Verify the write.
-      if ((await read()) !== raw) throw new Error("keychain_write_failed");
-    },
-  };
-}
 
 interface RecordState {
   root: Record<string, unknown>;
@@ -320,14 +214,5 @@ export class ClaudeAuthManager implements ClaudeAuth {
       this.options.logger.log("warn", CLAUDE_EVENTS.tokenRefreshFailed);
       return err(authError("Claude subscription refresh or credential persistence failed. Sign in with Claude Code."));
     }
-  }
-}
-
-export async function inspectClaudeAuth(store: ClaudeCredentialStore) {
-  try {
-    const record = parse(await store.read());
-    return { available: true, expired: record.expires <= Date.now(), refreshable: !!record.refresh };
-  } catch {
-    return { available: false, expired: false, refreshable: false };
   }
 }

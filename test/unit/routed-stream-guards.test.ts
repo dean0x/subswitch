@@ -4,13 +4,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ClaudeCache } from "../../src/claude-cache.js";
 import { loadConfig } from "../../src/config.js";
 import { noopLogger } from "../../src/logger.js";
-import { RoutingError, type AccessProfile, type Item, type OriginatingClient } from "../../src/routing/routing-types.js";
+import { type AccessProfile, type Item, type OriginatingClient } from "../../src/routing/routing-types.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
 import { nativeCredential } from "../fixtures/native-profile.js";
 
 const codexModel = "gpt-6.2-sol";
 const claudeModel = "claude-sonnet-5";
-const responsesRequest = { model: "work", input: "synthetic", stream: true };
 const messagesRequest = {
   model: "work", max_tokens: 64, stream: true,
   messages: [{ role: "user", content: "synthetic" }],
@@ -78,11 +77,11 @@ async function recordTypes(events: AsyncIterable<Item>, seen: unknown[] = []) {
 }
 
 // src/routing/routed-attempt.ts:143-147,178-193 — the retry uses the refreshed credential.
-for (const { client, provider, body, reply, end } of [
-  { client: "codex", provider: "codex", body: responsesRequest, reply: codexReply, end: "response.completed" },
-  { client: "claude-code", provider: "claude", body: messagesRequest, reply: claudeReply, end: "message_stop" },
+for (const { provider, reply } of [
+  { provider: "codex", reply: codexReply },
+  { provider: "claude", reply: claudeReply },
 ] as const) {
-  it(`${client}: sends the refreshed bearer and the same body after a 401`, async t => {
+  it(`sends the refreshed bearer and the same body after a 401 on the ${provider} destination`, async t => {
     const sends: { bearer: string | null; body: RequestInit["body"] }[] = [];
     const router = routeFixture(t, async (_url, init) => {
       sends.push({ bearer: new Headers(init?.headers).get("authorization"), body: init?.body });
@@ -94,9 +93,9 @@ for (const { client, provider, body, reply, end } of [
       return { ...original, authHeaders: { ...original.authHeaders, authorization: "Bearer fixture-refreshed" } };
     });
 
-    const types = await recordTypes(routedEvents(router, client, body));
+    const types = await recordTypes(routedEvents(router, "claude-code", messagesRequest));
 
-    assert.equal(types.at(-1), end);
+    assert.equal(types.at(-1), "message_stop");
     assert.equal(refresh.mock.callCount(), 1);
     assert.deepEqual(sends.map(send => send.bearer), ["Bearer fixture-original", "Bearer fixture-refreshed"]);
     assert.equal(typeof sends[0]?.body, "string");
@@ -109,40 +108,34 @@ const tool = {
   arguments: '{"path":"fixture.txt"}', status: "completed",
 };
 
-// src/routing/shared-routing.ts:398-414 — preflight continuation before the replay commit.
 for (const stream of [true, false]) {
-  it(`withholds tool events and replay state if continuation preflight fails (stream=${stream})`, async t => {
+  it(`withholds tool events and replay state if replay commit fails (stream=${stream})`, async t => {
     const router = routeFixture(t, async () => new Response(sseData([
       opening,
-      { type: "response.function_call_arguments.done", item_id: tool.id, output_index: 0, arguments: tool.arguments },
+      { type: "response.output_item.added", output_index: 0, item: tool },
+      { type: "response.function_call_arguments.delta", item_id: tool.id, output_index: 0, delta: tool.arguments },
       { type: "response.output_item.done", output_index: 0, item: tool },
       terminal([tool]),
     ]), { headers: sseHeaders }));
-    const cache = new ClaudeCache();
+    const cache = new ClaudeCache({ maxEntries: 1, maxBytes: 4096 }, true);
     const existing = { request: {}, input: [] };
     cache.put("snapshot", "existing", existing);
+    const bytes = cache.byteSize;
     Object.defineProperty(router.attempts, "replay", { value: cache });
-    const writes = t.mock.method(cache, "putBatch");
-    const prepare = router.continuations.preparePut.bind(router.continuations);
-    const preflight = t.mock.method(router.continuations, "preparePut", (...args: Parameters<typeof prepare>) => {
-      if (args[0].output.length > 0) throw new RoutingError("continuation_store_full", 503);
-      return prepare(...args);
-    });
     const seen: unknown[] = [];
 
-    await assert.rejects(recordTypes(routedEvents(router, "codex", { ...responsesRequest, stream }), seen),
+    await assert.rejects(recordTypes(routedEvents(router, "claude-code", { ...messagesRequest, stream }), seen),
       { code: "continuation_store_full", status: 503 });
 
-    assert.deepEqual(preflight.mock.calls.map(({ arguments: [state] }) => state.output), [[], [tool]]);
-    assert.deepEqual(seen, stream ? ["response.created"] : []);
-    assert.equal(writes.mock.callCount(), 0);
+    assert.deepEqual(seen, stream ? ["message_start", "content_block_start", "content_block_delta"] : []);
     assert.equal(cache.size, 1);
+    assert.equal(cache.byteSize, bytes);
     assert.deepEqual(cache.get("snapshot", "existing"), existing);
   });
 }
 
 // src/routing/routed-attempt.ts:296-315 — cleanup has a 100 ms limit even if cancel stays pending.
-it("reports request cancellation even if the pending Codex read and body cancel never settle", async t => {
+it("reports request cancellation even if the pending upstream read and body cancel never settle", async t => {
   const caller = new AbortController();
   const timer = new AbortController();
   let signalSecondPull: () => void;
@@ -157,11 +150,11 @@ it("reports request cancellation even if the pending Codex read and body cancel 
     },
     cancel() { cancels++; return pending; },
   }, { highWaterMark: 0 }), { headers: sseHeaders }));
-  const events = routedEvents(router, "codex", responsesRequest, caller.signal);
-  const deadline = delay(2000, undefined, { signal: timer.signal }).then(() => assert.fail("Codex cancellation did not settle within 2 s"));
+  const events = routedEvents(router, "claude-code", messagesRequest, caller.signal);
+  const deadline = delay(2000, undefined, { signal: timer.signal }).then(() => assert.fail("Upstream cancellation did not settle within 2 s"));
   try {
     const first = await Promise.race([events.next(), deadline]);
-    assert.equal(first.value?.type, "response.created");
+    assert.equal(first.value?.type, "message_start");
     await Promise.race([
       Promise.all([
         assert.rejects(events.next(), { code: "request_cancelled", status: 499 }),
@@ -187,22 +180,22 @@ for (const [badEvent, code] of [
     ]), { headers: sseHeaders }));
     const seen: unknown[] = [];
 
-    await assert.rejects(recordTypes(routedEvents(router, "codex", { ...responsesRequest, stream: false }), seen),
+    await assert.rejects(recordTypes(routedEvents(router, "claude-code", { ...messagesRequest, stream: false }), seen),
       { code, status: 502 });
     assert.deepEqual(seen, []);
   });
 }
 
 // src/routing/provider-stream.ts:95-102 — skip the reserved event name even if the record has data.
-it("skips a reserved comment event with data and emits one Responses completion", async t => {
+it("skips a reserved comment event with data and emits one Messages completion", async t => {
   const wire = sseData([opening]) +
     'event: __subswitch_comment\ndata: {"type":"response.unknown"}\n\n' +
     sseData([terminal([])]);
   const router = routeFixture(t, async () => new Response(wire, { headers: sseHeaders }));
 
-  const seen = await recordTypes(routedEvents(router, "codex", responsesRequest));
+  const seen = await recordTypes(routedEvents(router, "claude-code", messagesRequest));
 
-  assert.deepEqual(seen, ["response.created", "response.completed"]);
+  assert.deepEqual(seen, ["message_start", "message_delta", "message_stop"]);
 });
 
 // src/routing/provider-stream.ts:365-375 — validate terminal function arguments before conversion.

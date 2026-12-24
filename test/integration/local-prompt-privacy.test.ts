@@ -44,9 +44,6 @@ const home = mkdtempSync(join(tmpdir(), "subswitch-privacy-"));
 after(() => rmSync(home, { recursive: true, force: true }));
 const codexAuth = join(home, "codex.json");
 writeFileSync(codexAuth, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_000)), { mode: 0o600 });
-const claudeAuth = join(home, "claude.json");
-writeFileSync(claudeAuth, JSON.stringify({ claudeAiOauth: { accessToken: randomUUID(), refreshToken: randomUUID(),
-  expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"] } }), { mode: 0o600 });
 
 // ---------------------------------------------------------------------------
 // The other providers
@@ -70,9 +67,6 @@ const PROVIDERS = {
   devin: { model: "devin:swe", kind: "program", block: () => ({ enabled: true }) },
 } satisfies Record<Exclude<ProviderId, "ollama">, ProviderFake>;
 const PROVIDER_FAKES: readonly (readonly [string, ProviderFake])[] = Object.entries(PROVIDERS);
-
-/** The servers that are not a provider block: the Claude Code origin and the two legs of the Codex client. */
-const ORIGINS = ["anthropic", "openai", "claude"] as const;
 
 const kimiDeps: KimiStoreDeps = {
   openStore: () => ({ coordinationKey: "privacy-fixture", readMarker: async () => undefined,
@@ -219,7 +213,7 @@ async function start(t: TestContext, way: Way, state: State) {
     res.writeHead(429, { "anthropic-ratelimit-unified-status": "rejected" }).end("fixture limit");
   };
   const servers = new Map<string, FakeUpstream>();
-  for (const id of [...ORIGINS, ...PROVIDER_FAKES.filter(([, fake]) => fake.kind !== "program").map(([id]) => id)]) {
+  for (const id of ["anthropic", ...PROVIDER_FAKES.filter(([, fake]) => fake.kind !== "program").map(([id]) => id)]) {
     const server = await startFakeUpstream(id === "anthropic" && way.anthropicFirst ? limit : (_req, res) => res.writeHead(400).end("{}"));
     t.after(server.close);
     servers.set(id, server);
@@ -267,8 +261,6 @@ async function start(t: TestContext, way: Way, state: State) {
 
   const config = mergeConfigObjects({
     anthropic: { baseUrl: url("anthropic") }, limits: { maxBufferedBodyBytes: WINDOW },
-    codexIngress: { enabled: true, apiBaseUrl: url("openai"), subscriptionBaseUrl: url("openai"),
-      claude: { enabled: true, baseUrl: url("claude"), oauthTokenUrl: url("claude"), authFile: claudeAuth } },
     providers: { ...Object.fromEntries(PROVIDER_FAKES.map(([id, fake]) => [id, fake.block(url(id))])),
       ollama: { address, ...(state.off ? { enabled: false } : {}) } },
   }, way.config?.(url("codex")) ?? {});
@@ -360,9 +352,10 @@ test("control: the fake of each other provider counts a request for that provide
   };
   for (const [id, fake] of PROVIDER_FAKES) await reaches(fake.kind === "removed" ? undefined : id, chat(fake.model)("fixture", false));
   await reaches("anthropic", chat(SOURCE)("fixture", false));
-  for (const [id, model] of [["openai", "gpt-6.2-sol"], ["claude", "claude-opus-5-5"]] as const) {
-    await reaches(id, JSON.stringify({ model, input: "fixture" }), "/codex/v1/responses");
-  }
+  const refusal = await rig.send(JSON.stringify({ model: "gpt-6.2-sol", input: "fixture" }), "/codex/v1/responses");
+  assert.equal(refusal.status, 400);
+  assert.match(refusal.text, /subswitch_codex_client_removed/);
+  assert.deepEqual(servedBy(rig).sort(), [...expected].sort());
 });
 
 test("control: the explicit route and each later fallback target can serve a request", async t => {
@@ -445,8 +438,6 @@ const CONFIG_KEYS: Readonly<Record<string, ModelKey | string>> = {
   "modelRedirects": "an object, not a string; this walk also reads its schema",
   "accessProfiles.{}.baseUrl": "a server address",
   "accessProfiles.{}.credential.authFile": "a file path",
-  "codexIngress.claude.authFile": "a file path",
-  "codexIngress.claude.configDir": "a folder path",
   "hints.notEnabled": "text for the user",
   "providers.codex.authFile": "a file path",
   "providers.codex.userAgent": "a header value",

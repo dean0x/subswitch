@@ -2,7 +2,6 @@ import { nativeCredential } from "../fixtures/native-profile.js";
 /** SYNTHETIC production wiring gates. Every upstream response and credential is fabricated. */
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { WebSocket } from "ws";
 import { loadConfig } from "../../src/config.js";
 import {
   createProxyServer,
@@ -122,11 +121,6 @@ function config() {
     readFile: () =>
       JSON.stringify({
         configVersion: 2,
-        codexIngress: {
-          enabled: true,
-          subscriptionBaseUrl: "http://127.0.0.1:1",
-          apiBaseUrl: "http://127.0.0.1:1",
-        },
         accessProfiles: {
           code: {
             provider: "codex",
@@ -359,7 +353,7 @@ describe("Later system entries on explicit Messages routes (synthetic)", () => {
   });
 });
 describe("Wave 1 production ingress (synthetic)", () => {
-  it("routes HTTP for both clients, strips the action prefix and isolates outbound credentials", async () => {
+  it("routes both Messages response modes, strips the action prefix and isolates outbound credentials", async () => {
     const calls: { url: string; headers: Headers; body: Item }[] = [];
     const deps = buildTestDeps(config(), noopLogger, {
       fetchImpl: async (url, init) => {
@@ -368,7 +362,7 @@ describe("Wave 1 production ingress (synthetic)", () => {
           headers: new Headers(init?.headers),
           body: JSON.parse(String(init?.body)),
         });
-        return sse(String(url).endsWith("/messages") ? message() : completed());
+        return sse(completed());
       },
     });
     if (!deps.ok) throw new Error(deps.error);
@@ -386,14 +380,9 @@ describe("Wave 1 production ingress (synthetic)", () => {
     if (!address || typeof address === "string") throw new Error();
     const base = `http://127.0.0.1:${address.port}`;
     try {
-      for (const client of ["claude-code", "codex"] as const) {
-        const action = deps.value.sharedRouting!.actions.create(
-          client,
-          "thread",
-        );
-        const path =
-          client === "codex" ? "/codex/v1/responses" : "/v1/messages";
-        const response = await fetch(`${base}${action.ingressPrefix}${path}`, {
+      for (const stream of [false, true]) {
+        const action = deps.value.sharedRouting!.actions.create("claude-code", "thread");
+        const response = await fetch(`${base}${action.ingressPrefix}/v1/messages`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -401,14 +390,16 @@ describe("Wave 1 production ingress (synthetic)", () => {
           },
           body: JSON.stringify({
             model: "work",
-            stream: false,
-            ...(client === "codex"
-              ? { input: [{ role: "user", content: "ready" }] }
-              : { messages: [{ role: "user", content: "ready" }] }),
+            stream,
+            messages: [{ role: "user", content: "ready" }],
           }),
         });
         assert.equal(response.status, 200);
-        assert.ok(await response.json());
+        if (stream) {
+          assert.ok((await response.text()).endsWith('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+        } else {
+          assert.equal(object(await response.json())?.type, "message");
+        }
       }
       assert.equal(calls.length, 2);
       assert.ok(observedBytes > 0);
@@ -423,104 +414,6 @@ describe("Wave 1 production ingress (synthetic)", () => {
         assert.doesNotMatch(call.url, /__subswitch/);
       }
     } finally {
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-  it("bridges routed WS to HTTP without an OpenAI connection or incoming key", async () => {
-    let calls = 0;
-    const deps = buildTestDeps(config(), noopLogger, {
-      fetchImpl: async () => {
-        calls++;
-        return sse(completed());
-      },
-    });
-    if (!deps.ok) throw new Error(deps.error);
-    const server = createProxyServer(deps.value);
-    await listenServer(server, 0, "127.0.0.1");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error();
-    const action = deps.value.sharedRouting!.actions.create("codex", "thread");
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${address.port}${action.ingressPrefix}/codex/v1/responses`,
-    );
-    try {
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", resolve);
-        ws.once("error", reject);
-      });
-      const complete = new Promise<Item>((resolve, reject) => {
-        ws.on("message", (data) => {
-          const event = JSON.parse(data.toString());
-          if (event.type === "response.completed") resolve(event);
-          if (event.type === "error") reject(new Error("routed_ws_error"));
-        });
-      });
-      ws.send(
-        JSON.stringify({
-          type: "response.create",
-          model: "work",
-          input: [{ role: "user", content: "ready" }],
-          stream: true,
-        }),
-      );
-      const event = await complete;
-      assert.match(
-        String((event.response as Item).id),
-        /^resp_subswitch_route_/,
-      );
-      assert.equal(calls, 1);
-    } finally {
-      ws.terminate();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-  it("preserves the final classified failure over routed WebSocket", async () => {
-    let calls = 0;
-    const deps = buildTestDeps(config(), noopLogger, {
-      fetchImpl: async () => {
-        calls++;
-        return new Response(
-          JSON.stringify({ error: { type: "invalid_request_error" } }),
-          { status: 400 },
-        );
-      },
-    });
-    if (!deps.ok) throw new Error(deps.error);
-    const server = createProxyServer(deps.value);
-    await listenServer(server, 0, "127.0.0.1");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error();
-    const action = deps.value.sharedRouting!.actions.create("codex", "thread");
-    const ws = new WebSocket(
-      `ws://127.0.0.1:${address.port}${action.ingressPrefix}/codex/v1/responses`,
-    );
-    try {
-      await new Promise<void>((resolve, reject) => {
-        ws.once("open", resolve);
-        ws.once("error", reject);
-      });
-      const failed = new Promise<Item>((resolve, reject) => {
-        ws.on("message", (data) => {
-          const event = JSON.parse(data.toString());
-          if (event.type === "error") resolve(event);
-        });
-        ws.once("error", reject);
-      });
-      ws.send(
-        JSON.stringify({
-          type: "response.create",
-          model: "work",
-          input: [{ role: "user", content: "ready" }],
-        }),
-      );
-      const event = await failed;
-      assert.equal(event.code, "route_invalid_request");
-      assert.equal(event.status, 400);
-      assert.equal(calls, 1);
-    } finally {
-      ws.terminate();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -656,13 +549,28 @@ describe("Wave 1 production ingress (synthetic)", () => {
       const denied = await fetch(base, { method: "POST", body: "{}" });
       assert.equal(denied.status, 403);
       await denied.text();
+      for (const client of [["claude-code"], "codex"]) {
+        const rejected = await fetch(base, {
+          method: "POST",
+          headers: {
+            "x-subswitch-capability":
+              deps.value.sharedRouting!.actions.capability,
+          },
+          body: JSON.stringify({ client, conversationId: "thread" }),
+        });
+        assert.equal(rejected.status, 400, JSON.stringify(client));
+        assert.deepEqual(await rejected.json(), {
+          type: "error",
+          error: { type: "invalid_request_error", message: "invalid_action_context" },
+        });
+      }
       const created = await fetch(base, {
         method: "POST",
         headers: {
           "x-subswitch-capability":
             deps.value.sharedRouting!.actions.capability,
         },
-        body: JSON.stringify({ client: "codex", conversationId: "thread" }),
+        body: JSON.stringify({ client: "claude-code", conversationId: "thread" }),
       });
       assert.equal(created.status, 201);
       const action = (await created.json()) as { id: string };
@@ -676,7 +584,7 @@ describe("Wave 1 production ingress (synthetic)", () => {
       assert.equal(completed.status, 200);
       await completed.text();
       assert.throws(
-        () => deps.value.sharedRouting!.actions.context(action.id, "codex"),
+        () => deps.value.sharedRouting!.actions.context(action.id, "claude-code"),
         /action_state_lost/,
       );
     } finally {

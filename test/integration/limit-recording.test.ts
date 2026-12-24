@@ -8,9 +8,7 @@ import { describe, it } from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebSocket, WebSocketServer } from "ws";
 import { createRawHttpForwarder } from "../../src/raw-http-passthrough.js";
-import { createOpenaiPassthrough } from "../../src/openai-passthrough.js";
 import { loadConfig } from "../../src/config.js";
 import { SharedRouting } from "../../src/routing/shared-routing.js";
 import { AttemptFailure } from "../../src/routing/attempt-failure.js";
@@ -57,13 +55,6 @@ function get(url: string): Promise<{ status: number; body: Buffer }> {
       })
       .on("error", reject);
   });
-}
-async function until(predicate: () => boolean) {
-  const deadline = Date.now() + 10000;
-  while (!predicate()) {
-    assert.ok(Date.now() < deadline, "diagnostic fixture timed out");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
 }
 describe("production native limit observation", () => {
   for (const context of [
@@ -213,62 +204,6 @@ describe("production native limit observation", () => {
       await close(backend);
     }
   });
-  it("captures default raw native WebSocket failures while retaining the original handshake and message", async () => {
-    const records: LimitObservation[] = [],
-      logger: Logger = {
-        log() {},
-        recordLimit: (record) => {
-          records.push(record);
-        },
-      };
-    const backend = http.createServer(),
-      wss = new WebSocketServer({ server: backend, perMessageDeflate: false });
-    const message =
-      '{"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"private"}}';
-    wss.on("connection", (socket) => socket.send(message));
-    const upstream = await listen(backend);
-    const loaded = loadConfig({
-      env: {},
-      configPath: "/synthetic/config",
-      readFile: () =>
-        JSON.stringify({
-          codexIngress: {
-            enabled: true,
-            subscriptionBaseUrl: upstream,
-            apiBaseUrl: upstream,
-          },
-        }),
-    });
-    if (!loaded.ok) throw new Error(loaded.error.message);
-    const forward = createOpenaiPassthrough(
-      loaded.value.config.codexIngress,
-      logger,
-    );
-    const proxy = http.createServer();
-    proxy.on("upgrade", (req, socket, head) =>
-      forward.upgrade(req, socket, head, "subscription", "/responses"),
-    );
-    const base = await listen(proxy);
-    let client: WebSocket | undefined;
-    try {
-      client = new WebSocket(base.replace("http:", "ws:") + "/responses", {
-        perMessageDeflate: false,
-      });
-      const received = await once(client, "message");
-      assert.equal(received[0].toString(), message);
-      await until(() => records.length === 1);
-      assert.equal(records.length, 1);
-      assert.equal(records[0]!.context.product, "chatgpt-codex");
-      assert.ok(!JSON.stringify(records).includes("private"));
-    } finally {
-      client?.terminate();
-      forward.close();
-      for (const socket of wss.clients) socket.terminate();
-      wss.close();
-      await close(proxy);
-      await close(backend);
-    }
-  });
 });
 describe("explicit route observations and inspection", () => {
   it("automatically records a naturally arriving failure in the serve entrypoint", async (t) => {
@@ -325,7 +260,7 @@ describe("explicit route observations and inspection", () => {
           },
           routes: {
             work: {
-              clients: ["codex"],
+              clients: ["claude-code"],
               primary: { profile: "code", model: "gpt-6-sol", effort: "high" },
               fallbacks: [
                 { profile: "api", model: "gpt-6-sol", effort: "high" },
@@ -338,9 +273,11 @@ describe("explicit route observations and inspection", () => {
     if (!loaded.ok) throw new Error(loaded.error.message);
     return loaded.value.config;
   }
+  const body = { model: "work", messages: [{ role: "user", content: "synthetic" }] };
+
   it("records the original quota envelope before translation and preserves ordered fallback", async () => {
     const records: LimitObservation[] = [];
-    let calls = 0;
+    const accounts: (string | null)[] = [];
     const router = new SharedRouting(
       config(),
       {
@@ -350,8 +287,10 @@ describe("explicit route observations and inspection", () => {
         },
       },
       undefined,
-      async () => {
-        if (++calls === 1)
+      async (_url, init) => {
+        const account = new Headers(init?.headers).get("chatgpt-account-id");
+        accounts.push(account);
+        if (account === "synthetic-code")
           return new Response(
             JSON.stringify({
               error: {
@@ -367,17 +306,19 @@ describe("explicit route observations and inspection", () => {
         );
       });
     try {
-      const action = router.actions.create("codex", "thread");
+      const action = router.actions.create("claude-code", "thread");
       for await (const event of router.events(
-        { model: "work", input: "synthetic", stream: true },
-        "codex",
+        { ...body, stream: true },
+        "claude-code",
         "work",
         new AbortController().signal,
-        router.actions.context(action.id, "codex"),
+        router.actions.context(action.id, "claude-code"),
       ))
         void event;
-      assert.equal(calls, 2);
+      assert.deepEqual(accounts, ["synthetic-code", "synthetic-api"]);
       assert.equal(records.length, 1);
+      assert.equal(records[0]!.status, 429);
+      assert.equal(records[0]!.headers["retry-after"], "120");
       assert.equal(records[0]!.context.product, "chatgpt-codex");
       assert.equal(records[0]!.context.attempt, 0);
       assert.match(records[0]!.context.scopeHash!, /^[a-f0-9]{64}$/);
@@ -410,15 +351,15 @@ describe("explicit route observations and inspection", () => {
         );
       });
     try {
-      const action = router.actions.create("codex", "thread");
+      const action = router.actions.create("claude-code", "thread");
       await assert.rejects(
         async () => {
           for await (const event of router.events(
-            { model: "work", input: "synthetic" },
-            "codex",
+            body,
+            "claude-code",
             "work",
             new AbortController().signal,
-            router.actions.context(action.id, "codex"),
+            router.actions.context(action.id, "claude-code"),
           ))
             void event;
         },
@@ -457,8 +398,8 @@ describe("explicit route observations and inspection", () => {
       await assert.rejects(
         async () => {
           for await (const event of router.events(
-            { model: "work" },
-            "codex",
+            body,
+            "claude-code",
             "work",
             new AbortController().signal,
           ))
@@ -500,15 +441,15 @@ describe("explicit route observations and inspection", () => {
         undefined,
         async () => new Response(error, { status: 429 }));
       try {
-        const action = router.actions.create("codex", "thread");
+        const action = router.actions.create("claude-code", "thread");
         await assert.rejects(
           async () => {
             for await (const event of router.events(
-              { model: "work" },
-              "codex",
+              body,
+              "claude-code",
               "work",
               new AbortController().signal,
-              router.actions.context(action.id, "codex"),
+              router.actions.context(action.id, "claude-code"),
             ))
               void event;
           },

@@ -26,17 +26,17 @@ switch (scenario) {
     let advances = 0;
     const events = (async function* (): AsyncGenerator<ClientEvent> {
       advances++;
-      yield { protocol: "responses", payload: { type: "response.output_text.delta", delta: "synthetic" } };
+      yield { protocol: "messages", payload: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "synthetic" } } };
       advances++;
       controller.signal.throwIfAborted();
     })();
     const response = deliverResponse({
-      events, owner: "synthetic", protocol: "responses", commit() {}, async cancel() {},
+      events, owner: "synthetic", commit() {}, async cancel() {},
     }, {
-      protocol: "responses", responseId: "synthetic", model: "synthetic", streaming: true,
+      streaming: true,
       signal: controller.signal, checkDeadline() {}, onCommit() {}, onTerminal() {},
     });
-    assert.equal((await response.next()).value?.["type"], "response.output_text.delta");
+    assert.equal((await response.next()).value?.["type"], "content_block_delta");
     controller.abort(reason);
     await assert.rejects(response.next(), error => error === reason);
     await setImmediate();

@@ -11,15 +11,15 @@ import type { ClientEvent } from "../../src/routing/routing-types.js";
 
 function delivery(events: AsyncIterable<ClientEvent>, signal: AbortSignal, checkDeadline = () => {}) {
   return deliverResponse({
-    events, owner: "synthetic", protocol: "responses", commit() {}, async cancel() {},
+    events, owner: "synthetic", commit() {}, async cancel() {},
   }, {
-    protocol: "responses", responseId: "synthetic", model: "synthetic", streaming: true,
+    streaming: true,
     signal, checkDeadline, onCommit() {}, onTerminal() {},
   });
 }
 
 const delta: ClientEvent = {
-  protocol: "responses", payload: { type: "response.output_text.delta", delta: "synthetic" },
+  protocol: "messages", payload: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "synthetic" } },
 };
 
 describe("abortable cancellation", () => {

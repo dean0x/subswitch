@@ -32,7 +32,7 @@ const args = ["doctor", "--json"];
 const fixture = async (t: TestContext) => {
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
-  const base = await offlineDoctorConfig({ codexIngress: { enabled: true, claude: { enabled: true } } });
+  const base = await offlineDoctorConfig();
   const opts = { built: true, offlineDarwin: true, env: { SUBSWITCH_TEST_DOCTOR_JSON: "darwin", FORCE_COLOR: "1" } };
   const configure = (config: Record<string, unknown>) => writeFile(folders.configFile, JSON.stringify({ ...base, providers: {}, ...config }));
   return { folders, configure, opts };
@@ -105,7 +105,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   const credential = { access_token: fakeAccess, refresh_token: fakeRefresh, expires_at,
     expires_in: 3600, token_type: "Bearer", scope: "kimi-code" };
   await writeFile(path, JSON.stringify(credential), { mode: 0o600 });
-  await configure({ codexIngress: {} });
+  await configure({});
   const check = { built: true, recordFsUnder: home, env: { SUBSWITCH_TEST_DOCTOR_JSON: "linux" } };
   // Exclude access times. A read can change them without a write.
   const storeState = async () => Promise.all(["", ...(await readdir(home, { recursive: true })).sort()].map(async (entry) => {

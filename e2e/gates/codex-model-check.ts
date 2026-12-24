@@ -491,7 +491,7 @@ async function exercise(port: number, stage: StageIO, fixture: ReturnType<typeof
 
 const configFile = async (scratch: string, port: number, authFile: string, variant: StageVariant) => {
   const path = join(scratch, "relay.json");
-  await writeFile(path, JSON.stringify({ port, anthropic: { baseUrl: STUB_URL }, codexIngress: { enabled: false },
+  await writeFile(path, JSON.stringify({ port, anthropic: { baseUrl: STUB_URL },
     limits: { maxBufferedBodyBytes: MAX_REPLY_BYTES }, providers: { codex: { authFile,
       baseUrl: CODEX_RESPONSES_URL.slice(0, -"/responses".length), requestTimeoutMs: REQUEST_MS, streamIdleTimeoutMs: REQUEST_MS,
       ...(variant.variant === "raised" ? { userAgent: userAgent(variant) } : {}),
