@@ -17,25 +17,19 @@ import { ollamaModelNameKind } from "./ollama-models.js";
 import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
 import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
-import { CursorConversations } from "./cursor-conversations.js";
 import { isTrustedBinaryFile, type AppBundleTrustFs, type BinaryTrustFs } from "./binary-trust.js";
 import { selectCursorAuth } from "./cursor-auth.js";
-import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
-import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
+import { createCursorCliProvider, type CursorCliDeps, type CursorStartup } from "./cursor-cli-provider.js";
 import type { CursorHostDeps } from "./cursor-host.js";
 import type { CursorHostClock } from "./cursor-host-connection.js";
 import { cursorHostEnv, cursorHostHome, prepareCursorHostFolders, removeCursorHostStore } from "./cursor-host-folders.js";
-import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
-import type { CursorModelLookups } from "./cursor-models.js";
-import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
+import { cursorRestartSettings, type CursorRestartSettings } from "./cursor-profile.js";
 import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
 import {
   createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
 } from "./cursor-runner.js";
 import { locateCursorSdk } from "./cursor-sdk-loader.js";
 import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
-import { CursorUsageRecorder } from "./cursor-usage.js";
-import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
 import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec } from "./api-key-reader.js";
 import { storeKeychainKey, type KeychainWriteExec } from "./api-key-store.js";
@@ -75,7 +69,7 @@ import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
   authFallbackSourceAllowed, authFallbackSourceErrors, credentialKeyProvider, directRequestable, parseCredentialUrl,
   routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
-  type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
+  type Config, type CredentialKindTable, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -105,7 +99,7 @@ import {
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import type { HandOff, ProviderHandler } from "./provider-handler.js";
-import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
+import { createProviderLifecycle, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { scheduleRoutingTimer, systemClock, type RoutingClock } from "./routing/clock.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
@@ -205,13 +199,7 @@ export interface ProviderDepsById {
   readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
-  readonly cursor: {
-    readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>>;
-    readonly prepareWorkspaces?: typeof prepareCursorWorkspaces;
-    readonly now?: () => number;
-    readonly onStart?: (port: number) => void;
-    readonly onClose?: () => void;
-  };
+  readonly cursor: CursorCliDeps;
   readonly zai: ApiKeyLegDeps;
   readonly agy: {
     readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
@@ -580,123 +568,6 @@ export const liveCursorHostDeps = ({
   },
 });
 
-interface CursorStartup {
-  readonly stateDir: string;
-  readonly runnerFor: (folders: CursorFolders) => CursorRunner;
-  readonly entryPath?: string;
-  readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
-}
-
-type CursorCore = ReturnType<typeof createCursorLegCore>;
-type CursorReady = Result<CursorCore, CursorErrorCode>;
-
-interface CursorViewState {
-  readonly startup: () => Promise<CursorReady> | undefined;
-  readonly isClosing: () => boolean;
-  readonly close: () => Promise<void>;
-}
-
-export const createCursorHandlerView = (state: CursorViewState, limits: CursorLegLimits,
-  logger: Pick<Logger, "log">, modelLookups?: CursorModelLookups): ProviderHandler => {
-  const canReply = (res: ServerResponse): boolean => {
-    if (res.destroyed || res.writableEnded) return false;
-    if (!state.isClosing()) return true;
-    replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
-    return false;
-  };
-  return {
-    async handleMessages(_req, res, _raw, parsed, model, options) {
-      if (!canReply(res)) return;
-      const request = prepareCursorRequest(parsed, model, limits, modelLookups);
-      if (!request.ok) { replyCursorFailure(res, logger, request.error); return; }
-
-      let onClose = (): void => {};
-      const disconnected = new Promise<null>((resolve) => {
-        onClose = () => resolve(null);
-        res.once("close", onClose);
-      });
-      const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
-      if (ready === null || !canReply(res)) return;
-      if (!ready?.ok) { replyCursorFailure(res, logger, cursorStartupReply(ready?.error ?? "state_folder")); return; }
-      return ready.value.handlePrepared(res, request.value, options);
-    },
-    handleCountTokens(_req, res, raw) {
-      if (canReply(res)) respondJson(res, 200, JSON.stringify(countCursorTokens(raw)));
-    },
-    close: state.close,
-  };
-};
-
-const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
-  logger: Logger, deps?: ProviderDepsById["cursor"]) => {
-  let restartOnly: CursorRestartSettings | undefined;
-  let stopPreparing: ((code: "startup_timeout" | "relay_shutting_down") => void) | undefined;
-  let startup: Promise<CursorReady> | undefined;
-  let retryAt: number | undefined;
-  let closing: Promise<void> | undefined;
-  let registry: CursorRegistry | undefined;
-  const now = deps?.now ?? systemClock.monotonic;
-  const prepare = async (port: number, settings: CursorRestartSettings, signal: AbortSignal): Promise<CursorReady> => {
-    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(settings.binaryPath, process.env, homedir()));
-    if (!inputs.ok) return inputs;
-    if (signal.aborted) return err("startup_timeout");
-    const { stateDir, runnerFor, entryPath, probe } = inputs.value;
-    const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
-      ...(entryPath === undefined ? {} : { entryPath }),
-      onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
-      sweep,
-    });
-    if (!workspaces.ok) return workspaces;
-    if (signal.aborted) return err("startup_timeout");
-    const usage = new CursorUsageRecorder(stateDir, port, logger);
-    const conversations = new CursorConversations({ maxConversations: settings.maxConversations,
-      conversationIdleMs: settings.conversationIdleMs, now, onEvict: workspaces.value.remove });
-    const nextRegistry = new CursorRegistry({ maxConcurrentRuns: settings.maxConcurrentRuns,
-      removeWorkspace: workspaces.value.remove, conversations, usage });
-    const runner = registeredRunner(runnerFor(workspaces.value.folders), nextRegistry);
-    const core = createCursorLegCore({ provider: settings, runner, registry: nextRegistry, workspaces: workspaces.value, conversations,
-      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe });
-    registry = nextRegistry;
-    return ok(core);
-  };
-  const startCursor = (settings: CursorProviderConfig): Promise<CursorReady> | undefined => {
-    if (closing !== undefined || stopPreparing !== undefined ||
-        (startup !== undefined && (retryAt === undefined || now() < retryAt))) return startup;
-    const port = ownedPort();
-    if (port === undefined) return;
-    deps?.onStart?.(port);
-    restartOnly ??= cursorRestartSettings(settings);
-    retryAt = undefined;
-    const abort = new AbortController();
-    let stop = (_code: "startup_timeout" | "relay_shutting_down"): void => {};
-    const stopped = new Promise<CursorReady>((resolve) => {
-      stop = (code) => { abort.abort(); resolve(err(code)); };
-    });
-    stopPreparing = stop;
-    const timer = setTimeout(() => stop("startup_timeout"), restartOnly.requestTimeoutMs).unref();
-    // A deadline ends the reply wait. The workspace sweep can still have work to do.
-    const prepared = prepare(port, restartOnly, abort.signal)
-      .catch((): CursorReady => err("state_folder"))
-      .finally(() => { stopPreparing = undefined; });
-    startup = Promise.race([prepared, stopped]).then((ready) => {
-      if (!ready.ok && isRetryableCursorStart(ready.error) && closing === undefined) retryAt = now() + CURSOR_START_RETRY_DELAY_MS;
-      return ready;
-    }).finally(() => clearTimeout(timer));
-    return startup;
-  };
-  const close = (): Promise<void> => {
-    deps?.onClose?.();
-    closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve();
-    stopPreparing?.("relay_shutting_down");
-    return closing;
-  };
-  const viewFor = (settings: CursorProviderConfig, limits: CursorLegLimits): ProviderHandler => createCursorHandlerView({
-    startup: () => startCursor(settings),
-    isClosing: () => closing !== undefined, close,
-  }, limits, logger);
-  return { get restartOnly() { return restartOnly; }, close, viewFor };
-};
-
 const acpSweepProcesses = { groupId: readRelayGroupId, startTime: readAcpProcessStartTime, signalGroup: signalAcpGroup };
 
 const prepareAcpState = async <Workspaces, Fault>(prepare: (stateDir: string) => Promise<Result<Workspaces, Fault>>,
@@ -936,7 +807,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof bindAgyProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorCliProvider>, ReturnType<typeof bindAgyProvider>>>;
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
@@ -1120,14 +991,6 @@ function restartSettings({ configVersion, accessProfiles, routes, logLevel, anth
   };
 }
 
-function cursorRestartSettings(cursor: CursorProviderConfig) {
-  const { binaryPath, requestTimeoutMs, streamIdleTimeoutMs, maxConversationTokens, toolCallWindowMs,
-    maxConversations, conversationIdleMs, maxConcurrentRuns } = cursor;
-  return { ...(binaryPath === undefined ? {} : { binaryPath }), requestTimeoutMs, streamIdleTimeoutMs,
-    maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
-}
-
-type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
 type AgyRestartSettings = Omit<Config["providers"]["agy"], "optedIn" | "enabled">;
 
 function agyRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings }: Config["providers"]["agy"]): AgyRestartSettings {
@@ -1204,7 +1067,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!ollamaRuntime.ok) return err("Invalid Ollama address");
   const agyMcp = createAgyMcp();
   const lifecycle = createProviderLifecycle(
-    (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
+    (ownedPort, sweep) => createCursorCliProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor
+      ?? { prepare: (_port, binaryPath) => resolveLiveCursor(binaryPath, process.env, homedir()) }),
     (ownedPort, sweep) => bindAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
     ollamaRuntime.value,
   );

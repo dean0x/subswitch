@@ -8,7 +8,8 @@ import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
 import { cursorModelLookups } from "../../src/cursor-models.js";
 import { err, ok } from "../../src/result.js";
-import { createCursorHandlerView, createProxyServer, listenServer } from "../../src/server.js";
+import { createCursorHandlerView } from "../../src/cursor-cli-provider.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "./agy-fake-acp.js";
 import { buildTestDeps } from "./server-deps.js";
 

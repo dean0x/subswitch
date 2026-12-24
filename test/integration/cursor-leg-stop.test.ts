@@ -4,11 +4,11 @@ import { Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { loadConfig } from "../../src/config.js";
-import { createCursorLegCore } from "../../src/cursor-leg.js";
+import { createCursorLegCore } from "../../src/cursor-cli-leg.js";
 import { CursorRegistry, registeredRunner } from "../../src/cursor-registry.js";
 import type { CursorProcess, WorkspaceDir } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
-import { createCursorHandlerView } from "../../src/server.js";
+import { createCursorHandlerView } from "../../src/cursor-cli-provider.js";
 import { signedInProcess } from "../helpers/cursor-fake-agent.js";
 
 const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));

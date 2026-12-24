@@ -12,7 +12,7 @@ import { cursorModelLookups } from "../../src/cursor-models.js";
 import { buildRoutingTable, MODEL_REGISTRY, resolveModel } from "../../src/models.js";
 import type { LegOutcome, ProviderMessageOptions } from "../../src/provider-handler.js";
 import { err, ok } from "../../src/result.js";
-import { createCursorHandlerView } from "../../src/server.js";
+import { createCursorHandlerView } from "../../src/cursor-cli-provider.js";
 import { assistant, CHAT_ID, init, mcp, result, thinking, tool } from "../fixtures/cursor-events.js";
 import { errorBody, fixture, issue, messageOf, request, runFailed, runFailedText, signInStderr, success, system, textBlock,
   tools, user } from "../helpers/cursor-leg-fixture.js";
