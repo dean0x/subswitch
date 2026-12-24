@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { it } from "node:test";
+import type { CursorHostDeps } from "../../src/cursor-host.js";
 import type { CursorHostRun } from "../../src/cursor-host-run.js";
 import { err, ok } from "../../src/result.js";
 import { codeOf, COUNTS, createFakeHost, FIXTURE_KEY, settle } from "../helpers/cursor-fake-host.js";
@@ -92,6 +93,16 @@ it("gives the sign-in state and the model list, and signs in with no key", async
   await settle();
   signedIn.child().reply(signedIn.child().last("model_list"), { kind: "operation_fault", code: "network_error" });
   assert.equal(codeOf(await refused), "network_error");
+});
+
+it("starts a host for a login with no key and no old sign-in, so that a bad one does not stop the login", async () => {
+  const signIns: readonly ReturnType<CursorHostDeps["auth"]>[] =
+    [ok({ source: "stored" }), ok({ source: "env", key: FIXTURE_KEY }), err("key_refused"), err("auth_file_unavailable")];
+  for (const auth of signIns) {
+    const fake = createFakeHost({ auth: () => auth });
+    assert.deepEqual(await fake.host.login(() => {}), ok("success"));
+    assert.deepEqual(fake.child().last("hello").auth, { source: "none" });
+  }
 });
 
 it("gives the events of a run in order, then its end, and frees the chat only then", async () => {
@@ -447,6 +458,24 @@ it("stops the host in order, gives the last counts and refuses each later reques
   await settle();
   assert.deepEqual([stopped, fake.pending(), fake.released, fake.children.length], [["stopped"], 0, ["/fixture/store/1"], 1]);
   assert.deepEqual([codeOf(await fake.host.create(CHAT)), fake.places(), cancelled], ["relay_shutting_down", 1, ["stopped"]]);
+});
+
+it("stops only after the process of a lost host is gone, but not later than the stop limit", async () => {
+  for (const exits of [true, false]) {
+    const fake = createFakeHost();
+    await fake.chat();
+    // The process stays for some time after the kill signal.
+    fake.child().process.kill = () => true;
+    fake.child().hangUp();
+    await settle();
+    const stopped = track(fake.host.stop(), () => "stopped");
+    await settle();
+    assert.deepEqual([stopped, fake.released], [[], []]);
+    if (exits) fake.child().close();
+    else await fake.advance(2_750);
+    await settle();
+    assert.deepEqual([stopped, fake.released, fake.pending()], [["stopped"], exits ? ["/fixture/store/1"] : [], 0]);
+  }
 });
 
 it("kills a host that does not stop in time, before the 3 s of the relay pass", async () => {

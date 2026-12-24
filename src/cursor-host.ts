@@ -28,6 +28,7 @@ export interface CursorHost {
   close(chat: number): Promise<void>;
   signInState(): Answer<CursorSignInState>;
   modelList(): Answer<CursorModelList>;
+  /** Sign in without the present key or sign-in, because a bad one must not stop the new one. */
   login(showUrl: (url: string) => void): Answer<CursorLoginStatus>;
   /** Stop the host, and refuse each later request. */
   stop(): Promise<void>;
@@ -56,11 +57,13 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
   let generation = 0;
   let lastChat = 0;
   let connection: CursorConnection | undefined;
+  /** The last host, also after its end, because its process and its store can still be there. */
+  let last: CursorConnection | undefined;
   let starting: Answer<CursorConnection> | undefined;
   let refused: { readonly fault: CursorHostFault; readonly until: number } | undefined;
   let stopping: Promise<void> | undefined;
 
-  const launch = async (): Answer<CursorConnection> => {
+  const launch = async (auth: CursorHello["auth"]): Answer<CursorConnection> => {
     const place = await deps.prepare();
     if (!place.ok) return place;
     const { folders, roots } = place.value;
@@ -69,7 +72,6 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
       release();
       return shuttingDown;
     }
-    const auth = deps.auth();
     let child: CursorHostProcess;
     try { child = deps.spawn(folders); } catch {
       release();
@@ -79,33 +81,32 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
       child, clock, generation: ++generation, currentGeneration: () => generation, onExit: release,
       onEnd: () => { connection = undefined; },
     });
-    connection = opened;
-    // A login works with no key. The other callers check the sign-in before the start.
-    const started = await opened.start({ roots, store: folders.store, auth: auth.ok ? auth.value : { source: "none" } });
+    connection = last = opened;
+    const started = await opened.start({ roots, store: folders.store, auth });
     return started.ok ? ok(opened) : started;
   };
 
   /** Requests at the same time share one start. A start fault is the answer to each request until the retry time. */
-  const connect = async (): Answer<CursorConnection> => {
+  const connect = async (auth: CursorHello["auth"]): Answer<CursorConnection> => {
     if (stopping !== undefined) return shuttingDown;
     if (starting !== undefined) return starting;
     if (connection !== undefined) return ok(connection);
     if (refused !== undefined && clock.now() < refused.until) return err(refused.fault);
-    starting = launch().then((started) => {
+    starting = launch(auth).then((started) => {
       starting = undefined;
       if (!started.ok) refused = { fault: started.error, until: clock.now() + CURSOR_START_RETRY_DELAY_MS };
       return started;
     });
     return starting;
   };
-  const withHost = async <T>(use: (host: CursorConnection) => Answer<T>): Answer<T> => {
-    const host = await connect();
+  const withHost = async <T>(auth: CursorHello["auth"], use: (host: CursorConnection) => Answer<T>): Answer<T> => {
+    const host = await connect(auth);
     return host.ok ? use(host.value) : host;
   };
   /** Check the sign-in for each request. With no key, no host starts. */
   const withSignIn = async <T>(use: (host: CursorConnection) => Answer<T>): Answer<T> => {
     const auth = deps.auth();
-    return auth.ok ? withHost(use) : auth;
+    return auth.ok ? withHost(auth.value, use) : auth;
   };
 
   return {
@@ -118,9 +119,9 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
     async signInState() {
       const auth = deps.auth();
       if (!auth.ok) return auth.error === "signed_out" ? ok({ source: "signed_out" }) : auth;
-      return withHost((host) => host.signInState());
+      return withHost(auth.value, (host) => host.signInState());
     },
-    login: (showUrl) => withHost((host) => host.login(showUrl)),
-    stop: () => stopping ??= connection?.stop() ?? Promise.resolve(),
+    login: (showUrl) => withHost({ source: "none" }, (host) => host.login(showUrl)),
+    stop: () => stopping ??= last?.stop() ?? Promise.resolve(),
   };
 };
