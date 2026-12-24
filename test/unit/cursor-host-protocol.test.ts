@@ -158,6 +158,9 @@ it("bounds arrays of tool definitions and account models", () => {
   const create = { ...header, kind: "create", chat: 1, model };
   assert.ok(cursorParentToHost.decode(bytes({ ...create, tools: Array(256).fill(tool) })).ok);
   assertRefused(cursorParentToHost.decode(bytes({ ...create, tools: Array(257).fill(tool) })), "invalid_message");
+  const described = (description: string) => bytes({ ...create, tools: [{ ...tool, description }] });
+  assert.ok(cursorParentToHost.decode(described("é".repeat(32 * 1024))).ok);
+  assertRefused(cursorParentToHost.decode(described("é".repeat(32 * 1024) + "a")), "invalid_message");
   const item = { id: "m", name: "M" };
   const list = { ...header, kind: "model_list" };
   assert.ok(cursorHostToParent.decode(bytes({ ...list, models: Array(512).fill(item) })).ok);
