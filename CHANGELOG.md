@@ -41,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   An old config still loads. In `codexIngress`, `claude.aliases` still works for routes with a Claude target.
   The repair reads `subscriptionBaseUrl`, `apiBaseUrl` and `allowInsecureBaseUrl` to put an earlier address back. All other `codexIngress` settings have no effect: `enabled`, `connectTimeoutMs`, `maxUpstreamSockets` and the other `claude` settings.
   To go back to 0.15.1, run `subswitch init --client codex` again there.
+- **BREAKING:** The model names `cursor:claude-opus-5-xhigh` and `cursor:claude-opus-5-max`. The SDK has no such form of the model without thinking.
+  Use `cursor:claude-opus-5-thinking-xhigh` or `cursor:claude-opus-5-thinking-max`. The efforts `xhigh` and `max` of `cursor:claude-opus-5` now select these two.
 - The Gemini sign-in route and the Gemini live check.
 - Requests for `gemini:` names, registered bare Gemini IDs, `hydrogen`, `neon` or `carbon` get a fixed removal reply.
 
