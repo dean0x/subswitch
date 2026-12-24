@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { it } from "node:test";
+import { z } from "zod";
 import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
+import { claudeModel, claudeResolver } from "../../src/claude-models.js";
 import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
 import { FileConfigSchema } from "../../src/config.js";
 
@@ -277,4 +279,38 @@ it("states when Cursor needs a fresh chat and which CLI can stop the relay", () 
     "A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it.",
     "Use the 0.15.0 CLI to stop that relay.",
   ]);
+});
+
+const redirectBlock = z.looseObject({
+  modelRedirects: z.union([
+    z.array(z.looseObject({ source: z.string(), claudeModel: z.string().nullable() })),
+    z.record(z.string(), z.looseObject({ claudeModel: z.string().optional() })),
+  ]).default({}),
+  authFallbacks: z.record(z.string(), z.looseObject({ claudeModel: z.string() })).default({}),
+});
+/** Each Claude name in the rules of one JSON example: reserved sources and `claudeModel` values. */
+const ruleClaudeNames = (json: string): readonly string[] => {
+  const { modelRedirects, authFallbacks } = redirectBlock.parse(JSON.parse(json));
+  const redirects = Array.isArray(modelRedirects)
+    ? modelRedirects.map(({ source, claudeModel }) => [source, claudeModel] as const)
+    : Object.entries(modelRedirects).map(([source, { claudeModel }]) => [source, claudeModel] as const);
+  return [
+    ...redirects.flatMap(([source, model]) => [...(source.startsWith("claude-") ? [source] : []), ...(model ? [model] : [])]),
+    ...Object.values(authFallbacks).map(({ claudeModel }) => claudeModel),
+  ];
+};
+
+it("uses the newest catalog model of a family in each example rule", () => {
+  const blocks = [...readme.matchAll(/^( *)```json\n([\s\S]*?)^\1```/gm)].map(match => match[2] ?? "")
+    .filter(block => /"(?:modelRedirects|authFallbacks)"/.test(block));
+  const example = readFileSync(new URL("../../subswitch.config.example.json", import.meta.url), "utf8");
+  const names = [...blocks, example].map(ruleClaudeNames);
+  assert.ok(blocks.length >= 5, `README: found ${blocks.length} rule examples`);
+  const resolve = claudeResolver({});
+  for (const name of names.flat()) {
+    const id = resolve(name);
+    const model = id === undefined ? undefined : claudeModel(id);
+    assert.ok(model, `${name} is not in the Claude catalog`);
+    assert.equal(id, resolve(model.family), `${name} is not the newest ${model.family} model`);
+  }
 });

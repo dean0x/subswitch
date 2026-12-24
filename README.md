@@ -67,12 +67,12 @@ To keep pictures from these providers, turn the rule off. See [Pictures on the C
 
 1. Add a rule to your [user config](#configuration) or to a file selected with `SUBSWITCH_CONFIG`.
    A project config cannot set `modelRedirects`, even to an empty object.
-   This example sends requests for `claude-opus-5-5` to the Codex backend:
+   This example sends requests for `claude-opus-5-6` to the Codex backend:
 
    ```json
    {
      "modelRedirects": {
-       "claude-opus-5-5": { "target": "codex:gpt-6.2-sol" }
+       "claude-opus-5-6": { "target": "codex:gpt-6.2-sol" }
      }
    }
    ```
@@ -90,7 +90,8 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
 
 ### Rule and request behavior
 
-- Use the exact source name that Claude Code sends. A rule for `opus` does not match `claude-opus-5-5`.
+- Use the exact source name that Claude Code sends. A rule for `opus` does not match `claude-opus-5-6`.
+  A rule does not follow a model family or a pattern. When Claude Code changes to a new model, add a rule with the exact new name.
   A `target` rule requires a reserved Claude name. A `primary` rule can also use a [named source](#use-a-named-source-for-a-subagent).
   A source cannot also be a `routes` key.
 - Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
@@ -124,7 +125,7 @@ Use the same config and reload steps as for a `target` rule.
 ```json
 {
   "modelRedirects": {
-    "claude-opus-5-5": {
+    "claude-opus-5-6": {
       "primary": "anthropic",
       "fallbacks": [
         { "target": "codex:gpt-6.2-sol" },
@@ -225,7 +226,7 @@ The relay logs kept the named source. The limit hop, pin and return to Anthropic
   "modelRedirects": {
     "review-with-fallback": {
       "primary": "anthropic",
-      "claudeModel": "claude-opus-5-5",
+      "claudeModel": "claude-opus-5-6",
       "fallbacks": [{ "target": "codex:gpt-6.2-sol" }]
     }
   }
@@ -2113,7 +2114,7 @@ subswitch models --json | jq .models[].id
   ],
   "modelRedirects": [
     {
-      "source": "claude-opus-5-5",
+      "source": "claude-opus-5-6",
       "kind": "primary",
       "claudeModel": null,
       "enabled": true,

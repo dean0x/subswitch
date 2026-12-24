@@ -31,6 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
   The route accepts the system messages and the tools on demand that Claude Code 2.1.355 sends.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
+- Add Claude Opus 5.6 and Claude Sonnet 5.6 to the Claude model list. The README examples use these names.
+  A `modelRedirects` rule matches one exact name. If you have a rule for `claude-opus-5-5`, add a rule for `claude-opus-5-6` too.
+  In `authFallbacks`, the families `opus` and `sonnet` now select these models. To keep an older model, use its exact ID.
 
 ### Removed
 
