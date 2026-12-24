@@ -496,6 +496,24 @@ it("doctor --json and models --json start no host and load no SDK, also with a s
   assert.deepEqual([hosts(), cursor.calls()], [0, []]);
 });
 
+it("a command leaves the host and the store of another command alone", async (t) => {
+  install.configure({ stored: privateSignIn(), loginUrl, loginWaits: true, models: listed("grok-4.7") });
+  const { folders, cursor, signIn, run, checkGone } = await commandHome(t, {});
+  await signIn();
+  const login = startCommand(t, folders, LOGIN, installedCommand(install));
+  await login.waitFor("Press Ctrl+C to stop.");
+  const stores = cursor.stores();
+  assert.equal(stores.length, 1);
+  for (const command of ["doctor", "models"]) {
+    await run([command]);
+    assert.deepEqual(cursor.stores(), stores);
+  }
+  assert.equal(login.child.exitCode, null);
+  login.child.kill("SIGINT");
+  assert.deepEqual(await login.end(), [130, null]);
+  checkGone();
+});
+
 for (const command of ["doctor", "models"]) {
   it(`${command} stops its host after Ctrl+C, SIGTERM and a closed terminal`, async (t) => {
     install.configure({ slowImport: true });
