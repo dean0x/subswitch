@@ -171,11 +171,11 @@ export const guardHost = ({ inner, scenario, budget, words, onFirstSend, onStop 
       over = true;
       running.delete(chat);
       if (last.kind === "run_fault") stop(last.code);
-      else if (last.outcome === "completed") {
+      else {
         const count = modelCalls - before;
         if (count > reserved) stop("model_call_cap");
-        // A run with no count gives nothing back.
-        else if (count > 0) budget.release(reserved - count);
+        // A cancelled run or a run with no count gives nothing back.
+        else if (last.outcome === "completed" && count > 0) budget.release(reserved - count);
         if (last.counts !== undefined) totals.push(last.counts);
       }
       return last;
@@ -229,7 +229,7 @@ export const guardHost = ({ inner, scenario, budget, words, onFirstSend, onStop 
   return {
     host,
     facts: () => ({ stopped: stopped ?? null, sends, modelCalls, tokens, toolsUsed: [...used].sort(), laterText }),
-    /** The final counts of each run with a normal end. */
+    /** The exact final counts the host gave, including counts of a cancelled run. */
     totals: (): readonly TokenCounts[] => totals,
   };
 };

@@ -214,11 +214,11 @@ async function checkUsage(stateDir: string, port: number, id: ScenarioId, totals
     const row = cursorUsageRecordSchema.safeParse(objectFromJson(line));
     if (!row.success || row.data.model !== LIVE_USAGE_MODEL) return 0;
     // The relay can end the held search run when the client's tool list grows.
-    if (id === "L2" && !searchStopped && row.data.outcome === "stopped" && row.data.source === "estimate") {
+    if (id === "L2" && !searchStopped && row.data.outcome === "stopped") {
       searchStopped = true;
-      continue;
-    }
-    if (row.data.source !== "result" || row.data.outcome !== "end_turn") return 0;
+      if (row.data.source === "estimate") continue;
+    } else if (row.data.outcome !== "end_turn") return 0;
+    if (row.data.source !== "result") return 0;
     const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = row.data;
     actual.push(tokensOf({ input: inputTokens + cacheReadTokens + cacheWriteTokens, output: outputTokens,
       cacheRead: cacheReadTokens, cacheWrite: cacheWriteTokens }));
