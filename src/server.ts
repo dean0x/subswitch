@@ -1084,6 +1084,11 @@ function restartRequired(start: Config, candidate: Config, previousFile: Config,
       !isDeepStrictEqual(agyRestartSettings(candidate.providers.agy), started.agy));
 }
 
+/** Use the config of the file: the effective config does not have this key after the first start. The line names the key, not its value. */
+const warnIgnoredBinaryPath = ({ providers: { cursor } }: Config, logger: Logger): void => {
+  if (cursor.binaryPath !== undefined) logger.log("warn", "cursor_binary_path_ignored", { path: "providers.cursor.binaryPath" });
+};
+
 /** Vet config before the server wires its production dependencies. */
 export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(config.logLevel),
   routingOptions: RoutingOptions = {},
@@ -1151,6 +1156,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     // Report host warnings for the settings that take effect, not for the file candidate.
     vetCredentialHosts(effective, logger, vetOptions(effective));
     if (restartRequired(startFile, raw, previousFile.config, started)) logger.log("info", "config_restart_required");
+    warnIgnoredBinaryPath(raw, logger);
     // The reload gate publishes this snapshot in the same synchronous call.
     pins.publishBindings(snapshot.value.modelRedirects);
     return snapshot;
@@ -1161,6 +1167,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     initialSnapshot,
     buildReloadSnapshot: reloadBuilder(config),
     watchConfig(prepared, clock = systemClock) {
+      warnIgnoredBinaryPath(prepared.initial.config, logger);
       // Compare the files, not the verbosity flag that sets the logger level.
       const check = prepared.watch({ initialSnapshot, build: reloadBuilder(prepared.initial.config), clock, logger });
       let current = initialSnapshot;

@@ -103,6 +103,10 @@ export function retiredConfigNotices(result: LoadConfigResult): string[] {
   return [...codexConfigNotices(result), ...retiredRouteNotices(result)];
 }
 
+/** Doctor text for a key that still loads and has no effect on the route. It never shows the path. */
+export const cursorBinaryPathNotice = ({ providers: { cursor } }: Config): string | undefined =>
+  cursor.binaryPath === undefined ? undefined : "The Cursor route does not use providers.cursor.binaryPath. You can remove this key.";
+
 type RedirectEntry = ReturnType<typeof redirectSummary>[number] | RedirectTable["rules"][number];
 
 const formatPrimary = (source: string, count: number, enabled: boolean): string =>

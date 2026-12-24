@@ -31,6 +31,7 @@ function fixture(initial: object = {}, portOverride?: number, options?: Paramete
 }
 
 const restart = "level=info event=config_restart_required";
+const ignoredPath = "level=warn event=cursor_binary_path_ignored path=providers.cursor.binaryPath";
 const routePolicy = { clients: ["claude-code"], primary: { profile: "fixture", model: "gpt-6.2-sol", effort: "high" } };
 const profile = { provider: "codex", product: "chatgpt-codex", billing: "subscription", account: "fixture",
   credential: { kind: "native-oauth", authFile: "/synthetic/auth.json" } };
@@ -176,7 +177,7 @@ it("keeps the restart settings after the first Cursor start attempt", async t =>
   const beforeStart = reload(changed);
   assert.equal(beforeStart.ok, true);
   assert.deepEqual(beforeStart.value.config.providers.cursor, parsed(changed).config.providers.cursor);
-  assert.deepEqual(lines, []);
+  assert.deepEqual(lines.splice(0), [ignoredPath]);
 
   const req = new IncomingMessage(new Socket());
   const res = new ServerResponse(req);
@@ -204,8 +205,8 @@ it("keeps the restart settings after the first Cursor start attempt", async t =>
   });
   assert.notEqual(on.value.providers.cursor, deps.providers.cursor);
   assert.equal(on.value.providers.cursor.close, deps.providers.cursor.close);
-  assert.deepEqual(lines, [startup, restart, restart]);
+  assert.deepEqual(lines, [startup, restart, restart, ignoredPath]);
   const unchanged = reload({ providers: { cursor: { allowPaidModels: true, maxConcurrentRuns: 1 } } });
   assert.equal(unchanged.ok, true);
-  assert.deepEqual(lines, [startup, restart, restart]);
+  assert.deepEqual(lines, [startup, restart, restart, ignoredPath]);
 });

@@ -53,7 +53,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 
   modelsLegacy: `{
   "providers": [
-    {"id":"cursor","displayName":"Cursor CLI","routing":"registry"},
+    {"id":"cursor","displayName":"Grok Build SDK","routing":"registry"},
     {"id":"agy","displayName":"agy","routing":"registry","state":"on","modelCount":12}
   ],
   "models": [

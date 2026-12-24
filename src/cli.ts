@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
+import { cursorBinaryPathNotice, displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
 import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
@@ -690,6 +690,8 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
     result.configuredProviders,
   );
   for (const notice of retiredConfigNotices(result)) out(`  ${notice}`);
+  const binaryPathNotice = cursorBinaryPathNotice(result.config);
+  if (binaryPathNotice !== undefined) out(`  ${binaryPathNotice}`);
   const state = await readDoctorState(codexRepairInput(result.config.port)).catch(() => undefined);
   if (state === undefined) return;
   const write = (text: string) => out(redactCredentials(`  Codex configuration: ${text}`));

@@ -134,7 +134,8 @@ async function watched(t: TestContext, source: ConfigReloadSource, options: NonN
     reload: { source, clock: { monotonic: () => now }, ...(onSnapshot === undefined ? {} : { onSnapshot }) } });
   cleanUp(t, relay.close);
   return { ...relay, nextGate: () => { now += 1000; }, ready: () => readHealth(relay.url),
-    events: () => logs.filter(line => /event=config_(?:reload|restart)/.test(line)) };
+    events: () => logs.filter(line => /event=config_(?:reload|restart)/.test(line)),
+    pathWarnings: () => logs.filter(line => /binary_?path|\/fixture\/cursor/i.test(line)) };
 }
 
 const reloaded = "level=info event=config_reloaded";
@@ -821,13 +822,30 @@ test("reloads Cursor aliases, but keeps the first Cursor restart settings (TP-47
   assert.deepEqual(relay.models(), ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"].map(cursorModelLookups.selection));
 });
 
-test("reports a restart when a return to auto mode keeps the first Cursor binary path", async t => {
+test("an ignored Cursor binary path gives one warning for each accepted load, no restart notice and no new host (TP-3)", async t => {
+  const warning = "level=warn event=cursor_binary_path_ignored path=providers.cursor.binaryPath";
   const relay = await cursorRig(t, { binaryPath: "/fixture/cursor-agent" });
+  assert.deepEqual(relay.pathWarnings(), [warning]);
   await expectCursorText(await relay.send(), "Full fixture reply.");
+  // The file gate reads no file here, so there is no load.
+  await relay.ready();
+  assert.deepEqual(relay.pathWarnings(), [warning]);
+
+  await relay.apply({ binaryPath: "/fixture/cursor-agent-2" });
+  await expectCursorText(await relay.send(), "Full fixture reply.");
+  assert.deepEqual([relay.pathWarnings(), relay.events()], [[warning, warning], [reloaded]]);
+
+  await relay.apply({ binaryPath: "/fixture/cursor-agent-3", maxConcurrentRuns: -1 });
+  assert.deepEqual([relay.pathWarnings(), relay.events()], [[warning, warning], [reloaded, rejected("schema")]]);
+
+  await relay.apply({ enabled: false, binaryPath: "/fixture/cursor-agent-3" });
+  assert.deepEqual([relay.pathWarnings().length, relay.events().at(-1)], [3, reloaded]);
+
   await relay.apply();
-  assert.deepEqual(relay.events(), [restart, reloaded]);
   await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.deepEqual([relay.calls.clients.length, relay.calls.starts], [1, 1]);
+  assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded, reloaded]);
+  assert.deepEqual(relay.pathWarnings(), [warning, warning, warning]);
+  assert.deepEqual([relay.calls.clients.length, relay.calls.starts, relay.fake.children.length], [1, 1, 1]);
 });
 
 const cursorLimits = { allowPaidModels: false, maxConcurrentRuns: 1 };

@@ -112,6 +112,43 @@ it("serve waits for a valid Cursor turn before the folder setup and the host sta
   }
 });
 
+const pathNotice = "  The Cursor route does not use providers.cursor.binaryPath. You can remove this key.";
+const noticesIn = (output: string): readonly string[] => output.split("\n").filter((line) => /binaryPath/.test(line));
+
+it("doctor gives one fixed notice for binaryPath, also in a block that is off, and keeps its exit code (TP-3)", async (t) => {
+  const { folders, binaryPath, state } = await setup(t);
+  const opts = options(folders.home, state);
+  const doctor = async (cursor: Record<string, unknown>, ...flags: readonly string[]) => {
+    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
+    return runCliChild(folders, ["doctor", ...flags], opts);
+  };
+  const off = await doctor({ enabled: false });
+  const offWithPath = await doctor({ enabled: false, binaryPath });
+  const on = await doctor({ binaryPath });
+  assert.deepEqual([off, offWithPath, on].map(({ stdout }) => noticesIn(stdout)), [[], [pathNotice], [pathNotice]]);
+  assert.equal(offWithPath.code, off.code);
+  assert.ok(!offWithPath.stdout.includes(binaryPath));
+
+  const json = await doctor({ enabled: false }, "--json");
+  const jsonWithPath = await doctor({ enabled: false, binaryPath }, "--json");
+  assert.equal(jsonWithPath.code, json.code);
+  assert.deepEqual(noticesIn(jsonWithPath.stdout + jsonWithPath.stderr), []);
+});
+
+for (const enabled of [true, false]) {
+  it(`serve gives one fixed warning at its start for binaryPath in a block with enabled ${enabled} (TP-3)`, async (t) => {
+    const relay = await startRelayChild({
+      config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: { cursor: { enabled, binaryPath: "/fixture/private/agent" } } },
+      env: { NO_COLOR: "1", PATH: "", SUBSWITCH_LIMIT_RECORDING: "0" }, offlineDarwin: true,
+    });
+    t.after(relay.cleanup);
+    await relay.waitFor("run `subswitch doctor`");
+    const lines = (relay.stderr + relay.stdout).split("\n").filter((line) => /binary_?path|\/fixture\/private/i.test(line));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0] ?? "", /level=warn event=cursor_binary_path_ignored path=providers\.cursor\.binaryPath$/);
+  });
+}
+
 for (const args of [["doctor"], ["serve", "--detach"]]) {
   it(`${args[0]} refuses a Cursor block in a project file before any Cursor lookup`, async (t) => {
     const { folders, binaryPath, state } = await setup(t);
