@@ -307,9 +307,11 @@ The config sets `fail_closed` for the block hook. CLI 3000.18.2 kept this key in
 The config permits only `mcp_list_servers` and `mcp_list_tools` without a permission request.
 The relay accepts only empty input for the server list.
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
-If Devin reports that a client tool call failed before it started, the chat continues. Nothing runs from such a report.
+If Devin reports that a client tool call failed before it started, the chat continues. The relay runs nothing for such a report.
 The relay accepts only the name `mcp_call_tool` or the exact name of an offered tool, with no input, no output and at most an error text.
 The chat stops if the relay gave a permission for that call, or if a tool call came through with no report that accounts for it.
+The two channels have no common call ID. So the relay can not prove that a failed call did not run, or that it does not come later.
+Only an offered client tool can run in that case, with the permissions of Claude Code. Then an action can occur twice.
 Each later report for that call ID stops the chat. No live run has confirmed this behavior.
 
 The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.

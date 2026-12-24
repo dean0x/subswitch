@@ -748,6 +748,26 @@ for (const [name, content] of ["mcp_call_tool", directName].flatMap(name => [[na
   });
 }
 
+for (const [label, call] of [["a direct name", named(directName, { rawInput: {} })], ["the wrapper", tool]] as const) {
+  it(`accepts a first failed update with input after the answer for ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.permission(call);
+    assert.deepEqual(client.answer(), selected("yes"));
+    holdRead(f, {}, 1);
+    f.closeWindow();
+    await tick();
+    const use = f.uses[0]?.[0];
+    assert.ok(use);
+    assert.ok(f.submit({ ...request, messages: [...request.messages, { role: "assistant", content: [use] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: use.id, is_error: true, content: "error" }] }] }).ok);
+    await tick();
+    client.send(update("tool_call_update", { ...call, status: "failed", content: [textPart()] }));
+    client.finish();
+    await tick();
+    assert.deepEqual([f.failures, f.ends], [[], ["end_turn"]]);
+  });
+}
+
 for (const action of ["in_progress", "completed", "permission"] as const) {
   it(`refuses ${action} for a call that failed before it started`, async t => {
     const { f, client } = await opened(t);
@@ -783,13 +803,13 @@ for (const [label, fields] of [
   ["a text that is not a string", named("mcp_call_tool", { content: [textPart({})] })],
   ["content that is not a list", named("mcp_call_tool", { content: "failure" })],
   ["too many error texts", named("mcp_call_tool", { content: Array.from({ length: 9 }, () => textPart()) })],
-  ["input", named("mcp_call_tool", { rawInput: { server_name: bridgeName, tool_name: "Read" } })],
+  ["input for another server", named("mcp_call_tool", { rawInput: { server_name: otherServer, tool_name: "Read" } })],
+  ["input for an unlisted tool", named("mcp_call_tool", { rawInput: { server_name: bridgeName, tool_name: "Write" } })],
+  ["a built-in name and input", named("exec", { rawInput: {} })],
   ["a built-in name and an error text", named("read", { content: [textPart()] })],
   ["locations", named("mcp_call_tool", { locations: [{ path: "fixture.txt" }] })],
   ["a built-in kind", named("mcp_call_tool", { kind: "execute" })],
   ["an unknown kind", named(directName, { kind: "future" })],
-  ["output with input", named(directName, { rawInput: {}, rawOutput: "result" })],
-  ["content with input", named(directName, { rawInput: {}, content: [{ type: "content", content: { type: "text", text: "failure" } }] })],
 ] as const) {
   it(`refuses a failed update with ${label}`, async t => {
     const { f, client } = await opened(t);

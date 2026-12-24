@@ -325,6 +325,45 @@ it("does not account for a call with an open report of the prior turn", async ()
   assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
 });
 
+it("does not use an answer of the prior turn for a report that ends in this turn", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, id, peer: p } = await held(h, peer => reportCall(peer, "one"));
+  await answerHeld(h, history, id);
+  p.text("done"); p.end();
+  await tick();
+  const next = h.submit([...history, user([result(id)]), assistant("done"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  reportCall(p, "two");
+  failedReport(p, "two");
+  assert.ok(p.call().ok);
+  failedReport(p, "unstarted");
+  assert.deepEqual(next.errors, [["builtin_tool_blocked", undefined]]);
+});
+
+it("stops if a refused call ID comes back in a later turn", async () => {
+  const h = rig(unstartedPolicy);
+  const { history, reply, peer: p } = await begin(h);
+  failedReport(p, "refused");
+  p.text("done"); p.end();
+  await tick();
+  assert.deepEqual(reply.ends, ["end_turn"]);
+  const next = h.submit([...history, assistant("done"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  assert.equal(p.context.admitPermission(tool.name, "refused"), false);
+  reportCall(p, "refused");
+  assert.deepEqual([next.errors, h.sources], [[["builtin_tool_blocked", undefined]], ["failed_call_reused"]]);
+});
+
+it("stops on a failed report after a start report with no input", async () => {
+  const h = rig(unstartedPolicy);
+  const { reply, peer: p } = await begin(h);
+  p.update("call", tool.name);
+  failedReport(p, "call");
+  assert.deepEqual(reply.errors, [["builtin_tool_blocked", undefined]]);
+});
+
 it("does not let a later report account for an answered call", async () => {
   const h = rig(unstartedPolicy);
   const { history, id, peer: p } = await held(h);

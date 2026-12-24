@@ -480,7 +480,6 @@ export const createAcpConversations = <E extends string, H = never>(
   const refuse = (slot: Slot, error: Failure): TurnOutcome => { stop(slot, error, true, false); return err(error); };
   const idle = (slot: Slot, key: AcpHistoryKey, cancelled?: Extract<State, { type: "idle" }>["cancelled"]): void => {
     for (const balance of slot.balances?.values() ?? []) {
-      settleBalance(balance);
       balance.spare = 0;
       balance.answered = 0;
     }
@@ -566,7 +565,7 @@ export const createAcpConversations = <E extends string, H = never>(
       return;
     }
     if (turn === undefined) { violate(slot, "call_outside_turn", id, update); return; }
-    if (policy.allowUnstartedFailure !== undefined && updateOnly && update.status === "failed" && known === undefined
+    if (policy.allowUnstartedFailure !== undefined && updateOnly && update.status === "failed" && update.rawInput == null && known === undefined
       && pending === undefined && !turn.pendingAtCancel?.has(id)) {
       const failure = policy.allowUnstartedFailure(update, { bridge, tools: turn.permissionTools });
       if (failure === undefined) { violate(slot, "failed_call_form", id, update); return; }
