@@ -5,7 +5,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { replyAcpFailure } from "../../src/acp-leg.js";
 import { loadConfig } from "../../src/config.js";
+import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
 import { createConsoleLogger } from "../../src/logger.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER } from "../../src/errors.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
@@ -380,6 +382,50 @@ it("never calls the Anthropic forwarder for a target-kind rule", async (t) => {
   assert.equal(origin.mock.callCount(), 0);
   assert.deepEqual([success.status, targetError.status, refused.status, overWindow.status], [200, 429, 400, 413]);
   assert.equal(targetError.body.toString(), "target reply");
+});
+
+it("AC-22: starts no fallback after a Cursor error, but starts one after an Anthropic limit", async (t) => {
+  const origin = await startFakeUpstream(limited);
+  t.after(origin.close);
+  const sse = await readFile(new URL("../fixtures/response/text-only.sse", import.meta.url), "utf8");
+  const fallback = await startFakeUpstream(sseHandler(sse));
+  t.after(fallback.close);
+  const authDir = await mkdtemp(join(tmpdir(), "subswitch-cursor-fallback-"));
+  t.after(() => rm(authDir, { recursive: true, force: true }));
+  const authFile = join(authDir, "test-auth.json");
+  await writeFile(authFile, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_000)), { mode: 0o600 });
+  const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false, readFile: () => JSON.stringify({
+    modelRedirects: { [source]: { primary: "anthropic", fallbacks: [{ target: codex }], triggers: allTriggers } },
+    anthropic: { baseUrl: origin.url },
+    providers: { codex: { baseUrl: fallback.url, oauthTokenUrl: `${fallback.url}/token`, authFile }, cursor: {} },
+  }) });
+  assert.ok(loaded.ok);
+  const built = buildTestDeps(loaded.value.config, { log: () => {} });
+  assert.ok(built.ok);
+  const { providers } = built.value;
+  let row: (typeof CURSOR_SESSION_ERRORS)[keyof typeof CURSOR_SESSION_ERRORS] = CURSOR_SESSION_ERRORS.busy;
+  const relay = createProxyServer({ ...built.value, providers: {
+    ...providers,
+    cursor: { ...providers.cursor, handleMessages: async (_req, res) => { replyAcpFailure(res, row); return undefined; } },
+  } });
+  t.after(() => new Promise<void>(resolve => { relay.close(() => resolve()); relay.closeAllConnections(); }));
+  assert.ok((await listenServer(relay, 0, "127.0.0.1")).ok);
+  const post = (model: string) => rawHttpRequest(`http://127.0.0.1:${(relay.address() as AddressInfo).port}/v1/messages`, {
+    method: "POST", rawHeaders: ["Content-Type", "application/json"], body: Buffer.from(JSON.stringify({ model, max_tokens: 64, messages: firstTurn })),
+  });
+
+  const rows = Object.values(CURSOR_SESSION_ERRORS).filter(({ status }) => status === 429 || status === 503 || status === 409);
+  assert.deepEqual([...new Set(rows.map(({ status }) => status))].sort(), [409, 429, 503]);
+  for (row of rows) {
+    const reply = await post("cursor:grok");
+    assert.equal(reply.status, row.status);
+    assert.deepEqual(JSON.parse(reply.body.toString()), { type: "error", error: { type: row.type, message: row.text } });
+  }
+  assert.deepEqual([origin.requests.length, fallback.requests.length], [0, 0]);
+
+  const hop = await post(source);
+  assert.equal(hop.status, 200);
+  assert.deepEqual([origin.requests.length, fallback.requests.length], [1, 1]);
 });
 
 it("preserves a primary 200 error stream and all its origin headers", async (t) => {
