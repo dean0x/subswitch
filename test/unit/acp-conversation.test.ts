@@ -27,6 +27,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
   usageScope: "prompt", maxTurnCalls: 8,
+  lostResults: () => "refuse",
   reuseAfterCancel: true,
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
@@ -294,6 +295,16 @@ it("bounds the failure store and expires it at sixty seconds", async () => {
   await tick();
   assert.equal(h.submit([user("three")]).submitted.ok, true);
 });
+
+for (const allow of [true, false]) {
+  it(`applies the lost-result policy before a start: ${allow}`, async () => {
+    const h = rig({ lostResults: ({ lostIds }) => allow && lostIds.length === 1 ? "restart" : "refuse" });
+    const lost = [user([result(`${toolIdPrefix}lost`), { type: "text", text: "new" }])];
+    assert.deepEqual(h.submit(lost).submitted, allow ? ok(undefined) : err("result_not_used"));
+    await tick();
+    assert.equal(h.peers.length, allow ? 1 : 0);
+  });
+}
 
 it("keeps the late call error for a rejected permission", async () => {
   const h = rig();

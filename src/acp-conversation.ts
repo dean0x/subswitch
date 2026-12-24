@@ -90,6 +90,13 @@ type PermissionContext = {
   readonly held: readonly AcpToolUse[];
   readonly turn: object | undefined;
 };
+type LostResultsContext = {
+  readonly suffix: Parameters<typeof readAcpHistory>[0];
+  readonly lostIds: readonly string[];
+  readonly matchedHeld: boolean;
+  readonly hasForeign: boolean;
+};
+
 export interface AcpConversationPolicy<H, E extends string = never> {
   readonly maxTurnCalls: number;
   /** Return true if the report proves a held call ended. */
@@ -98,6 +105,7 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly reuseAfterCancel: boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
+  readonly lostResults: (context: LostResultsContext) => "refuse" | "restart";
   readonly admitPermission: (context: PermissionContext) => AcpPermissionDecision;
   readonly toolIdPrefix: string;
   readonly conversationIdPrefix: string;
@@ -770,6 +778,7 @@ export const createAcpConversations = <E extends string, H = never>(
     // A session keeps the wire model chosen at startup. Key it by that same ID.
     const model = policy.resolveModel(canonicalModel, envelope.value.output_config?.effort);
     const { prefix, suffix, resultIds, hasResults } = splitAcpRequest(envelope.value.messages, policy.toolIdPrefix);
+    const lostIds = resultIds.filter((id) => !liveIds.has(id));
     const prior = readAcpHistory(prefix);
     const priorKey = prior.ok ? hashAcpHistory(model, prior.value) : prior;
     const late = lateFailures.find(envelope.value, priorKey, suffix);
@@ -785,9 +794,16 @@ export const createAcpConversations = <E extends string, H = never>(
       for (const slot of matches) stop(slot, error, true, false);
       return err(error);
     }
-    if (resultIds.some((id) => held === undefined || liveIds.get(id) !== held)) {
-      if (held !== undefined) stop(held, "result_not_used", true, false);
-      return err("result_not_used");
+    const hasForeign = resultIds.some((id) => {
+      const owner = liveIds.get(id);
+      return owner !== undefined && owner !== held;
+    });
+    if (lostIds.length > 0 || hasForeign) {
+      const decision = policy.lostResults({ suffix, lostIds, matchedHeld: held !== undefined, hasForeign });
+      if (decision !== "restart" || hasForeign || held !== undefined) {
+        if (held !== undefined) stop(held, "result_not_used", true, false);
+        return err("result_not_used");
+      }
     }
     if (!priorKey.ok) return err(priorKey.error);
     if (held !== undefined && !hasResults) return err("conversation_busy");
