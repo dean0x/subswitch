@@ -232,8 +232,11 @@ describe("model family rules", () => {
   const codex = { id: "fixture/codex", provider: "codex", family: "fixture-family", gen: [1] } satisfies ModelEntry;
   const together = { id: "fixture/together", provider: "together", gen: [1] } satisfies ModelEntry;
 
-  it("finds no violations in the compiled registry", () => {
-    assert.deepEqual(violationsFor(MODEL_REGISTRY), noViolations);
+  it("finds only the two removed Together families in the compiled registry", () => {
+    // These names still resolve, so that the Together handler can name the models that work.
+    assert.deepEqual(violationsFor(MODEL_REGISTRY), {
+      ...noViolations, familiesWithoutLiveWinner: ["qwen3.8-flash", "deepseek-v4-pro"],
+    });
   });
 
   it("reports a family with two providers and no unique winner", () => {
@@ -760,7 +763,7 @@ describe("formatModelsReport", () => {
       assert.equal(columns[2], expectedProvider(columns[1]!), `row must name the provider of its model: ${line}`);
       return columns[2];
     });
-    assert.equal(providers.filter((provider) => provider === "together").length, TOGETHER_CATALOG.length);
+    assert.equal(providers.filter((provider) => provider === "together").length, 4);
     assert.equal(providers.filter((provider) => provider === "kimi").length, 4);
     assert.equal(providers.filter((provider) => provider === "zai").length, 3);
   });
