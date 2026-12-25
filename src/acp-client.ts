@@ -303,7 +303,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
         else skipOrFail("client_method_id");
       }
       else if (frame.method === "session/update") receiveUpdate(frame.params);
-      // Devin sends notifications of its own. Only a full report in one of them counts.
+      // An agent can send notifications of its own. Only a full report in one of them counts.
       else if (asksForOwnTool(frame, frame.method, hasUpdateReport)) failAt("client_method", "builtin_tool_blocked");
       return;
     }

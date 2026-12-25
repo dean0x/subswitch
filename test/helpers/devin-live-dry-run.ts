@@ -248,7 +248,7 @@ export async function dryDevinTurn(optsIn: {
     let request: Promise<unknown> | undefined, answer: ReturnType<typeof call> | undefined;
     for (const [step, event] of [...order].entries()) {
       if (event === "P" && (roundtrip || liveForm)) request = permission(idOnly ? { toolCallId: id,
-        ...(scenario === "permission-title" ? { title: "Tool", kind: "other", status: "pending" } : {}) } : shape, opts);
+        ...(scenario === "permission-title" ? { title: "Tool", status: "pending" } : {}) } : shape, opts);
       if (event === "U") {
         // A bad identity can stop the fake before it reports the list calls.
         process.stdout.cork();

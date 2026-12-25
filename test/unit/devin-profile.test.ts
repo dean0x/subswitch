@@ -972,7 +972,7 @@ for (const [label, act] of [
   });
 }
 
-for (const [label, call] of [["a kind", { kind: "execute" }], ["content", { content: [textPart()] }], ["a file place", { locations: [{ path: "fixture.txt" }] }],
+for (const [label, call] of [["a kind", { kind: "execute" }], ["the kind other", { kind: "other" }], ["content", { content: [textPart()] }], ["a file place", { locations: [{ path: "fixture.txt" }] }],
   ["an output", { rawOutput: "result" }]] as const) {
   it(`refuses a permission request with only ${label} and stops`, async t => {
     const { f, client } = await opened(t);
