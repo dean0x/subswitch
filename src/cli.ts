@@ -835,6 +835,8 @@ const models = async (config: Config): Promise<void> => {
       if (!hasSavedModels && !detectOllamaInstall(local.address, liveOllamaDoctorDeps().binaryFs).ok) {
         const { text, hint } = OLLAMA_ERRORS.not_installed;
         out(`  ${text} ${hint}`);
+      } else if (hasSavedModels) {
+        out("  No usable saved Ollama models. Run subswitch doctor.");
       } else {
         out("  No checked Ollama models. The relay fills this list after it reads the local server.");
       }
