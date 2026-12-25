@@ -6,8 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING:** The Cursor route now uses the official Cursor SDK (`@cursor/sdk` 1.6.1, also named the Grok Build SDK). It does not use the Cursor command-line program.
+  A small live check with Claude Code and `cursor:grok-4.7` passed. Many parts have no live test yet. See the [live status](README.md#cursor-live-status).
+  What you must do:
+  1. Update Subswitch with npm. The install must include optional dependencies, which is the npm default.
+  2. Run `subswitch login cursor` one time. The sign-in of `agent login` is no longer used. The new sign-in is valid for 90 days.
+     As an alternative, set `CURSOR_API_KEY` for the relay.
+  3. Run `subswitch restart`. Your sessions can continue. The relay starts new Cursor conversations with the full history.
+
+  What can stop working:
+  - A Cursor plan with no SDK access can not use the route. This includes the Legacy Start plan. For such a plan, stay on version 0.17.0.
+  - The route works only with a global npm install or `npx`. Other package managers and source checkouts do not find the SDK.
+- The npm install is about 37 to 43 MB larger, because the SDK is an optional dependency. To leave it out, install with `--omit=optional`.
+  A `cursor:` request then gets a message that tells you how to add it.
+- `providers.cursor.binaryPath` has no effect. The relay logs `cursor_binary_path_ignored`, and `subswitch doctor` shows a notice. You can remove the key.
+- An alias key of another provider that starts with `grok-build:` no longer applies. For example, `grok-build:x` in `providers.codex.aliases` now selects Cursor.
+- A Cursor tool call can wait up to 30 minutes for its result, and the model gets a native tool result.
+  After an edit, a rewind, a relay restart or a late tool result, the relay starts a new Cursor conversation with the full history. It no longer refuses the request.
+- If the model provider refuses a Cursor request, you get a fixed message with HTTP 409. The relay does not send the request again and does not use another model.
+- In `subswitch models --json`, the `displayName` of the `cursor` provider is now `Grok Build SDK`.
+- `subswitch run-action` no longer passes the Cursor and Grok Build key names, such as `CURSOR_API_KEY`, to the program that it starts.
+
+### Added
+
+- `subswitch login cursor` signs in to Cursor with your browser.
+- Use `grok-build:<id>` as a second name for each `cursor:<id>` model.
+- The `cursor` row of `subswitch doctor --json` has the new field `sdk`: `present`, `absent`, `incompatible` or `unknown`.
+- The `cursor` policy in `subswitch models --json`, and the `cursor` row of schema version 4, have the new field `aliasQualifier`.
+
 ### Removed
 
+- **BREAKING:** The Cursor route through the Cursor command-line program (`agent` or `cursor-agent`). Version 0.17.0 is the last version that has it.
+  After a new `subswitch serve`, the first Cursor request removes the old folders `cursor`, `cursor-cwd` and `cursor-config` in the Subswitch state folder.
 - **BREAKING:** The model names `cursor:claude-opus-5-xhigh` and `cursor:claude-opus-5-max`. The SDK has no such form of the model without thinking.
   Use `cursor:claude-opus-5-thinking-xhigh` or `cursor:claude-opus-5-thinking-max`. The efforts `xhigh` and `max` of `cursor:claude-opus-5` now select these two.
 
