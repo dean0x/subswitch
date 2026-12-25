@@ -125,7 +125,9 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
   };
   const reader = cursorHostToParent.createReader();
   channel?.on("data", (chunk: Buffer) => { if (!over && !reader.push(chunk, accept).ok) end(); });
-  for (const event of ["end", "close", "error"]) channel?.on(event, end);
+  // On shutdown the host closes the channel before it exits. Let it finish within the stop deadline.
+  for (const event of ["end", "close"]) channel?.on(event, () => { if (!closing) end(); });
+  channel?.on("error", end);
 
   /** Write one command. Each command has a higher operation ID than the last one. */
   const post = (body: Body<CursorParentToHost>, operation: Operation): Result<number, CursorHostLost | "message_refused"> => {
