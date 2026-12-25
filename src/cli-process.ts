@@ -3,7 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { err, ok, type Result } from "./result.js";
 
 export const CLI_KILL_GRACE_MS = 2_000;
-export const CLOSE_AFTER_KILL_MS = 500;
+const CLOSE_AFTER_KILL_MS = 500;
 
 const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const ENV_NAME = /^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/;

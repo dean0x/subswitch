@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { after, it, type TestContext } from "node:test";
 import { SDK_CALL, textDelta, toolEvent } from "../fixtures/cursor-sdk-events.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { checkNoHostStays, checkPrivate, cursorFolders, installedCommand, PRIVATE, privateSignIn, startCommand } from "../helpers/cursor-command.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 import { installCursorServe } from "../helpers/cursor-fake-sdk.js";
 import { HOST_KEY, STORED_KEY } from "../helpers/cursor-host-child.js";
 import { follow, messageOf, request, resultFor, script, textBlock } from "../helpers/cursor-leg-fixture.js";
@@ -70,7 +69,7 @@ it("serve waits for a valid Cursor turn before the folder setup and the host sta
       recordFsUnder: "xdg-cache",
       prepare: async (folders) => {
         await mkdir(folders.cacheHome);
-        await link(await writeFakeCursorAgent(folders.home), join(folders.cacheHome, "agent"));
+        await writeFile(join(folders.cacheHome, "agent"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
       },
     });
     try {

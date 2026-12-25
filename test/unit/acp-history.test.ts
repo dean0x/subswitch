@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
-  extendAcpHistory, hashAcpHistory, hashHistory, parseAcpRequest, readAcpEnvelope, readAcpHistory, renderAcpHistory,
+  extendAcpHistory, hashAcpHistory, parseAcpRequest, readAcpEnvelope, readAcpHistory, renderAcpHistory,
   renderHistoryLines, splitAcpRequest, systemDigest, toolDigest,
 } from "../../src/acp-history.js";
 import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
@@ -42,10 +42,9 @@ it("keeps the base system and tool digests and uses tool list order", () => {
   assert.deepEqual(toolDigest([...tools].reverse()), ok("c2aa283161b4f214eda4ba3766924381bd32599790d089968163249f93d4abff"));
 });
 
-it("keeps both base history digests, including the empty key for extension", () => {
+it("keeps the base history digest, including the empty key for extension", () => {
   const history = readAcpHistory(messages);
   assert.ok(history.ok);
-  assert.deepEqual(hashHistory(model, messages), ok("cbf1437d1c498a6d5b4602911e477994d9bca105a6a59cdff203b1482ba4b60d"));
   assert.deepEqual(hashAcpHistory(model, history.value), ok(historyHex));
   const empty = hashAcpHistory(model, []);
   assert.ok(empty.ok);
@@ -142,9 +141,15 @@ it("refuses unsupported requirements and invalid request data", () => {
       err(`${type}_unsupported`));
   }
   for (const patch of [{ messages: [] }, { tools: [tools[0], tools[0]] }, { tools: [{ name: "bad/name" }] },
-    { system: [{ type: "image" }] }, { max_tokens: 0 }]) {
+    { system: [{ type: "image" }] }, { tool_choice: { type: "unknown" } },
+    ...[undefined, 0, -1, 1.5, "64"].map((max_tokens) => ({ max_tokens }))]) {
     assert.deepEqual(parseAcpRequest({ ...body, ...patch }), err("invalid_request"));
   }
+});
+
+it("does not put a field that no route supports in the prepared request", () => {
+  const ignored = { temperature: 0.2, top_p: 0.7, top_k: 10, thinking: { type: "enabled", budget_tokens: 16 } };
+  assert.deepEqual(parseAcpRequest({ ...body, ...ignored }), parseAcpRequest(body));
 });
 
 it("limits the aggregate number of request items before schema validation", () => {

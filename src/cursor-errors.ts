@@ -1,5 +1,4 @@
 import type { AcpConversationError } from "./acp-conversation.js";
-import { CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS } from "./cursor-contract.js";
 import type { CursorHostFault } from "./cursor-host.js";
 import { CURSOR_CHANNEL_LIMITS } from "./cursor-host-protocol.js";
 import { CURSOR_SDK_ERRORS } from "./cursor-sdk-loader.js";
@@ -8,12 +7,8 @@ import { NO_RETRY_HEADERS, type AnthropicError } from "./errors.js";
 import { CURSOR_EVENTS } from "./provider-events.js";
 
 const RESUME_HINT = "Start a new session, or use /compact.";
-const SIGN_IN_HINT = "Run `agent login` in your own Terminal.";
 export const CURSOR_START_RETRY_DELAY_MS = 30_000;
 const START_RETRY_HINT = `Subswitch tries the start again on the next valid request after ${CURSOR_START_RETRY_DELAY_MS / 1000} seconds.`;
-
-/** Classify known lines in bounded stderr locally. Never return the matched text. */
-export const SIGN_IN_TEXT = /^[ \t]*(?:Authentication required\.?|Authentication required\. Please run 'agent login' first\.|Error: Unauthorized\.?|You are not logged in\.?)[ \t]*\r?$/im;
 
 type CursorEventName = (typeof CURSOR_EVENTS)[keyof typeof CURSOR_EVENTS];
 
@@ -23,171 +18,27 @@ type CursorErrorEntry = AnthropicError & {
   readonly headers: typeof NO_RETRY_HEADERS;
 };
 
-/** Fixed failures only. Use the common error emitters to render the text. */
-export const CURSOR_ERRORS = {
+/** The route parser gives this row for a qualified name that is not a model ID. */
+export const CURSOR_BAD_MODEL_ID = {
+  status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.badModelId, headers: NO_RETRY_HEADERS,
+  text: "The cursor: or grok-build: qualifier must name a valid Cursor model ID.",
+} as const satisfies CursorErrorEntry;
+
+/** The rows of the model and billing checks. Use the common error emitters to render the text. */
+export const CURSOR_MODEL_ERRORS = {
   not_in_pool: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY_HEADERS,
     text: "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.",
   },
   paid_family_needs_pin: {
     status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY_HEADERS,
-    text: "To use this paid Cursor model, select a specific version or CLI ID.",
+    text: "To use this paid Cursor model, select a specific version or model ID.",
   },
-  bad_id: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.badModelId, headers: NO_RETRY_HEADERS,
-    text: "The cursor: or grok-build: qualifier must name a valid Cursor model ID.",
-  },
-  binary_missing: {
-    status: 503, type: "api_error", event: CURSOR_EVENTS.binaryMissing, headers: NO_RETRY_HEADERS,
-    text: "Subswitch could not find a usable Cursor CLI binary.",
-  },
-  history_mismatch: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.historyMismatch, headers: NO_RETRY_HEADERS,
-    text: `The conversation history does not match an active Cursor session. ${RESUME_HINT}`,
-  },
-  history_unusable: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.historyUnusable, headers: NO_RETRY_HEADERS,
-    text: `The Cursor session can not resume. ${RESUME_HINT}`,
-  },
-  tool_results_mismatch: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.toolResultsMismatch, headers: NO_RETRY_HEADERS,
-    text: `The tool results do not match the pending Cursor tool calls. ${RESUME_HINT}`,
-  },
-  system_text_changed: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.systemTextChanged, headers: NO_RETRY_HEADERS,
-    text: `The system text changed since the last Cursor turn. ${RESUME_HINT}`,
-  },
-  tool_list_changed: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.toolListChanged, headers: NO_RETRY_HEADERS,
-    text: `The tool list changed since the last Cursor turn. ${RESUME_HINT}`,
-  },
-  busy_chat: {
-    status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.busyChat, headers: NO_RETRY_HEADERS,
-    text: "The Cursor session already has a request in progress.",
-  },
-  concurrent_runs_exceeded: {
-    status: 429, type: "rate_limit_error", event: CURSOR_EVENTS.concurrentRunsExceeded, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.",
-  },
-  conversation_tokens_exceeded: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.conversationTokensExceeded, headers: NO_RETRY_HEADERS,
-    text: `The Cursor session exceeds providers.cursor.maxConversationTokens. ${RESUME_HINT}`,
-  },
-  unknown_model: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.unknownModel, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI does not know this model.",
-  },
-  run_failed: {
-    status: 502, type: "api_error", event: CURSOR_EVENTS.runFailed, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI run failed. Cursor can refuse a run, for example at a usage limit. Check your Cursor account.",
-  },
-  timeout: {
-    status: 504, type: "api_error", event: CURSOR_EVENTS.timeout, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI timed out.",
-  },
-  startup_timeout: {
-    status: 504, type: "api_error", event: CURSOR_EVENTS.startupTimeout, headers: NO_RETRY_HEADERS,
-    text: `Subswitch timed out while it prepared Cursor. ${START_RETRY_HINT}`,
-  },
-  signed_out: {
-    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signedOut, headers: NO_RETRY_HEADERS,
-    text: `The Cursor sign-in is absent. ${SIGN_IN_HINT}`,
-  },
-  sign_in_unknown: {
-    status: 503, type: "api_error", event: CURSOR_EVENTS.signInUnknown, headers: NO_RETRY_HEADERS,
-    text: "Subswitch could not verify the Cursor sign-in.",
-  },
-  sign_in_source: {
-    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInSource, headers: NO_RETRY_HEADERS,
-    text: `Cursor CLI did not use a Cursor sign-in. ${SIGN_IN_HINT}`,
-  },
-  sign_in_failed: {
-    status: 401, type: "authentication_error", event: CURSOR_EVENTS.signInFailed, headers: NO_RETRY_HEADERS,
-    text: `The Cursor sign-in is absent or expired. ${SIGN_IN_HINT}`,
-  },
-  tool_not_allowed: {
-    status: 502, type: "api_error", event: CURSOR_EVENTS.toolNotAllowed, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI tried to use a tool outside the allowed set.",
-  },
-  builtin_result_not_denied: {
-    status: 502, type: "api_error", event: CURSOR_EVENTS.builtinResultNotDenied, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI returned an unexpected built-in tool result.",
-  },
-  denied_builtin_limit: {
-    status: 502, type: "api_error", event: CURSOR_EVENTS.deniedBuiltinLimit, headers: NO_RETRY_HEADERS,
-    text: `Cursor CLI stopped after ${CURSOR_MAX_DENIED_BUILTIN_ATTEMPTS} denied built-in tool attempts.`,
-  },
-  preflight_failed: {
-    status: 503, type: "api_error", event: CURSOR_EVENTS.preflightFailed, headers: NO_RETRY_HEADERS,
-    text: "Cursor CLI could not complete its MCP checks.",
-  },
-  state_folder: {
-    status: 503, type: "api_error", event: CURSOR_EVENTS.stateFolder, headers: NO_RETRY_HEADERS,
-    text: "Subswitch could not use a private Cursor state folder.",
-  },
-  mcp_entry_missing: {
-    status: 503, type: "api_error", event: CURSOR_EVENTS.mcpEntryMissing, headers: NO_RETRY_HEADERS,
-    text: "The Cursor MCP entry is missing. Use a built Subswitch package.",
-  },
-  input_over_cap: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.inputOverCap, headers: NO_RETRY_HEADERS,
-    text: "The request exceeds a Cursor input size limit.",
-  },
-  invalid_request: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.invalidRequest, headers: NO_RETRY_HEADERS,
-    text: "The request is not a valid Cursor Messages request.",
-  },
-  forced_tool_choice: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.forcedToolChoice, headers: NO_RETRY_HEADERS,
-    text: "Cursor does not support tool_choice tool or any.",
-  },
-  stop_sequences_unsupported: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.stopSequencesUnsupported, headers: NO_RETRY_HEADERS,
-    text: "Cursor does not support stop_sequences.",
-  },
-  image_unsupported: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.imageUnsupported, headers: NO_RETRY_HEADERS,
-    text: "Cursor does not support image blocks.",
-  },
-  document_unsupported: {
-    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.documentUnsupported, headers: NO_RETRY_HEADERS,
-    text: "Cursor does not support document blocks.",
-  },
-  relay_shutting_down: {
-    status: 503, type: "api_error", event: CURSOR_EVENTS.relayShuttingDown, headers: NO_RETRY_HEADERS,
-    text: "The relay is shutting down.",
+  unverified_billing: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.modelNotInPool, headers: NO_RETRY_HEADERS,
+    text: "Subswitch has no verified billing for this Cursor model.",
   },
 } as const satisfies Readonly<Record<string, CursorErrorEntry>>;
-
-export const CURSOR_UNVERIFIED_BILLING = {
-  ...CURSOR_ERRORS.not_in_pool,
-  text: "Subswitch has no verified billing for this Cursor model.",
-} as const;
-
-const RETRYABLE_START_ERRORS = {
-  binary_missing: { ...CURSOR_ERRORS.binary_missing, text: `${CURSOR_ERRORS.binary_missing.text} ${START_RETRY_HINT}` },
-  state_folder: { ...CURSOR_ERRORS.state_folder, text: `${CURSOR_ERRORS.state_folder.text} ${START_RETRY_HINT}` },
-  startup_timeout: CURSOR_ERRORS.startup_timeout,
-} as const;
-
-export type CursorErrorCode = keyof typeof CURSOR_ERRORS;
-export type CursorReply = (typeof CURSOR_ERRORS)[CursorErrorCode] | typeof CURSOR_UNVERIFIED_BILLING
-  | (typeof RETRYABLE_START_ERRORS)[keyof typeof RETRYABLE_START_ERRORS];
-
-export const isRetryableCursorStart = (code: CursorErrorCode): code is keyof typeof RETRYABLE_START_ERRORS =>
-  Object.hasOwn(RETRYABLE_START_ERRORS, code);
-
-export const cursorStartupReply = (code: CursorErrorCode): CursorReply =>
-  isRetryableCursorStart(code) ? RETRYABLE_START_ERRORS[code] : CURSOR_ERRORS[code];
-
-/** The rows of the model and billing checks of the SDK route. */
-export const CURSOR_MODEL_ERRORS = {
-  not_in_pool: CURSOR_ERRORS.not_in_pool,
-  paid_family_needs_pin: {
-    ...CURSOR_ERRORS.paid_family_needs_pin, text: "To use this paid Cursor model, select a specific version or model ID.",
-  },
-  unverified_billing: CURSOR_UNVERIFIED_BILLING,
-} as const;
 export type CursorModelError = keyof typeof CURSOR_MODEL_ERRORS;
 export type CursorModelReply = (typeof CURSOR_MODEL_ERRORS)[CursorModelError];
 
@@ -376,7 +227,10 @@ export const CURSOR_SESSION_ERRORS = {
     status: 504, type: "api_error", event: CURSOR_EVENTS.streamIdle, headers: NO_RETRY_HEADERS,
     text: `Cursor sent no update before the providers.cursor.streamIdleTimeoutMs limit. ${CONTINUE_HINT}`,
   },
-  conversation_tokens_exceeded: { ...CURSOR_ERRORS.conversation_tokens_exceeded, status: 409 },
+  conversation_tokens_exceeded: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.conversationTokensExceeded, headers: NO_RETRY_HEADERS,
+    text: `The Cursor session exceeds providers.cursor.maxConversationTokens. ${RESUME_HINT}`,
+  },
   prompt_too_large: {
     status: 413, type: "request_too_large", event: CURSOR_EVENTS.promptTooLarge, headers: NO_RETRY_HEADERS,
     text: `The conversation exceeds the Cursor prompt size limit. ${RESUME_HINT}`,
@@ -400,15 +254,42 @@ export const CURSOR_SESSION_ERRORS = {
     status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.resultNotUsed, headers: NO_RETRY_HEADERS,
     text: `The Cursor conversation can not use this tool result. ${CONTINUE_HINT}`,
   },
-  tool_results_mismatch: { ...CURSOR_ERRORS.tool_results_mismatch, status: 409 },
-  system_text_changed: { ...CURSOR_ERRORS.system_text_changed, status: 409 },
-  tool_list_changed: { ...CURSOR_ERRORS.tool_list_changed, status: 409 },
-  invalid_request: CURSOR_ERRORS.invalid_request,
-  forced_tool_choice: CURSOR_ERRORS.forced_tool_choice,
-  stop_sequences_unsupported: CURSOR_ERRORS.stop_sequences_unsupported,
-  image_unsupported: CURSOR_ERRORS.image_unsupported,
-  document_unsupported: CURSOR_ERRORS.document_unsupported,
-  relay_shutting_down: CURSOR_ERRORS.relay_shutting_down,
+  tool_results_mismatch: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.toolResultsMismatch, headers: NO_RETRY_HEADERS,
+    text: `The tool results do not match the pending Cursor tool calls. ${RESUME_HINT}`,
+  },
+  system_text_changed: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.systemTextChanged, headers: NO_RETRY_HEADERS,
+    text: `The system text changed since the last Cursor turn. ${RESUME_HINT}`,
+  },
+  tool_list_changed: {
+    status: 409, type: "invalid_request_error", event: CURSOR_EVENTS.toolListChanged, headers: NO_RETRY_HEADERS,
+    text: `The tool list changed since the last Cursor turn. ${RESUME_HINT}`,
+  },
+  invalid_request: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.invalidRequest, headers: NO_RETRY_HEADERS,
+    text: "The request is not a valid Cursor Messages request.",
+  },
+  forced_tool_choice: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.forcedToolChoice, headers: NO_RETRY_HEADERS,
+    text: "Cursor does not support tool_choice tool or any.",
+  },
+  stop_sequences_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.stopSequencesUnsupported, headers: NO_RETRY_HEADERS,
+    text: "Cursor does not support stop_sequences.",
+  },
+  image_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.imageUnsupported, headers: NO_RETRY_HEADERS,
+    text: "Cursor does not support image blocks.",
+  },
+  document_unsupported: {
+    status: 400, type: "invalid_request_error", event: CURSOR_EVENTS.documentUnsupported, headers: NO_RETRY_HEADERS,
+    text: "Cursor does not support document blocks.",
+  },
+  relay_shutting_down: {
+    status: 503, type: "api_error", event: CURSOR_EVENTS.relayShuttingDown, headers: NO_RETRY_HEADERS,
+    text: "The relay is shutting down.",
+  },
 } as const satisfies Readonly<Record<CursorSessionError | AcpConversationError, CursorSessionErrorEntry>>;
 
 const NO_HOST_ANSWER = "The Cursor host gave no usable answer. Run the command again.";

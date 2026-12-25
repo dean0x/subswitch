@@ -1,3 +1,4 @@
+// FAKE-CURSOR
 /** Updates and stream messages in the form of the type files of @cursor/sdk 1.6.1. The IDs are fixture values. */
 export const SDK_AGENT = "agent-fixture";
 export const SDK_CALL = "call-fixture-1";

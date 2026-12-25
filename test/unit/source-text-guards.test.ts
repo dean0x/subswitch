@@ -489,14 +489,11 @@ describe("source-text guards: provider fixtures", () => {
   }
 });
 
-const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.ts$/;
-// The shared exec recorder names the executable, not its fixture data.
+const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.(?:ts|mjs)$/;
 const CURSOR_FIXTURE_MARKER = /FAKE-CURSOR/i;
 const misplacedCursorFixture = (file: string, source: string): boolean =>
-  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(
-    file === "helpers/deny-exec-file.ts" ? source.replace('"fake-cursor-agent"', "") : source);
+  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(source);
 
-const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
 const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
 const SHARED_CLI_FILES = ["cli-binary.ts", "cli-process.ts"];
 const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy|devin)-[^/]+$/;
@@ -583,6 +580,18 @@ it("shared ACP source control catches provider names in identifiers, comments an
   assert.doesNotMatch('const name = "sample";', ACP_PROVIDER_NAME);
 });
 
+/** Flags that make a CLI skip its own checks. No route may use one. */
+const FORBIDDEN_CLI_FLAG = /--(?:force|yolo|approve-mcps)\b/;
+
+it("source names no flag that makes a CLI skip its checks", () => {
+  for (const file of globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR })) assert.doesNotMatch(readSrc(file), FORBIDDEN_CLI_FLAG, file);
+});
+
+it("CLI flag control catches each forbidden flag", () => {
+  for (const flag of ["--force", "--yolo", "--approve-mcps"]) assert.match(`args.push(${JSON.stringify(flag)})`, FORBIDDEN_CLI_FLAG);
+  assert.doesNotMatch('args.push("--forced")', FORBIDDEN_CLI_FLAG);
+});
+
 const FORBIDDEN_DEVIN_FLAG = /--(?:permission-mode|cloud|refusal-fallback|export|agent-type|respect-workspace-trust)(?![\w-])/;
 const FORBIDDEN_DEVIN_MODE = /(["'`])(?:dangerous|bypass|autonomous|accept-edits|yolo)\1/;
 const START_MODE_DECLARATION = /^export const DEVIN_START_MODE = "accept-edits";$/m;
@@ -627,7 +636,7 @@ describe("source-text guards: Devin route", () => {
       "--respect-workspace-trust", "--force-manual-token-flow"]) {
       for (const value of [flag, `${flag}=sample`]) {
         const source = JSON.stringify(value);
-        assert.ok(forbiddenCursorFlag(source) || devinSourceViolations("server.ts", source).length > 0, value);
+        assert.ok(FORBIDDEN_CLI_FLAG.test(source) || devinSourceViolations("server.ts", source).length > 0, value);
       }
     }
     for (const mode of ["dangerous", "bypass", "autonomous", "accept-edits", "yolo"]) {
@@ -705,74 +714,40 @@ describe("source-text guards: Devin route", () => {
   });
 });
 
-const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
-const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
 const CURSOR_PROGRAM_BLOCK = "cursor-program-block.ts";
 const cursorSourceViolations = (file: string, source: string): string[] => {
   const violations: string[] = [];
   if (file !== CURSOR_PROGRAM_BLOCK && /(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
     violations.push("loads node:child_process");
   }
-  if (file === CURSOR_MCP_ENTRY) {
-    for (const [, , name] of source.matchAll(MODULE_LITERAL_IMPORT)) {
-      if (name === undefined || !CURSOR_MCP_ALLOWED.has(name)) violations.push("loads a module outside the MCP import list");
-    }
-  }
-  if (file !== LIVE_FACTORY_HOME && file !== "cursor-runner.ts" && CURSOR_RUNNER_MAKER.test(source)) {
-    violations.push("builds a Cursor runner outside server.ts");
-  }
   return violations;
 };
-const forbiddenCursorFlag = (source: string): boolean => /--(?:force|yolo|approve-mcps)\b/.test(source);
 const liveCheckHasOverride = (source: string): boolean => CLIENT_VARIABLE.test(source);
 
 it("G4: only Cursor-named test files hold marked Cursor fixtures", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
-  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
+  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-sdk-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
   assert.deepEqual(files.filter((file) => misplacedCursorFixture(file, readFileSync(join(TEST_DIR, file), "utf8"))), []);
 });
 
-it("limits Cursor module loads, runner factories and CLI flags in source", () => {
+it("no Cursor module loads node:child_process", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-  for (const file of ["cursor-runner.ts", CURSOR_MCP_ENTRY, LIVE_FACTORY_HOME]) assert.ok(files.includes(file));
-  assert.match(readSrc(LIVE_FACTORY_HOME), CURSOR_RUNNER_MAKER);
-  for (const file of files) {
-    const source = readSrc(file);
-    assert.deepEqual(cursorSourceViolations(file, source), [], file);
-    assert.equal(forbiddenCursorFlag(source), false, file);
-  }
+  for (const file of ["cursor-host.ts", "cursor-sdk-host.ts", "cursor-sdk-run.ts"]) assert.ok(files.includes(file), file);
+  assert.match(readSrc(CURSOR_PROGRAM_BLOCK), CHILD_PROCESS_MODULE);
+  for (const file of files) assert.deepEqual(cursorSourceViolations(file, readSrc(file)), [], file);
 });
 
 it("G4 control: catches a marked Cursor fixture in a shared file", () => {
   assert.equal(misplacedCursorFixture("integration/shared.test.ts", "// fake-cursor fixture"), true);
   assert.equal(misplacedCursorFixture("cursor/shared.test.ts", "FAKE-CURSOR"), true);
-  assert.equal(misplacedCursorFixture("fixtures/cursor-events.ts", "// FAKE-CURSOR"), false);
-  assert.equal(misplacedCursorFixture("helpers/deny-exec-file.ts", '"fake-cursor-agent"'), false);
+  assert.equal(misplacedCursorFixture("fixtures/cursor-sdk-events.ts", "// FAKE-CURSOR"), false);
 });
 
 it("Cursor source control catches child_process loads", () => {
   for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
     'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
     'process.getBuiltinModule("node:child_process");']) {
-    assert.deepEqual(cursorSourceViolations("cursor-runner.ts", sample), ["loads node:child_process"], sample);
-  }
-});
-
-it("Cursor MCP control catches each load outside the import list", () => {
-  for (const sample of ['import "./config.js";', 'const deps = await import("./config.js");',
-    'const deps = require("./config.js");', 'export * from "./config.js";', 'import module = require("pkg");']) {
-    assert.notDeepEqual(cursorSourceViolations("cursor-mcp.ts", sample), [], sample);
-  }
-  assert.deepEqual(cursorSourceViolations("cursor-mcp.ts", 'import { open } from "node:fs/promises";'), []);
-});
-
-it("Cursor runner control catches factories outside server.ts", () => {
-  assert.notDeepEqual(cursorSourceViolations("cli.ts", "const runner = createCursorRunner(path, folders, io);"), []);
-});
-
-it("Cursor flag control catches all three forbidden flag literals", () => {
-  for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
-    assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
+    assert.deepEqual(cursorSourceViolations("cursor-host.ts", sample), ["loads node:child_process"], sample);
   }
 });
 

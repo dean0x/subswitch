@@ -7,7 +7,6 @@ import { it } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { loadConfig, type LoadConfigResult } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
-import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { noopLogger } from "../../src/logger.js";
 import type { OllamaRuntime } from "../../src/ollama-runtime.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
@@ -15,6 +14,7 @@ import { createProviderLifecycle } from "../../src/provider-lifecycle.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer, liveAgyDoctorDeps } from "../../src/server.js";
 import { hookFileFs } from "../helpers/agy-hook-files.js";
+import { createFakeHost, cursorFolderDeps, sweptCursorFolders } from "../helpers/cursor-fake-host.js";
 import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
 
 function value<T, E>(result: Result<T, E>): T {
@@ -162,19 +162,16 @@ it("keeps an active agy relay workspace when doctor prepares its own", async (t)
 });
 
 for (const pending of [false, true]) {
-  it(`preserves Cursor workspaces when the sweep stops before a ${pending ? "pending" : "late"} start`, async (t) => {
-    const stateDir = await mkdtemp(join(tmpdir(), "provider-sweep-"));
-    t.after(() => rm(stateDir, { recursive: true, force: true }));
+  it(`preserves old Cursor folders when the sweep stops before a ${pending ? "pending" : "late"} start`, async (t) => {
+    const cache = await mkdtemp(join(tmpdir(), "provider-sweep-"));
+    t.after(() => rm(cache, { recursive: true, force: true }));
     const input = new EventEmitter();
     const config = parsed({ providers: { cursor: pending ? {} : { enabled: false } } });
-    const deps = value(buildTestDeps(config.config, noopLogger, { providerDeps: { cursor: {
-      async prepare() {
-        const resume = pending ? once(input, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
-        input.emit("prepare");
-        await resume;
-        return ok({ stateDir, runnerFor: () => ({ start: () => err("binary_missing") }) });
-      },
-    } } }));
+    const deps = value(buildTestDeps(config.config, noopLogger, { providerDeps: { cursor: cursorFolderDeps(cache, async () => {
+      const resume = pending ? once(input, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
+      input.emit("prepare");
+      await resume;
+    }) } }));
     let snapshot = deps.initialSnapshot;
     const server = createProxyServer(deps, () => snapshot);
     t.after(async () => {
@@ -186,9 +183,8 @@ for (const pending of [false, true]) {
     const address = server.address();
     assert.ok(address && typeof address === "object");
     assert.notEqual(address.port, 4141);
-    const pair = [join(stateDir, "cursor", String(address.port), "11111111-1111-4111-8111-111111111111"),
-      join(stateDir, "cursor-config", String(address.port), "11111111-1111-4111-8111-111111111111")];
-    for (const path of pair) await mkdir(path, { mode: 0o700, recursive: true });
+    const old = sweptCursorFolders(cache, address.port);
+    for (const path of old) await mkdir(path, { mode: 0o700, recursive: true });
     const send = () => fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
       method: "POST", signal: AbortSignal.timeout(4000), headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
@@ -202,29 +198,26 @@ for (const pending of [false, true]) {
     const response = await (reply ?? send());
     assert.equal(response.status, 503);
     await response.text();
-    for (const path of pair) assert.equal((await lstat(path)).isDirectory(), true);
+    for (const path of old) assert.equal((await lstat(path)).isDirectory(), true);
   });
 }
 
 it("starts Cursor on the owned port at the first valid request and keeps its record when off", async (t) => {
-  const stateDir = await mkdtemp(join(tmpdir(), "provider-lifecycle-"));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const entryPath = join(stateDir, "cursor-mcp.js");
-  await writeFile(entryPath, "// Fake Cursor MCP entry.");
   const first = parsed({ providers: { cursor: { enabled: false } } });
   const events: string[] = [];
-  const preparedPorts: number[] = [];
-  let workspacePreparations = 0;
+  const scopes: unknown[] = [];
+  let hostStarts = 0;
+  const fake = createFakeHost({ prepare: async () => {
+    hostStarts++;
+    return err("sdk_missing");
+  } });
   const built = buildTestDeps(first.config, { log: (_level, event) => events.push(event) }, {
     providerDeps: { cursor: {
-      prepare: async (port) => {
-        preparedPorts.push(port);
-        return ok({ stateDir, entryPath, runnerFor: () => ({ start: () => err("binary_missing") }) });
+      createHost: ({ scope }) => {
+        scopes.push(scope);
+        return fake.host;
       },
-      prepareWorkspaces: (...args: Parameters<typeof prepareCursorWorkspaces>) => {
-        workspacePreparations++;
-        return prepareCursorWorkspaces(...args);
-      },
+      stateDir: "/unused-fixture", clock: fake.clock,
     } },
   });
   assert.ok(built.ok);
@@ -263,13 +256,13 @@ it("starts Cursor on the owned port at the first valid request and keeps its rec
 
   const invalid = parsed({ anthropic: { baseUrl: "https://different.invalid" }, providers: { cursor: {} } });
   assert.deepEqual(deps.buildReloadSnapshot(invalid, first, snapshot), err("host"));
-  assert.deepEqual(preparedPorts, []);
+  assert.deepEqual(scopes, []);
   const on = reload({ maxConcurrentRuns: 1, allowPaidModels: false });
   assert.equal(await send(), 200);
-  assert.deepEqual(preparedPorts, []);
+  assert.deepEqual(scopes, []);
   assert.equal(await send("/v1/messages"), 503);
-  assert.deepEqual(preparedPorts, [address.port]);
-  assert.equal(workspacePreparations, 1);
+  assert.deepEqual(scopes, [address.port]);
+  assert.equal(hostStarts, 1);
   reload({ enabled: false });
   assert.equal(await send(), 400);
   assert.deepEqual(events.filter(event => event === "config_restart_required"), []);
@@ -280,8 +273,8 @@ it("starts Cursor on the owned port at the first valid request and keeps its rec
   assert.equal(again.config.providers.cursor.maxConcurrentRuns, 1);
   assert.equal(again.config.providers.cursor.binaryPath, undefined);
   assert.equal(again.config.providers.cursor.allowPaidModels, true);
-  assert.deepEqual(preparedPorts, [address.port]);
-  assert.equal(workspacePreparations, 1);
+  assert.deepEqual(scopes, [address.port]);
+  assert.equal(hostStarts, 1);
   assert.deepEqual(events.filter(event => event === "config_restart_required"), ["config_restart_required"]);
   const health = await fetch(`${url}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
   const body: unknown = await health.json();

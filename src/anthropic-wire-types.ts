@@ -23,7 +23,7 @@ export const AnthropicToolSchema = z
   })
   .passthrough();
 
-export const AnthropicMessageSchema = z
+const AnthropicMessageSchema = z
   .object({
     role: z.string(),
     content: z.union([z.string(), z.array(ContentBlock)]),

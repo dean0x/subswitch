@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { join } from "node:path";
 import { duplexPair } from "node:stream";
 import { createCursorHost, type CursorHostDeps, type CursorHostFault } from "../../src/cursor-host.js";
 import type { CursorHostClock } from "../../src/cursor-host-connection.js";
-import type { CursorHostFolders } from "../../src/cursor-host-folders.js";
+import { prepareCursorHostFolders, type CursorHostFolders } from "../../src/cursor-host-folders.js";
 import { cursorHostToParent, cursorParentToHost, type CursorHostToParent, type CursorParentToHost } from "../../src/cursor-host-protocol.js";
 import { err, ok, type Result } from "../../src/result.js";
 import type { CursorSdkDeps } from "../../src/server.js";
@@ -183,6 +184,19 @@ export const fakeCursorDeps = ({ host, clock }: Pick<ReturnType<typeof createFak
   ({ createHost: () => host, stateDir, clock });
 /** The provider deps of a relay that finds no SDK. */
 export const missingCursorSdkDeps = (): CursorSdkDeps => fakeCursorDeps(createFakeHost({ prepare: async () => err("sdk_missing") }));
+/** The provider deps of a relay that makes its real folders in the cache folder, and then finds no SDK. */
+export const cursorFolderDeps = (cache: string, beforeFolders: () => Promise<void> | void = () => {}): CursorSdkDeps => ({
+  createHost: ({ scope, sweep }) => createFakeHost({ prepare: async () => {
+    await beforeFolders();
+    const folders = await prepareCursorHostFolders({ XDG_CACHE_HOME: cache }, cache, { scope, sweep });
+    return folders.ok ? err("sdk_missing") : folders;
+  } }).host,
+  stateDir: join(cache, "subswitch"), clock: createClock().clock,
+});
+/** One folder of an old run store and one of each earlier Cursor folder. Only a permitted sweep removes them. */
+export const sweptCursorFolders = (cache: string, port: number): readonly string[] =>
+  [["cursor-sdk", String(port), "store"], ["cursor", String(port)], ["cursor-config", String(port)]]
+    .map((parts) => join(cache, "subswitch", ...parts, "11111111-1111-4111-8111-111111111111"));
 
 export const valueOf = <T>(result: Result<T, CursorHostFault>): T => {
   if (!result.ok) throw new Error(`The host client gave ${result.error}`);

@@ -19,7 +19,6 @@ import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type O
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { isTrustedBinaryFile, type AppBundleTrustFs, type LinkedBinaryTrustFs } from "./binary-trust.js";
 import { cursorKeyEnvPresence, probeCursorStoredSignIn, selectCursorAuth } from "./cursor-auth.js";
-import { createCursorCliProvider, type CursorCliDeps, type CursorStartup } from "./cursor-cli-provider.js";
 import type { CursorLegLimits } from "./cursor-handler.js";
 import { createCursorHost, type CursorHost, type CursorHostDeps } from "./cursor-host.js";
 import type { CursorHostClock } from "./cursor-host-connection.js";
@@ -27,12 +26,8 @@ import { cursorHostEnv, cursorHostHome, prepareCursorHostFolders, removeCursorHo
 import { createCursorLeg, createCursorView, type CursorLeg } from "./cursor-leg.js";
 import { CURSOR_SDK_CATALOG_JSON } from "./cursor-models.js";
 import { cursorRestartSettings, type CursorRestartSettings } from "./cursor-profile.js";
-import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
-import {
-  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
-} from "./cursor-runner.js";
 import { locateCursorSdk } from "./cursor-sdk-loader.js";
-import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
+import { createCliGroupOwner, type CliSpawn } from "./cli-process.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
 import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec } from "./api-key-reader.js";
@@ -209,8 +204,7 @@ export interface ProviderDepsById {
   readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
-  /** The CLI form is only for the old live check. With no deps, only the SDK route runs. */
-  readonly cursor: CursorCliDeps | CursorSdkDeps;
+  readonly cursor: CursorSdkDeps;
   readonly zai: ApiKeyLegDeps;
   readonly agy: {
     readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
@@ -422,12 +416,6 @@ const createKimiProvider = (provider: Config["providers"]["kimi"], logger: Logge
   });
 };
 
-export interface LiveCursorDeps extends CursorFolders {
-  readonly stateDir: string;
-  readonly binaryPath: string;
-  readonly runner: CursorRunner;
-}
-
 const liveCliBinaryFs = () => ({
   realpath: realpathSync.native, lstat: (path) => lstatSync(path), readlink: readlinkSync,
   checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(), platform: process.platform,
@@ -475,15 +463,6 @@ const signalAcpGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone
   catch (error) { return error instanceof Error && "code" in error && error.code === "ESRCH" ? "gone" : "unknown"; }
 };
 
-const signalCliGroup: SignalGroup = (pid, signal) => {
-  try {
-    return process.kill(-pid, signal);
-  } catch {
-    // A group can exit before a signal reaches it.
-    return false;
-  }
-};
-
 const acpProcessIdentity = { startTime: readAcpProcessStartTime, gone: (pid: number) => signalAcpGroup(pid, 0) === "gone" };
 const liveAcpBinaryFs = (): DevinRunnerIo["fs"] => {
   const fs = liveCliBinaryFs();
@@ -515,40 +494,6 @@ export const resolveLiveAgy = (
 /** Login can run only the version command. The runner checks the real file before the start. */
 export const checkAgyLoginVersion = (binaryPath: string | undefined, home: string, env: Readonly<NodeJS.ProcessEnv>) =>
   resolveLiveAgy(binaryPath, env).checkVersion(home);
-
-/** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
-const resolveLiveCursor = async (
-  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
-): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
-  const binary = resolveCursorBinary(binaryPath, env["PATH"], liveCliBinaryFs());
-  if (!binary.ok) return binary;
-  const stateDir = await subswitchStateDir(env, home);
-  if (!stateDir.ok) return err("state_folder");
-  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) =>
-    createCursorRunner(binary.value, folders, { env, spawn: spawnCli, signalGroup: signalCliGroup }),
-  });
-};
-
-export const liveCursorDeps = async (
-  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
-  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
-): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
-  const resolved = await resolveLiveCursor(binaryPath, env, home);
-  if (!resolved.ok) return resolved;
-  const { stateDir, binaryPath: resolvedPath, runnerFor } = resolved.value;
-  const folders = await prepareCursorFolders(stateDir, port);
-  if (!folders.ok) return folders;
-  return ok({ stateDir, binaryPath: resolvedPath, ...folders.value, runner: runnerFor(folders.value) });
-};
-
-/** The standalone commands own no conversations, workspaces or usage records. */
-export const liveCursorCommandDeps = async (options: Parameters<typeof liveCursorDeps>[0]) => {
-  const ready = await liveCursorDeps(options);
-  if (!ready.ok) return ready;
-  const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: () => {},
-    conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
-  return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
-};
 
 const CURSOR_HOST_ENTRY = fileURLToPath(new URL("./cursor-sdk-host.js", import.meta.url));
 
@@ -632,7 +577,7 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
 
 const bindCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean, logger: Logger,
   deps: ProviderDepsById["cursor"] = liveCursorSdkDeps()) =>
-  "prepare" in deps ? createCursorCliProvider(ownedPort, sweep, logger, deps) : createCursorProvider(ownedPort, sweep, logger, deps);
+  createCursorProvider(ownedPort, sweep, logger, deps);
 
 const acpSweepProcesses = { groupId: readRelayGroupId, startTime: readAcpProcessStartTime, signalGroup: signalAcpGroup };
 
