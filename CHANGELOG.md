@@ -8,7 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **BREAKING:** The Cursor route now uses the official Cursor SDK (`@cursor/sdk` 1.6.1, also named the Grok Build SDK). It does not use the Cursor command-line program.
+- **BREAKING:** The Cursor route uses the official SDK (`@cursor/sdk` 1.6.1), not the Cursor command-line program.
+  [Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build).
   A small live check with Claude Code and `cursor:grok-4.7` passed. Many parts have no live test yet. See the [live status](README.md#cursor-live-status).
   What you must do:
   1. Update Subswitch with npm. The install must include optional dependencies, which is the npm default.
@@ -44,7 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Removed
 
 - **BREAKING:** The Cursor route through the Cursor command-line program (`agent` or `cursor-agent`). Version 0.17.0 is the last version that has it.
-  After a new `subswitch serve`, the first Cursor request removes the old folders `cursor`, `cursor-cwd` and `cursor-config` in the Subswitch state folder.
+  When port cleanup is enabled, the first Cursor request removes the old `cursor/<port>` and `cursor-config/<port>` for its own port.
+  The shared folders and the files of other ports stay.
 - **BREAKING:** The model names `cursor:claude-opus-5-xhigh` and `cursor:claude-opus-5-max`. The SDK has no such form of the model without thinking.
   Use `cursor:claude-opus-5-thinking-xhigh` or `cursor:claude-opus-5-thinking-max`. The efforts `xhigh` and `max` of `cursor:claude-opus-5` now select these two.
 

@@ -280,7 +280,7 @@ The relay starts the Cursor SDK only for a valid Cursor Messages request that pa
 Cursor makes a key for this computer that is valid for 90 days. The SDK stores it in
 the file `.cursor/sdk/auth.json` of its private home folder, `cursor-sdk/home` in the state folder. Only the user can read this folder.
 Subswitch does not read the Cursor sign-in of other programs, and it does not use the macOS Keychain for Cursor.
-There is no logout command. To end the sign-in, delete the file and revoke the key in the Cursor dashboard.
+There is no logout command. To end the sign-in, delete the file and revoke the key in the [list of API keys](https://grok.com/dashboard/api-keys).
 Subswitch does not put the key or the text of an SDK error in a log, a reply or a report.
 `subswitch run-action` does not pass the Cursor key names to the program that it starts.
 
@@ -298,8 +298,11 @@ The SDK sends prompts, system text, tool definitions and tool results to Cursor 
 The list of account models comes from `api.cursor.com`. The SDK also sends its own telemetry to Cursor.
 Subswitch has no setting to turn this telemetry off.
 
-**Local files.** The conversation store of the SDK is in the state folder. Subswitch removes it when the child process ends.
-After a crash, the next Cursor start of a relay on the same port removes it.
+**Local files.** The SDK writes conversation data and transcripts to a private store under `cursor-sdk/<port>/store`.
+Subswitch removes the host's store when its child process ends.
+When port cleanup is enabled, it also removes that port's project under `cursor-sdk/home/.cursor/projects`.
+If the relay crashes, chat text can stay on disk until a Cursor start on the same port can safely remove it.
+The stored sign-in and the SDK's `.gitignore` can stay in the SDK home. The commands do not create chats or remove old chat files.
 See [Cursor data and local access](README.md#cursor-data-and-local-access).
 
 ## Devin CLI sign-in

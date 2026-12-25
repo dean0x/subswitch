@@ -1578,7 +1578,8 @@ A prompt can lose its record if the relay cannot put the record in the queue bef
 ## Cursor (Grok Build SDK)
 
 This route lets Claude Code use Grok and Composer models through your own Cursor plan.
-Subswitch uses the official Cursor SDK, `@cursor/sdk`, now also named the Grok Build SDK. It does not use the Cursor command-line program.
+[Cursor is now Grok Build](https://grok.com/news/cursor-is-now-grok-build).
+Subswitch uses the official SDK, `@cursor/sdk`. It does not use the Cursor command-line program.
 Claude Code still runs each tool with its own permissions. The model gets each result as a tool result.
 
 > **Cursor uses auto mode without a config block.** The route needs a sign-in before it sends a prompt.
@@ -1649,7 +1650,7 @@ For the service, use the stored sign-in in the default folder.
 
 1. In the folder `~/.cache/subswitch/cursor-sdk/home`, delete the file `.cursor/sdk/auth.json`.
    If you set `XDG_CACHE_HOME`, use the folder `subswitch/cursor-sdk/home` in it.
-2. Revoke the key in the list of API keys in your Cursor dashboard. Without this step, the key stays valid until its end date.
+2. Revoke the key in the [list of API keys](https://grok.com/dashboard/api-keys). Without this step, the key stays valid until its end date.
 
 After step 1, a tool call that waits can still get its result. Each new message gets HTTP 401.
 
@@ -1836,8 +1837,11 @@ Many subagents at the same time can send more requests than a person types. `max
 | `cursor-sdk/commands` | The same folders for `login`, `doctor` and `models` |
 | `cursor-usage/<port>` | The [usage records](#cursor-usage-and-cost) |
 
-Subswitch removes the conversation store when the child process ends. After a crash, the text of a conversation can stay on disk.
-The next Cursor start of a relay on the same port removes it.
+The SDK writes conversation data and transcripts to a private store under `cursor-sdk/<port>/store`.
+Subswitch removes the host's store when its child process ends.
+When port cleanup is enabled, it also removes that port's project under `cursor-sdk/home/.cursor/projects`.
+If the relay crashes, chat text can stay on disk until a Cursor start on the same port can safely remove it.
+The stored sign-in and the SDK's `.gitignore` can stay in the SDK home.
 
 ### Cursor configuration
 
