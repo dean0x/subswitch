@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { removeOldSignInCopies } from "./cursor-sdk-sign-in.js";
 import { sweepCursorStores } from "./cursor-sdk-stores.js";
@@ -35,6 +35,17 @@ const makePrivate = (path: string): boolean => {
   return isPrivateFolder(lstatSync(path));
 };
 
+/** The folders of the Cursor CLI route in earlier versions. No code uses them now. */
+const OLD_ROUTE_FOLDERS = ["cursor", "cursor-cwd", "cursor-config"];
+
+/** Remove what an earlier version left. A folder that is not private stays as it is and does not stop a start. */
+const removeOldRouteFolders = (stateDir: string): void => {
+  for (const name of OLD_ROUTE_FOLDERS) {
+    const folder = join(stateDir, name);
+    try { if (sweepCursorStores(folder)) rmdirSync(folder); } catch { /* The next start removes the rest. */ }
+  }
+};
+
 const outsideRepository = (path: string): Result<void, CursorFolderFault> => {
   const checked = checkStateOutsideRepository(path);
   return checked.ok ? checked : err(checked.error === "state_in_repository" ? checked.error : "state_folder");
@@ -59,7 +70,10 @@ export const prepareCursorHostFolders = async (
       if (!checked.ok) return checked;
     }
     removeOldSignInCopies(folders.home);
-    if (sweep() && !sweepCursorStores(stores)) return err("state_folder");
+    if (sweep()) {
+      if (!sweepCursorStores(stores)) return err("state_folder");
+      removeOldRouteFolders(stateDir.value);
+    }
     return makePrivate(folders.store) ? ok(folders) : err("state_folder");
   } catch {
     return err("state_folder");

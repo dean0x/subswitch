@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -50,6 +50,51 @@ it("removes old stores and keeps the sign-in, but not while another relay can be
   removeCursorHostStore(third);
   removeCursorHostStore(third);
   assert.equal(existsSync(third.store), false);
+});
+
+it("removes the folders of the earlier route and keeps the sign-in and each other folder", async (t) => {
+  const { base, root, ready, prepare } = fixture(t);
+  const { home } = await ready();
+  const state = join(root, "..");
+  const signIn = join(home, ".cursor/sdk/auth.json");
+  mkdirSync(join(home, ".cursor/sdk"), { recursive: true, mode: 0o700 });
+  writeFileSync(signIn, "sign-in", { mode: 0o600 });
+  const outside = join(base, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "keep"), "x");
+  const old = ["cursor", "cursor-cwd", "cursor-config"];
+  const kept = ["agy", "cursor-usage", "cursor-other", "cursor-sdk"];
+  const plant = (): void => {
+    for (const name of [...old, ...kept]) {
+      mkdirSync(join(state, name, "4141/inner"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(state, name, "4141/inner/file"), "x");
+    }
+    for (const name of old) symlinkSync(outside, join(state, name, "link"));
+  };
+  plant();
+  assert.equal((await prepare(false)).ok, true);
+  assert.deepEqual(readdirSync(state).sort(), [...old, ...kept].sort());
+  assert.equal((await prepare()).ok, true);
+  assert.deepEqual(readdirSync(state).sort(), [...kept].sort());
+  for (const name of kept) assert.equal(readFileSync(join(state, name, "4141/inner/file"), "utf8"), "x", name);
+  assert.equal(readFileSync(signIn, "utf8"), "sign-in");
+  assert.deepEqual(readdirSync(outside), ["keep"]);
+});
+
+it("leaves an earlier folder that is open to others or is a link, and still starts", async (t) => {
+  const { base, root, ready } = fixture(t);
+  await ready();
+  const state = join(root, "..");
+  const outside = join(base, "outside");
+  mkdirSync(outside, { mode: 0o700 });
+  mkdirSync(join(state, "cursor-cwd"), { mode: 0o700 });
+  chmodSync(join(state, "cursor-cwd"), 0o755);
+  for (const folder of [outside, join(state, "cursor-cwd")]) writeFileSync(join(folder, "keep"), "x");
+  symlinkSync(outside, join(state, "cursor"));
+  writeFileSync(join(state, "cursor-config"), "x");
+  await ready();
+  assert.deepEqual([readdirSync(outside), readdirSync(join(state, "cursor-cwd")), lstatSync(join(state, "cursor")).isSymbolicLink()], [["keep"], ["keep"], true]);
+  assert.equal(readFileSync(join(state, "cursor-config"), "utf8"), "x");
 });
 
 it("removes an old copy of the sign-in at each start, also of a command, and no other file", async (t) => {
