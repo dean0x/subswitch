@@ -12,7 +12,7 @@ const MINUTE_MS = 60_000;
 const HEARTBEAT_MS = 5_000;
 /** Kill the host before the relay stops its wait for the providers. */
 const STOP_MS = PROVIDER_SHUTDOWN_MS - 250;
-/** The limit of each operation. The host has its own shorter limits, so a host that passes one of these does not work. */
+/** The relay limit for each operation. This includes the full wait for a cancel answer. */
 export const CURSOR_HOST_DEADLINE_MS = {
   start: 30_000, create: 65_000, command: 10_000, cancel: 5_000, endAfterCancel: 10_000, close: 15_000,
   modelList: 35_000, login: 26 * MINUTE_MS, run: 24 * 60 * MINUTE_MS + 5 * MINUTE_MS, heartbeat: 15_000,
@@ -97,7 +97,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     if (over) return;
     over = true;
     deps.onEnd();
-    alive.clear();
+    clearHeartbeat();
     beat.clear();
     for (const operation of [...operations.values()]) operation.lost(lostCode());
     operations.clear();
@@ -109,7 +109,10 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     let stop = (): void => {};
     return { set(ms: number): void { stop(); stop = clock.after(ms, expire); }, clear(): void { stop(); } };
   };
-  const alive = timer(end);
+  const expireBeat = timer(end);
+  // Give the channel a turn to read an answer that was ready while the machine slept.
+  const alive = timer(() => { expireBeat.set(0); });
+  const clearHeartbeat = (): void => { alive.clear(); expireBeat.clear(); };
 
   // A failed start can have no pipes, so listen for its error first.
   child.on("error", () => { end(); deps.onExit(); exited(); });
@@ -170,15 +173,18 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
   });
 
   const beat = timer(() => {
-    beat.set(HEARTBEAT_MS);
-    post({ kind: "heartbeat" }, {
+    alive.set(CURSOR_HOST_DEADLINE_MS.heartbeat);
+    const posted = post({ kind: "heartbeat" }, {
       accept({ kind, operationId }) {
+        if (kind !== "heartbeat") return false;
         operations.delete(operationId);
-        alive.set(CURSOR_HOST_DEADLINE_MS.heartbeat);
-        return kind === "heartbeat";
+        clearHeartbeat();
+        if (!closing) beat.set(HEARTBEAT_MS);
+        return true;
       },
       lost() {},
     });
+    if (!posted.ok) end();
   });
 
   /** Cancel the run one time. The promise ends when the run is stopped. */
@@ -244,8 +250,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
         if (message.kind === "start_fault") return err(message.code);
         if (message.kind !== "ready") return undefined;
         ready = true;
-        alive.set(CURSOR_HOST_DEADLINE_MS.heartbeat);
-        beat.set(HEARTBEAT_MS);
+        if (!closing) beat.set(HEARTBEAT_MS);
         return ok(undefined);
       });
       if (!started.ok) end();
@@ -258,6 +263,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
         return ok(chat);
       });
     },
+    has: (chat: number): boolean => !closing && chats.has(chat),
     async check(chat: number): Answer<void> {
       if (!chats.has(chat)) return err("chat_ended");
       return request({ kind: "check", chat }, CURSOR_HOST_DEADLINE_MS.command, (message) => {
@@ -292,7 +298,7 @@ export const createCursorConnection = (deps: ConnectionDeps) => {
     /** Call this one time. The host cancels its runs and settles their waiters. A host that does not stop in time is killed. */
     stop(): Promise<void> {
       closing = true;
-      alive.clear();
+      clearHeartbeat();
       beat.clear();
       const limit = timer(() => { end(); exited(); });
       limit.set(STOP_MS);

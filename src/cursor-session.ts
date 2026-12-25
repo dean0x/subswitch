@@ -34,7 +34,7 @@ type Failure = Parameters<Parameters<StartSession>[0]["onFailure"]>[0];
 type PromptResult = Awaited<ReturnType<CursorSession["prompt"]>>;
 
 export interface CursorSessionOptions {
-  readonly host: Pick<CursorHost, "create" | "check" | "send" | "answer" | "cancel" | "close">;
+  readonly host: Pick<CursorHost, "create" | "has" | "check" | "send" | "answer" | "cancel" | "close">;
   readonly clock: Pick<CursorHostClock, "after">;
   readonly logger: Pick<Logger, "log">;
   readonly model: CursorChatOptions["model"];
@@ -82,6 +82,7 @@ export const startCursorSession = async (
   const created = await host.create({ model: options.model, tools });
   if (!created.ok) return err(toError(created.error));
   const chat = created.value;
+  const isOpen = (): boolean => host.has?.(chat) !== false;
   // The slot can go while the host makes the chat. An abort then has no event for a new listener.
   if (signal.aborted) {
     await host.close(chat);
@@ -191,6 +192,10 @@ export const startCursorSession = async (
 
   const session: CursorSession = {
     bridgeName: "cursor",
+    resume: {
+      isOpen,
+      replaceOnCheckError: (error) => error === "chat_ended" || (error === "host_stopped" && !isOpen()),
+    },
     async checkControls(phase) {
       if (typeof phase !== "string") {
         // The engine asks with the tool names at the moment when it closes the call window.
@@ -201,6 +206,7 @@ export const startCursorSession = async (
       if (overBudget()) return err("conversation_tokens_exceeded");
       if (phase !== "prompt") return ok(undefined);
       if (!signInChecked) {
+        if (!isOpen()) return err("chat_ended");
         const checked = await host.check(chat);
         if (!checked.ok) return err(toError(checked.error));
       }
@@ -226,7 +232,7 @@ export const startCursorSession = async (
     stop: () => stopped ??= (async () => {
       if (active !== undefined) endRun(active);
       // The counts of a cancelled run come with its end. The engine writes its record after this.
-      await Promise.all([host.close(chat), playing?.catch(() => {})]);
+      await Promise.all([isOpen() ? host.close(chat) : undefined, playing?.catch(() => {})]);
     })(),
     rotation: {
       due: () => active !== undefined && (usage.lastStep() >= rotateModelSteps

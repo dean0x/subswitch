@@ -47,6 +47,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
   let pending = deferred<Awaited<ReturnType<AcpSession<"sample_error">["prompt"]>>>();
   let cleanup = Promise.resolve();
   let rotationDue = false;
+  let promptCheck: "sample_error" | undefined;
   let carry = { tokens: 0 };
   const rotation = { due: () => rotationDue, carry: () => carry };
   type Usage = NonNullable<AcpSession["usage"]>;
@@ -59,7 +60,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
     rotation, usage,
     bridgeName: "ssabcdefghijklmnop", checkControls: async phase => {
       if (phase === "answer") await beforeAnswer?.();
-      return ok(undefined);
+      return phase === "prompt" && promptCheck !== undefined ? err(promptCheck) : ok(undefined);
     },
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
@@ -81,6 +82,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
   return { session, context, operations, prompts, update, call, lose, answers,
     setRotation: (due: boolean, next: Carry) => { rotationDue = due; carry = next; },
     setCleanup: (promise: Promise<void>) => { cleanup = promise; },
+    refusePromptCheck: () => { promptCheck = "sample_error"; },
     setFinal: (next: Usage["final"]) => { final = next; },
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
@@ -165,6 +167,22 @@ const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void, promp
   const blocks = text === "" ? [call] : [{ type: "text", text }, call];
   return { ...start, id: call.id, history: [...start.history, assistant(blocks)] };
 };
+
+it("returns a prompt check fault for a session with no replacement option", async () => {
+  const h = rig();
+  const first = await begin(h);
+  first.peer.text("answer");
+  first.peer.end();
+  await tick();
+  first.peer.refusePromptCheck();
+
+  const next = h.submit([...first.history, assistant("answer"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+
+  assert.deepEqual(next.errors, [["sample_error", undefined]]);
+  assert.deepEqual([h.peers.length, first.peer.prompts.length], [1, 1]);
+});
 
 const oneSlot = { maxConversations: 1, maxActivePrompts: 1 };
 

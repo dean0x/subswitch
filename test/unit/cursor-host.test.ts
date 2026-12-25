@@ -294,16 +294,44 @@ it("limits the time to close a chat and the full time of a run", async () => {
   assert.equal(fake.longest(), (24 * 60 + 5) * 60_000);
   fake.child().emit(chat, COMPLETED);
   await settle();
-  assert.equal(fake.longest(), 15_000);
+  assert.equal(fake.longest(), 5_000);
 });
 
-it("stops a host that gives no heartbeat answer for 15 s", async () => {
+it("keeps the host when the clock jumps between heartbeats", async () => {
   const fake = createFakeHost();
   const chat = await fake.chat();
-  const run = await fake.run(chat);
   await fake.advance(60_000);
-  assert.equal(fake.child().commands.filter(({ kind }) => kind === "heartbeat").length, 12);
-  fake.muted.add("heartbeat");
+  const beats = () => fake.child().commands.filter(({ kind }) => kind === "heartbeat").length;
+  assert.equal(beats(), 12);
+
+  await fake.jump(60_000);
+
+  assert.deepEqual([fake.child().kills(), beats(), codeOf(await fake.host.check(chat))], [0, 13, "ok"]);
+  await fake.host.stop();
+});
+
+it("keeps the host if the heartbeat answer is ready when the clock jumps", async () => {
+  const fake = createFakeHost({ mute: ["heartbeat"] });
+  const chat = await fake.chat();
+  await fake.advance(5_000);
+  const child = fake.child();
+  const beat = child.last("heartbeat");
+  setImmediate(() => { child.reply(beat, { kind: "heartbeat" }); });
+
+  await fake.jump(60_000);
+  await fake.advance(0);
+
+  assert.deepEqual([child.kills(), codeOf(await fake.host.check(chat))], [0, "ok"]);
+  await fake.host.stop();
+});
+
+it("stops the host 15 s after it sends an unanswered heartbeat", async () => {
+  const fake = createFakeHost({ mute: ["heartbeat"] });
+  const chat = await fake.chat();
+  const run = await fake.run(chat);
+  await fake.advance(5_000);
+  assert.equal(fake.child().last("heartbeat").kind, "heartbeat");
+
   await fake.advance(14_999);
   assert.equal(fake.child().kills(), 0);
   await fake.advance(1);

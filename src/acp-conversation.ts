@@ -59,6 +59,12 @@ export interface AcpSession<E extends string = never, H = never, C extends AcpCa
   /** The model that the session named. */
   readonly resolvedModel?: () => string | undefined;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
+  /** Permit one new session for an idle chat before its next prompt. */
+  readonly resume?: {
+    /** Read only local state. If false, stop must not wait for the backend. */
+    readonly isOpen: () => boolean;
+    readonly replaceOnCheckError: (error: E | AcpConversationError) => boolean;
+  };
   /** A successful result confirms that the run has stopped. The session can still accept a new prompt. */
   readonly prompt: (text: string, timeoutMs: number | undefined) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
@@ -364,7 +370,8 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
 
   type Event =
     | { readonly type: "request"; readonly body: AcpRequest; readonly reply: Reply;
-        readonly tail: readonly AcpHistoryMessage[]; readonly key: AcpHistoryKey; readonly base: AcpHistoryKey;
+        readonly history: readonly AcpHistoryMessage[]; readonly tail: readonly AcpHistoryMessage[];
+        readonly key: AcpHistoryKey; readonly base: AcpHistoryKey;
         readonly deadlineAt: number | undefined }
     | { readonly type: "disconnect" | "window" | "idle_deadline" | "cancel_deadline" | "shutdown" }
     | { readonly type: "permission_rejected"; readonly id: string | undefined; readonly reason: "late_tool_call" | undefined; readonly ownTool: boolean }
@@ -822,7 +829,8 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     }
     return ok(undefined);
   };
-  const attest = (slot: Slot, turn: Turn, check: Parameters<Session["checkControls"]>[0], next: () => void): void => {
+  const attest = (slot: Slot, turn: Turn, check: Parameters<Session["checkControls"]>[0], next: () => void,
+    recover?: (error: Failure) => boolean): void => {
     const session = slot.session;
     if (session === undefined) { stop(slot, "process_exited"); return; }
     const state = slot.state;
@@ -830,7 +838,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       if (slot.turn !== turn || slot.state !== state) return;
       if (!result.ok) {
         if (result.error === "builtin_tool_blocked") violate(slot, "controls_check");
-        else stop(slot, result.error);
+        else if (recover?.(result.error) !== true) stop(slot, result.error);
         return;
       }
       next();
@@ -927,7 +935,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     slot.turn = turn;
     return turn;
   };
-  const prompt = (slot: Slot, turn: Turn, reply: Reply, text: string, deadlineAt?: number): void => {
+  const prompt = (slot: Slot, turn: Turn, reply: Reply, text: string, deadlineAt?: number, replace?: () => void): void => {
     const session = slot.session;
     if (session === undefined) { stop(slot, "process_exited"); return; }
     phase(slot, { type: "preparing", reply });
@@ -941,6 +949,8 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       if (reply.signal.aborted) { stop(slot); return; }
       const left = remaining();
       if (left <= 0) { stop(slot, "turn_timeout"); return; }
+      // No wait separates this local check from the send. A fault after the send is final.
+      if (replace !== undefined && session.resume?.isOpen() === false) { replace(); return; }
       phase(slot, { type: "streaming", reply });
       turn.inputBytes = Buffer.byteLength(text);
       turn.segment.inputBytes = turn.inputBytes;
@@ -951,6 +961,10 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
         (result) => dispatch(slot, { type: "end", turn, result }),
         () => { if (slot.turn === turn) stopAt(slot, "prompt_failed"); },
       );
+    }, (error) => {
+      if (replace === undefined || session.resume?.replaceOnCheckError(error) !== true) return false;
+      replace();
+      return true;
     });
   };
   const checkResults = (slot: Slot, turn: Turn, body: AcpRequest, tail: readonly AcpHistoryMessage[]) => {
@@ -998,7 +1012,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     });
   };
   const admit = (slot: Slot, event: Extract<Event, { type: "request" }>): TurnOutcome => {
-    const { body, reply, tail, key, base, deadlineAt } = event;
+    const { body, reply, history, tail, key, base, deadlineAt } = event;
     const state = slot.state;
     if (state.type !== "held" && state.type !== "idle") return err("conversation_busy");
     if (slot.tools.digest !== body.toolDigest) return refuse(slot, "tool_list_changed");
@@ -1017,14 +1031,20 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
       // last user message. Its prefix can even be empty. Lock only the matched history.
       turn.keys.add(state.key);
       if (state.cancelled !== undefined) turn.keys.add(state.cancelled.assistant);
-      if (evict === undefined) {
-        prompt(slot, turn, reply, text);
-        listen(slot, reply);
-      } else {
+      const resumeEnd = slot.session?.resume === undefined ? undefined : now() + limits.requestTimeoutMs;
+      const replace = resumeEnd === undefined ? undefined : () => {
+        if (reply.signal.aborted) { stop(slot); return; }
+        if (now() >= resumeEnd) { stop(slot, "turn_timeout"); return; }
+        const started = startConversation(slot.model, body, history, key, base, reply, slot, resumeEnd);
+        if (!started.ok) stop(slot, started.error, false, true, started.detail);
+      };
+      const run = () => { prompt(slot, turn, reply, text, resumeEnd, replace); };
+      if (evict === undefined) run();
+      else {
         phase(slot, { type: "preparing", reply });
-        waitForEviction(slot, evict, () => { prompt(slot, turn, reply, text); });
-        listen(slot, reply);
+        waitForEviction(slot, evict, run);
       }
+      listen(slot, reply);
       return ok(undefined);
     }
     const turn = slot.turn;
@@ -1295,16 +1315,27 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     if (matched !== undefined && (matched.state.type === "held" || !hasResults)) {
       const due = rotation && matched.state.type === "held" && matched.session?.rotation?.due() === true;
       if (!due && !acpListGrew(matched.tools, body)) {
-        return dispatch(matched, { type: "request", body, reply, tail: newTail, key: key.value, base: priorKey.value, deadlineAt });
+        return dispatch(matched, { type: "request", body, reply, history, tail: newTail, key: key.value, base: priorKey.value, deadlineAt });
       }
       const admitted = admitReplacement(matched, body, newTail);
       if (!admitted.ok) return admitted;
       replaced = matched;
     }
+    return startConversation(model, body, history, key.value, priorKey.value, reply, replaced, deadlineAt);
+  };
+
+  function startConversation(model: string, body: AcpRequest, history: readonly AcpHistoryMessage[], key: AcpHistoryKey,
+    base: AcpHistoryKey, reply: Reply, replaced: Slot | undefined, deadlineAt: number | undefined): AcpSubmitResult<E> {
     if (!history.some(({ role }) => role === "user")) return err("invalid_request");
     if (startRetry !== undefined && now() < startRetry.at) {
       const { error, detail } = startRetry;
       return { ok: false, error, ...(detail === undefined ? {} : { detail }) };
+    }
+    // An idle session with no backend takes no place under the caps.
+    for (const slot of slots) {
+      if (slot === replaced || slot.state.type !== "idle" || slot.session?.resume?.isOpen() !== false) continue;
+      stop(slot, undefined, false);
+      slots.delete(slot);
     }
     // The replaced session ends before the new one starts. It gives its place under each cap to the new one.
     const current = [...slots].filter((slot) => slot !== replaced);
@@ -1341,10 +1372,12 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     const previous = policy.restartKeepsLimits && replaced?.state.type === "held" ? replaced.turn : undefined;
     const budget = previous === undefined ? undefined : { ...previous.budget,
       outputBytes: previous.budget.outputBytes + previous.bufferedBytes };
-    start(slot, body, key.value, text.value, reply, { evict, budget, previous: rotation ? replaced?.session : undefined, deadlineAt });
-    if (replaced !== undefined) slot.turn?.keys.add(priorKey.value);
+    const locks = replaced?.state.type === "preparing" ? replaced.turn?.keys : undefined;
+    start(slot, body, key, text.value, reply, { evict, budget, previous: rotation ? replaced?.session : undefined, deadlineAt });
+    if (replaced !== undefined) slot.turn?.keys.add(base);
+    for (const lock of locks ?? []) slot.turn?.keys.add(lock);
     return ok(undefined);
-  };
+  }
   /** End the held run that this body answers. A route calls it for a request that it refuses before the submit. */
   const endHeldBy = (input: unknown): void => {
     const envelope = readAcpEnvelope(input);

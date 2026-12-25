@@ -35,6 +35,17 @@ const createClock = () => {
     clock, pending: () => timers.length,
     /** The time to the last timer. */
     longest: () => Math.max(0, ...timers.map(({ at }) => at - now)),
+    /** Run all overdue timers before the channel reads its next message. */
+    async jump(ms: number): Promise<void> {
+      now += ms;
+      const due = timers.filter(({ at }) => at <= now).sort((a, b) => a.at - b.at);
+      for (const next of due) {
+        if (!timers.includes(next)) continue;
+        timers = timers.filter((other) => other !== next);
+        next.run();
+      }
+      await settle();
+    },
     /** Run each timer at its own time, and let its messages arrive before the next one. */
     async advance(ms: number): Promise<void> {
       const target = now + ms;

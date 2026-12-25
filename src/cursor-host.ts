@@ -19,6 +19,8 @@ type ToolResult = Extract<CursorParentToHost, { kind: "answer" }>["result"];
  */
 export interface CursorHost {
   create(options: CursorChatOptions): Answer<number>;
+  /** Tell if the chat still has a local host connection. This does not check the sign-in. */
+  has?(chat: number): boolean;
   /** Check before a new turn that the sign-in of the chat is still there. The answer is a fault after a sign-out or a new sign-in. */
   check(chat: number): Answer<void>;
   /** Start a run. Read its events with next(). A chat has one run at a time. */
@@ -113,6 +115,7 @@ export const createCursorHost = (deps: CursorHostDeps): CursorHost => {
 
   return {
     create: (options) => withSignIn((host) => host.create(++lastChat, options)),
+    has: (chat) => connection?.has(chat) === true,
     async check(chat) {
       const auth = deps.auth();
       return auth.ok ? connection?.check(chat) ?? chatEnded : auth;
