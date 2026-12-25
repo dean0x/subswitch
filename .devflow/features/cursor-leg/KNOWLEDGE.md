@@ -12,7 +12,7 @@ updated: 2026-12-25
 
 ## Rules
 - **KB-INV-1** The SDK runs only in the host child process (`src/cursor-sdk-host.ts`). The relay never evaluates SDK code. Only `src/cursor-sdk-loader.ts` names the package, and only `src/server.ts` starts the host (`liveCursorHostDeps`). Source guards check both.
-- **KB-INV-2** The host gets a closed env: `USER`, `LOGNAME`, `LANG`, `LC_*`, `TMPDIR`, a private `HOME`, a `PATH` with no program, `NO_OPEN_BROWSER` and the compiled model catalog. A key from `CURSOR_API_KEY` goes only in the `hello` message of the private channel (descriptor 3).
+- **KB-INV-2** The host gets a closed env: `USER`, `LOGNAME`, `LANG`, `LC_*`, `TMPDIR`, a private `HOME`, a `PATH` with no program, `CURSOR_DATA_DIR` (the private store of the host), `NO_OPEN_BROWSER` and the compiled model catalog. A key from `CURSOR_API_KEY` goes only in the `hello` message of the private channel (descriptor 3).
 - **KB-INV-3** `blockPrograms` runs in the host before any foreign code loads. Each program start fails as "not found". No caller value goes into a start.
 - **KB-INV-4** No SDK text, key or SDK ID leaves the host. The channel carries closed codes, model text, tool calls, counts and the sign-in URL. Replies and logs use fixed rows.
 - **KB-INV-5** `src/cursor-sdk-errors.ts` has the only read of SDK error text, one phrase check that gives a yes or a no. A known error code comes before the error class.
@@ -100,13 +100,15 @@ A new SDK version needs a review of each fact that this file gives about the SDK
 
 One JSON message for each line, on descriptor 3, in both directions. Each schema is strict. Limits are in `CURSOR_CHANNEL_LIMITS`. Each command has a higher operation ID than the last one. Each host has a generation number, and the reader discards messages of an old generation. A wrong form, order or generation stops the host, because after it no message can be trusted.
 
-The connection gives each operation its own deadline (`CURSOR_HOST_DEADLINE_MS`). The host has shorter limits, so a passed deadline means a broken host. A heartbeat finds a host that hangs. The channel reader never waits for a client: a slow client that fills its queue loses its run (`client_too_slow`), and the other chats go on.
+The connection gives each operation its own deadline (`CURSOR_HOST_DEADLINE_MS`). The host has shorter limits, so a passed deadline means a broken host. A heartbeat finds a host that hangs. Its limit counts from the moment when the heartbeat goes out, so a clock jump between two heartbeats does not stop a healthy host. The channel reader never waits for a client: a slow client that fills its queue loses its run (`client_too_slow`), and the other chats go on.
 
 ### The host
 
 The parent gives three folders below `<state>/cursor-sdk`: a shared `home`, and for each scope a `cwd`, a `path` with no program and a `store/<uuid>`. The scope is the relay port, or `commands`. The home is shared so that one login serves each relay. The store is for one host, and the client removes it when the process is gone.
 
-A relay sweeps the stores of its own port before the first start, because a crash can leave chat text on disk. It does not sweep when it took the port in a handover, because the old relay can still use its store. The same sweep removes the folders `cursor`, `cursor-cwd` and `cursor-config` that earlier versions left. A command never sweeps, because another command can run at the same time.
+A relay sweeps the stores of its own port before the first start, because a crash can leave chat text on disk. It does not sweep when it took the port in a handover, because the old relay can still use its store. The same sweep removes `cursor/<port>` and `cursor-config/<port>` of its own port, which earlier versions left. It keeps the shared parents, `cursor-cwd` and the folders of other ports, because a relay of version 0.17.0 can still use them. A command never sweeps, because another command can run at the same time.
+
+The SDK writes a transcript of each chat below `CURSOR_DATA_DIR`, so it goes away with the store. One path of SDK 1.6.1 always uses `HOME`. So the sweep and the stop also remove `home/.cursor/projects/<name of this cwd>`. After a handover the project folder stays. The stored sign-in never moves.
 
 The host is not a sandbox of the operating system. It limits what the SDK does by default. It does not stop hostile code with the rights of the user. State this limit in each public text about the route.
 
@@ -144,7 +146,7 @@ The SDK lets the model read the form of a tool before its first use. The host do
 
 **Start.** `CursorHost.create` checks the sign-in, finds the SDK, makes the folders, starts the child and sends `hello`. Requests at the same time share one start.
 
-**Later prompt.** The session calls `host.check` before each prompt after the first. After a sign-out, the next prompt gets `signed_out`, but a held call still takes its result. After a new sign-in, an old chat is not used, because its agent keeps the old key.
+**Later prompt.** The session calls `host.check` before each prompt after the first. After a sign-out, the next prompt gets `signed_out`, but a held call still takes its result. After a new sign-in, an old chat is not used, because its agent keeps the old key. If the host or the sign-in of an idle chat is gone, the engine starts a new chat with the full history in the same request (`AcpSession.resume`). It does this only before the prompt goes out. A fault after the send is final. An idle chat with no host takes no slot.
 
 **Cancel.** A client close cancels the run one time. The chat is busy until the SDK confirms the end. If the SDK does not confirm in 5 s, the host stops, because the run can still use the account. All its chats end.
 
