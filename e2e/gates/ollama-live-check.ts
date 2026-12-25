@@ -66,8 +66,11 @@ const elapsed = (start: number) => Math.round(performance.now() - start);
 const user = (content: string) => ({ role: "user", content });
 const ASK = "Reply with one short word.";
 const SMALL_CONTEXT = 512;
-/** Ollama never drops the only message. So each turn is short, and only the total is larger than the small context. */
-const LONG_HISTORY = Array.from({ length: 41 }, (_, turn) => ({ role: turn % 2 === 0 ? "user" : "assistant", content: " word".repeat(50) }));
+/**
+ * Ollama never drops the only message. So each turn is short, and only the total is larger than the context.
+ * Ollama raises the context of a vision model to at least 2048. So the total is about 4000 words.
+ */
+const LONG_HISTORY = Array.from({ length: 81 }, (_, turn) => ({ role: turn % 2 === 0 ? "user" : "assistant", content: " word".repeat(50) }));
 const message = (content = ASK, model = QUALIFIED) => ({ model, max_tokens: 64, messages: [user(content)] });
 const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const object = (value: unknown) => isPlainObject(value) ? value : {};

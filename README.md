@@ -1262,7 +1262,9 @@ All timeout values are whole milliseconds.
 
 - A model can change between the last check and the chat. The two operations are separate.
   The relay ends the reply if it detects remote use, but it cannot take back a prompt.
-  It then refuses later chats with that model. The relay saves this block within about 60 s. A restart before the save removes it.
+  It then refuses later chats with that model. The next refresh saves this block, usually within about 60 s.
+  A restart before the save removes the block. If the save fails, a restart also removes it.
+  The block also ends when the model leaves the Ollama list, or when the model, the Ollama version, or the Subswitch version changes.
 - We compared the source text of Ollama 0.40.23 to 0.40.26. A newer 0.40 release can act differently.
   For example, it can cut a long prompt with no error. Subswitch does not find such a cut.
 - An unverified request field or reply field can stop the request or reply.
