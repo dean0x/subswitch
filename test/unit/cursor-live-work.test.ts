@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { LIVE_PARTS, WORK_CAPS, WORK_ROWS } from "../../e2e/gates/cursor-live-parts.js";
-import { sizesNear } from "../../e2e/gates/cursor-live-check.js";
+import { filesMatch, sizesNear } from "../../e2e/gates/cursor-live-check.js";
 import type { Permitted, WorkId } from "../../e2e/gates/cursor-live-scenarios.js";
 import { CHAIN, COMMAND, OTHER_MODELS, prepareWork } from "../../e2e/gates/cursor-live-work.js";
 
@@ -150,6 +150,28 @@ it("names the three other models in each of their forms", () => {
   assert.deepEqual(OTHER_MODELS.map(({ alias, id, effortParam, usage }) => [alias, id, effortParam, usage]), [
     ["cursor:grok-4.6", "grok-4.6", "effort", "cursor-grok-4.6-low"], ["cursor:grok-4.5", "grok-4.5", "effort", "cursor-grok-4.5-low"],
     ["cursor:composer-2.5", "composer-2.5", undefined, "composer-2.5"]]);
+});
+
+it("finds a changed byte, an extra file, an absent file and a link in the work folder", async (t) => {
+  const s = await sample(t, "E1");
+  const files = s.files ?? new Map<string, string>();
+  const path = (name: string) => join(s.work, name);
+  assert.equal(await filesMatch(s.work, files), false, "The task is not done yet");
+  for (const [name, text] of files) await writeFile(path(name), text);
+  assert.equal(await filesMatch(s.work, files), true);
+  const alpha = files.get("alpha.txt") ?? "";
+  for (const text of [alpha.replace("The", "the"), `${alpha}\n`, alpha.slice(0, -1)]) {
+    await writeFile(path("alpha.txt"), text);
+    assert.equal(await filesMatch(s.work, files), false);
+  }
+  await writeFile(path("alpha.txt"), alpha);
+  await writeFile(path("extra.txt"), "");
+  assert.equal(await filesMatch(s.work, files), false);
+  await rm(path("extra.txt"));
+  await rename(path("alpha.txt"), join(s.work, "..", "alpha.txt"));
+  assert.equal(await filesMatch(s.work, files), false);
+  await symlink(join(s.work, "..", "alpha.txt"), path("alpha.txt"));
+  assert.equal(await filesMatch(s.work, files), false);
 });
 
 it("compares the reported size with the exact counts of each step", () => {

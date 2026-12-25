@@ -239,7 +239,7 @@ async function checkUsage(stateDir: string, port: number, { model, mayStop }: { 
 }
 
 /** Compare each folder entry with the expected files. An extra entry, a link or another text is a change. */
-async function filesMatch(work: string, files: ReadonlyMap<string, string>): Promise<boolean> {
+export async function filesMatch(work: string, files: ReadonlyMap<string, string>): Promise<boolean> {
   const names = await readdir(work).catch(() => [] as string[]);
   if (names.length !== files.size) return false;
   for (const [name, text] of files) {

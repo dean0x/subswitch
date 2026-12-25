@@ -58,8 +58,8 @@ type DryRunOptions = Pick<Extract<CheckOptions, { mode: "dry-run" }>, "clock" | 
   readonly parent?: string;
 };
 
-const fakeClient = (name: string) => ({ command: process.execPath, args: ["--import", import.meta.resolve("tsx"), "--import",
-  import.meta.resolve("./network-guard.mjs"), fileURLToPath(new URL(`../../e2e/gates/${name}.ts`, import.meta.url))] });
+export const fakeClient = (name: string, ...modes: readonly string[]) => ({ command: process.execPath, args: ["--import", import.meta.resolve("tsx"), "--import",
+  import.meta.resolve("./network-guard.mjs"), fileURLToPath(new URL(`../../e2e/gates/${name}.ts`, import.meta.url)), ...modes] });
 
 export async function fixture(options: DryRunOptions = {}) {
   const { part = 1, clock, signal, client = fakeClient(part === 2 ? "cursor-live-work-client" : "cursor-live-fake-client") } = options;

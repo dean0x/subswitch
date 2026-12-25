@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import type { CheckCode } from "../../e2e/gates/cursor-live-check.js";
 import type { FakeSdkSendScript } from "../helpers/cursor-fake-sdk.js";
-import { fixture, workScripts, workSends } from "../helpers/cursor-live-dry-run.js";
+import { fakeClient, fixture, workScripts, workSends } from "../helpers/cursor-live-dry-run.js";
 
 type Send = FakeSdkSendScript["sends"][number];
 type Id = keyof typeof workSends;
@@ -23,6 +23,13 @@ const cases: readonly { readonly name: string; readonly id: Id; readonly code: C
   { name: "a subagent that uses another tool", id: "E2", code: "tool_call",
     sends: [workSends.E2[0], [["tool", "one", "one", "Bash", { command: "wc -l < lines.txt" }], ["hang"]], workSends.E2[2]] },
 ];
+
+it("stops part 2 when a file is in the work folder that the task does not have", async (t) => {
+  const site = await fixture({ part: 2, client: fakeClient("cursor-live-work-client", "extra-file") });
+  t.after(site.remove);
+  const report = await site.run();
+  assert.deepEqual(report.scenarios.map(({ id, code }) => [id, code]), [["E1", "files_changed"]]);
+});
 
 for (const { name, id, code, sends } of cases) {
   it(`stops part 2 on ${name}, and starts no later scenario`, async (t) => {
