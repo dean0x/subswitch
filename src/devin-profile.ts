@@ -14,6 +14,8 @@ export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "hol
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
 const wrapperName = "mcp_call_tool", listServers = "mcp_list_servers", listTools = "mcp_list_tools";
 const MAX_ERROR_PARTS = 8;
+const MAX_KEPT_TEXT = 256;
+const inputNames = ["server_name", "tool_name"] as const;
 const acceptedNames: ReadonlySet<unknown> = new Set([wrapperName, listServers, listTools]);
 const nameKey = "cognition.ai/inferenceToolName";
 const inferenceName = (call: ObjectValue | undefined): unknown => ownValue(object(call?._meta), nameKey);
@@ -31,12 +33,18 @@ const bridgeTool: Policy["bridgeTool"] = (call, bridge) => {
   const tool = input.tool_name;
   return input.server_name === bridge && typeof tool === "string" && isToolName(tool) ? tool : undefined;
 };
-// Do not keep the arguments of a client tool.
+// The relay keeps the parts of each call. This text replaces a long value. It is no valid name of a tool or a server.
+const NOT_KEPT = "(not kept)";
+const keptText = (value: unknown): string => typeof value === "string" && value.length <= MAX_KEPT_TEXT ? value : NOT_KEPT;
+const isEmpty = (value: unknown): boolean => value == null || (typeof value === "object" && Object.keys(value).length === 0);
+/** Keep the names in the input, and if it has other fields. Do not keep the arguments of a client tool. */
 const keptInput = (name: unknown, input: unknown, bridge: string): unknown => {
   const fields = object(input);
-  if (fields === undefined) return input;
-  if (name === wrapperName) return { server_name: fields.server_name, tool_name: fields.tool_name };
-  return directTool(name, bridge) === undefined ? input : {};
+  if (fields === undefined) return isEmpty(input) ? input : NOT_KEPT;
+  if (directTool(name, bridge) !== undefined) return {};
+  const names = Object.fromEntries(inputNames.flatMap(key => Object.hasOwn(fields, key) ? [[key, keptText(fields[key])]] : []));
+  const hasOthers = name !== wrapperName && Object.keys(fields).length > Object.keys(names).length;
+  return hasOthers ? { ...names, [NOT_KEPT]: true } : names;
 };
 const hasToolIdentity = (call: ObjectValue): boolean =>
   call.name !== undefined || call.rawInput !== undefined || inferenceName(call) !== undefined;
@@ -48,7 +56,7 @@ const partialCalls: AcpPartialCalls = {
     const names = [update.name, prior?.name, inferenceName(prior)].filter(name => name != null);
     const name = names.find(name => name !== inference) ?? names[0];
     const input = update.rawInput ?? prior?.rawInput;
-    return { ...(name === undefined ? {} : { name }), ...(inference == null ? {} : { _meta: { [nameKey]: inference } }),
+    return { ...(name === undefined ? {} : { name: keptText(name) }), ...(inference == null ? {} : { _meta: { [nameKey]: keptText(inference) } }),
       ...(input == null ? {} : { rawInput: keptInput(inference, input, bridge) }) };
   },
   awaitsInput: (call, bridge) => {
@@ -77,7 +85,6 @@ const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windo
   return true;
 };
 
-const isEmpty = (value: unknown): boolean => value == null || (typeof value === "object" && Object.keys(value).length === 0);
 // A failed call can give an error text. An input, a place, a changed file or a terminal is a sign that a tool ran.
 const onlyErrorText = (value: unknown): boolean => value == null || (Array.isArray(value) && value.length <= MAX_ERROR_PARTS && (value as readonly unknown[]).every(item => {
     const part = object(item), text = object(part?.content);
@@ -92,8 +99,11 @@ const isClientCall = (parts: ObjectValue, bridge: string): boolean => {
   return names.length > 0 && names.every(name => isClientName(name, bridge))
     && (server === undefined || server === bridge || !names.some(name => acceptedNames.has(name)));
 };
-const namesOwnTool = (parts: ObjectValue, bridge: string): boolean =>
-  (namesOf(parts).length > 0 || !isEmpty(parts.rawInput)) && !isClientCall(parts, bridge);
+// Devin asks for its MCP calls with only the ID. A request with one of these facts and no name is for a different tool.
+const describesWork = (request: ObjectValue): boolean =>
+  request.kind != null || request.rawOutput != null || !isEmpty(request.content) || !isEmpty(request.locations);
+const namesOwnTool: NonNullable<Policy["namesOwnTool"]> = (parts, bridge, request) =>
+  (namesOf(parts).length > 0 || !isEmpty(parts.rawInput) || (request !== undefined && describesWork(request))) && !isClientCall(parts, bridge);
 const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string): AcpReportClass => {
   if (isClientCall(parts, bridge)) return "client";
   // A cancelled tool did start. A failed one can also be a wrong name.

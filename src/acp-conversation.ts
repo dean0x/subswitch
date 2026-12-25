@@ -8,7 +8,7 @@ import {
 import { createAcpFailures } from "./acp-failures.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpAgentBudget, AcpClientError, AcpPartialCalls, AcpPermissionDecision, AcpProfile, AcpSkipSource, AcpStopRecord, AcpStopSource } from "./acp-profile.js";
-import { hidesReport, toolCallId, type McpToolResult } from "./acp-rpc.js";
+import { hidesReport, isToolReport, isToolReportLike, toolCallId, type McpToolResult } from "./acp-rpc.js";
 import { ACP_TOKEN_BYTES, usageDelta, estimateUsage, readCounts, type AcpCounts, type AcpLimitBasis, type AcpUsage, type AcpUsageSample } from "./acp-usage.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -649,8 +649,11 @@ export const createAcpConversations = <E extends string, H = never>(
     const streaming = open(slot.state) || slot.state.type === "releasing";
     const receiving = streaming || slot.state.type === "held" || slot.state.type === "answering";
     if (turn !== undefined && streaming) silence(slot, turn);
-    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      handleTool(slot, turn, update);
+    if (isToolReport(update.sessionUpdate)) { handleTool(slot, turn, update); return; }
+    if (isToolReportLike(update.sessionUpdate) && policy.namesOwnTool !== undefined) {
+      const id = toolCallId(update.toolCallId), bridge = slot.session?.bridgeName ?? "";
+      const parts = policy.partialCalls?.merge(update, id === undefined ? undefined : slot.ownCalls?.get(id), bridge) ?? update;
+      if (policy.namesOwnTool(parts, bridge)) violate(slot, "call_form", id, update);
       return;
     }
     if (turn === undefined || !receiving) return;
@@ -664,6 +667,10 @@ export const createAcpConversations = <E extends string, H = never>(
           return;
         }
         pushText(slot, turn, block.text);
+        return;
+      }
+      case "agent_thought_chunk": {
+        if (policy.classifyReport !== undefined && object(update.content)?.type !== "text" && hidesReport(update.content)) violate(slot, "text_form", undefined, update);
         return;
       }
       case "usage_update": {

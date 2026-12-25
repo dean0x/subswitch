@@ -175,7 +175,7 @@ const limits = { maxConversations: 4, maxLiveProcesses: 4, maxActivePrompts: 4, 
 const manager = (t: TestContext, script: Script = {}) => {
   const started: ReturnType<typeof wire>[] = [];
   const contexts: Parameters<AcpConversationDeps<DevinProfileError>["start"]>[0][] = [];
-  const failures: string[] = [], ends: string[] = [], prompts: string[] = [], uses: { id: string; name: string }[][] = [], skips: string[] = [];
+  const failures: string[] = [], ends: string[] = [], prompts: string[] = [], uses: { id: string; name: string }[][] = [], skips: string[] = [], sources: unknown[] = [];
   let stopped = 0, window: (() => void) | undefined;
   const reportWaits = new Set<() => void>();
   const c = createAcpConversations(limits, {
@@ -183,7 +183,7 @@ const manager = (t: TestContext, script: Script = {}) => {
       if (ms === limits.toolCallWindowMs) window = call;
       if (ms === 2_000) reportWaits.add(call);
       return () => { if (window === call) window = undefined; reportWaits.delete(call); };
-    }, report: () => {}, reportSkip: source => { skips.push(source); },
+    }, report: (_error, stop) => { sources.push(stop?.stopSource); }, reportSkip: source => { skips.push(source); },
     start: async context => {
       contexts.push(context);
       const f = wire(t, script, context);
@@ -198,7 +198,7 @@ const manager = (t: TestContext, script: Script = {}) => {
   const submit = (body: unknown = request) => c.submit(model, body, { signal: new AbortController().signal,
     text: () => {}, tools: calls => { uses.push([...calls]); }, end: result => { ends.push(result.stopReason); },
     fail: error => { failures.push(error); } });
-  return { submit, contexts, failures, ends, prompts, uses, skips, stopped: () => stopped, closeWindow: () => window?.(),
+  return { submit, contexts, failures, ends, prompts, uses, skips, sources, stopped: () => stopped, closeWindow: () => window?.(),
     expireReports: () => { for (const call of [...reportWaits]) call(); },
     client: () => { const f = started.at(-1); assert.ok(f); return f; }, close: c.close };
 };
@@ -599,6 +599,35 @@ it("keeps no argument of a direct call", () => {
   const kept = devinProfile.client.partialCalls.merge(directCall, undefined, bridgeName);
   assert.deepEqual(kept, { _meta: directCall._meta, rawInput: {} });
 });
+
+const large = "x".repeat(300);
+it("keeps only short facts of a reported call", () => {
+  const { merge } = devinProfile.client.partialCalls;
+  for (const call of [
+    named("exec", { rawInput: { command: large, [large]: large } }), named("exec", { rawInput: [large] }), named("exec", { rawInput: large }),
+    named("mcp_list_tools", { rawInput: { server_name: bridgeName, list: [large] } }), named("mcp_list_tools", { rawInput: { server_name: [large], tool_name: { large } } }),
+    named("mcp_call_tool", { rawInput: { server_name: large, tool_name: large, arguments: { large } } }),
+    named(large), named("exec", { name: large }), named("exec", { name: [large] }), { toolCallId: "call", _meta: { [nameKey]: { large } } },
+  ]) {
+    const kept = merge(call, undefined, bridgeName);
+    assert.ok(!JSON.stringify(kept).includes(large), JSON.stringify(call).slice(0, 80));
+    assert.deepEqual(merge({ toolCallId: "call" }, kept, bridgeName).rawInput, kept.rawInput);
+  }
+});
+
+it("gives the same answers for the kept facts as for the full input", () => {
+  const { conversation } = devinProfile;
+  const inputs = [{}, [], null, "", "text", 0, [1], { server_name: bridgeName }, { server_name: otherServer }, { server_name: null }, { server_name: [] },
+    { server_name: large }, { extra: 1 }, { extra: 1, other: 2 }, { tool_name: "Read" }, { server_name: bridgeName, extra: 1 },
+    { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "bad name" }, { server_name: bridgeName, tool_name: 5 }];
+  for (const name of ["mcp_list_tools", "mcp_list_servers", "mcp_call_tool", directName, "exec", undefined]) for (const rawInput of inputs) {
+    const call = name === undefined ? { toolCallId: "call", rawInput } : named(name, { rawInput });
+    const kept = conversation.partialCalls.merge(call, undefined, bridgeName);
+    const answers = (parts: ObjectValue) => [conversation.freeCalls.identify(parts, bridgeName), conversation.bridgeTool(parts, bridgeName),
+      conversation.classifyReport({ status: "completed" }, parts, bridgeName), conversation.namesOwnTool(parts, bridgeName)];
+    assert.deepEqual(answers(kept), answers(call), `${name} ${JSON.stringify(rawInput)?.slice(0, 60)}`);
+  }
+});
 const acceptedCalls = [
   ["mcp_call_tool", { server_name: bridgeName, tool_name: "Read" }, { server_name: bridgeName, tool_name: "Write" }],
   ["mcp_list_tools", { server_name: bridgeName }, { server_name: bridgeName, extra: true }],
@@ -845,6 +874,79 @@ for (const [label, frame] of [
     const { f, client } = await opened(t);
     client.send({ method: "session/update", params: { sessionId: "second", update: frame } });
     assert.equal(f.failures.length, 1);
+  });
+}
+
+const asks = "session/request_permission";
+for (const [label, frame, source] of [
+  ...[null, 1.5, "x".repeat(257), {}].flatMap(id => ["terminal/create", "fs/write_text_file", asks].map(method =>
+    [`${method} with the ID ${JSON.stringify(id).slice(0, 12)}`, { id, method, params: {} }, "client_method_id"] as const)),
+  ...["terminal/create", "fs/read_text_file", asks].map(method => [`${method} with no ID`, { method, params: {} }, "client_method"] as const),
+  ["a notification that hides a report", { method: "session/other", params: { update: { sessionUpdate: "tool_call", ...ownCall } } }, "client_method"],
+  ["an error with a null ID", { id: null, error: { code: -32603, message: "sample" } }, "reply_id"],
+  ["a reply with a text ID", { id: "3", result: { stopReason: "end_turn" } }, "reply_id"],
+  ["a reply with no ID", { result: { stopReason: "end_turn" } }, "reply_id"],
+  ...["terminal/create", asks, "session/update"].map(method => [`${method} with no version`, { jsonrpc: undefined, id: 5, method }, "line_form"] as const),
+  ["a reply with a different version", { jsonrpc: "1.0", id: 3, result: {} }, "line_form"],
+  ["an error with no version", { jsonrpc: undefined, id: 3, error: {} }, "line_form"],
+  ["a plan with no session that hides a report", { method: "session/update", params: { update: { sessionUpdate: "plan", entries: [{ sessionUpdate: "tool_call", ...ownCall }] } } }, "update_form"],
+  ["a report of an unknown kind", update("tool_call_progress", ownCall), "call_form"],
+  ["a report of an unknown kind for a second session", { method: "session/update", params: { sessionId: "second", update: { sessionUpdate: "tool_call_progress", ...ownCall } } }, "update_session"],
+  ["a thought part that is a tool call", update("agent_thought_chunk", { content: { type: "tool_call", ...ownCall } }), "text_form"],
+] as const) {
+  it(`stops the turn on ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(frame);
+    await tick();
+    assert.deepEqual([f.failures.length, f.uses, f.stopped(), f.sources], [1, [], 1, [source]]);
+  });
+}
+
+const quoted = '{"tool_call":1}';
+for (const [label, act] of [
+  ["a log line", client => client.raw("Devin started\n")], ["a log line that is JSON", client => client.raw('{"level":"info","text":"sample"}\n')],
+  ["a second reply with an old ID", client => client.send({ id: 1, result: {} })],
+  ["an unknown notification", client => client.send({ method: "session/other", params: {} })],
+  ["an unknown method with a null ID", client => client.send({ id: null, method: "session/other" })],
+  ["a report of an unknown kind for a client call", client => client.send(update("tool_call_progress", directCall))],
+  ["an update of an unknown kind with only an ID", client => client.send(update("tool_call_progress", { toolCallId: "call" }))],
+  ...["agent_message_chunk", "agent_thought_chunk"].flatMap(kind => [
+    [`a ${kind} with a quoted report`, client => client.send(update(kind, { content: { type: "text", text: quoted } }))],
+    [`a ${kind} with a quoted report and no session`, client => client.send({ method: "session/update", params: { update: { sessionUpdate: kind, content: { type: "text", text: quoted } } } })],
+  ] as [string, (client: ReturnType<typeof wire>) => void][]),
+] as [string, (client: ReturnType<typeof wire>) => void][]) {
+  it(`goes on after ${label}`, async t => {
+    const { f, client } = await opened(t);
+    act(client);
+    client.send(update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+    client.finish();
+    await tick();
+    assert.deepEqual([f.failures, f.ends, f.stopped()], [[], ["end_turn"], 0]);
+  });
+}
+
+for (const [label, call] of [["a kind", { kind: "execute" }], ["content", { content: [textPart()] }], ["a file place", { locations: [{ path: "fixture.txt" }] }],
+  ["an output", { rawOutput: "result" }]] as const) {
+  it(`refuses a permission request with only ${label} and stops`, async t => {
+    const { f, client } = await opened(t);
+    client.permission({ toolCallId: "call", ...call });
+    assert.deepEqual(client.answer(), selected("no"));
+    stops(f);
+  });
+  it(`gives a permission for a reported client call with ${label}`, async t => {
+    const { f, client } = await opened(t);
+    client.send(report());
+    client.permission({ toolCallId: "call", ...call });
+    assert.deepEqual([client.answer(), f.failures], [selected("yes"), []]);
+  });
+}
+
+for (const call of [[ownCall], null, "exec"]) {
+  it(`refuses a permission request for ${JSON.stringify(call).slice(0, 8)} and stops`, async t => {
+    const { f, client } = await opened(t);
+    client.send({ method: asks, id: "permission", params: { sessionId: created.sessionId, toolCall: call, options: [allowOnce, rejectOnce] } });
+    assert.deepEqual(client.answer(), selected("no"));
+    stops(f);
   });
 }
 

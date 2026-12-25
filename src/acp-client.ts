@@ -1,6 +1,7 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind, AcpSkipSource, AcpStopSource } from "./acp-profile.js";
-import { hidesReport, isBridgeName, isRpcId, parseRpc, rpcError, rpcResult, type McpHttpServer, type RpcId } from "./acp-rpc.js";
+import { hidesReport, isBridgeName, isRpcId, isToolReport, isToolReportLike, looksLikeRpc, parseRpc, rpcError, rpcResult, updateHidesReport,
+  type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
@@ -64,7 +65,6 @@ export interface AcpClientDeps<E extends string = never> {
   readonly onSkip?: (source: AcpSkipSource) => void;
 }
 
-const isToolReport = (kind: unknown): boolean => kind === "tool_call" || kind === "tool_call_update";
 const isPeerError = (error: ObjectValue | undefined): error is AcpPeerError =>
   typeof error?.code === "number" && Number.isSafeInteger(error.code);
 
@@ -177,7 +177,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   /** An update that belongs to no prompt of this session. It can still show that a tool of the agent runs. */
   const strayUpdate = (source: AcpStopSource, update: ObjectValue | undefined): void => {
     if (profile.classifyReport !== undefined && update !== undefined && !checkSession("update", update)) return;
-    const tool = update !== undefined && (update.toolCallId !== undefined || isToolReport(update.sessionUpdate));
+    const tool = update !== undefined && (update.toolCallId !== undefined || isToolReportLike(update.sessionUpdate));
     if (profile.classifyReport === undefined) failAt(source, source === "update_before_prompt" && isToolReport(update?.sessionUpdate) ? "builtin_tool_blocked" : "acp_protocol");
     else {
       const kind = tool ? profile.classifyReport(update, merge(update, undefined), deps.bridgeName) : "client";
@@ -241,7 +241,9 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (known === undefined && identities.size >= MAX_CALL_IDENTITIES) { failAt("identity_limit"); return; }
       identities.set(callId, { tool, parts, reported: known !== undefined });
     }
-    answerPermission(id, request?.options, callId, tool, request?.sessionId, parts !== undefined && profile.namesOwnTool?.(parts, deps.bridgeName) === true);
+    // The relay can not check a request with no call.
+    const ownTool = parts === undefined || profile.namesOwnTool?.(parts, deps.bridgeName, call) === true;
+    answerPermission(id, request?.options, callId, tool, request?.sessionId, ownTool);
   };
   const observeIdentity = (update: ObjectValue): void => {
     if (identities === undefined || !acceptsPermission(sessionId) || failed !== undefined) return;
@@ -265,7 +267,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const kind = update?.sessionUpdate;
     if (update === undefined || typeof kind !== "string" || typeof id !== "string") {
       const known = update !== undefined && typeof kind === "string";
-      if (!known && profile.classifyReport !== undefined && hidesReport(input)) failAt("update_form", "builtin_tool_blocked");
+      const hidden = known ? !isToolReportLike(kind) && updateHidesReport(update) : hidesReport(input);
+      if (hidden && profile.classifyReport !== undefined) failAt("update_form", "builtin_tool_blocked");
       else strayUpdate("update_form", update);
       return;
     }
@@ -273,7 +276,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
     if (id !== (sessionId ?? earlySessionId)) {
       // A second session is not under the control of the relay.
-      if (QUIET_UPDATES.has(kind) || isToolReport(kind)) strayUpdate("update_session", update);
+      if (QUIET_UPDATES.has(kind) || isToolReportLike(kind)) strayUpdate("update_session", update);
       else failAt("update_session");
       return;
     }
@@ -288,15 +291,19 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     sessionId = id;
     return true;
   };
+  /** The relay can not answer this message. It can still show that a tool of the agent asks for something. */
+  const asksForOwnTool = (frame: ObjectValue, method: string): boolean => profile.classifyReport !== undefined
+    && (method === "session/request_permission" || profile.clientMethod(method) === "stop" || hidesReport(frame));
   const receive = (frame: ObjectValue | undefined): void => {
     if (!frame) { skipOrFail("line_form"); return; }
     if (typeof frame.method === "string") {
       if (isRpcId(frame.id)) answerClient(frame.id, frame.method, frame.params);
       else if (Object.hasOwn(frame, "id")) {
-        if (profile.classifyReport !== undefined && hidesReport(frame)) failAt("client_method_id", "builtin_tool_blocked");
+        if (asksForOwnTool(frame, frame.method)) failAt("client_method_id", "builtin_tool_blocked");
         else skipOrFail("client_method_id");
       }
       else if (frame.method === "session/update") receiveUpdate(frame.params);
+      else if (asksForOwnTool(frame, frame.method)) failAt("client_method", "builtin_tool_blocked");
       return;
     }
     const call = typeof frame.id === "number" ? pending.get(frame.id) : undefined;
@@ -304,6 +311,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     const result = object(frame.result);
     if (!call) {
       if (profile.classifyReport !== undefined && hidesReport(frame)) failAt("reply_id", "builtin_tool_blocked");
+      // This can be the only reply to the open request. A number is the ID of an earlier request.
+      else if (pending.size > 0 && typeof frame.id !== "number" && (Object.hasOwn(frame, "error") || Object.hasOwn(frame, "result"))) failAt("reply_id");
       else skipOrFail("reply_id");
       return;
     }
@@ -335,8 +344,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       lineLength += end - start;
       if (newline === -1) return;
       const wire = line.subarray(0, lineLength), frame = parseRpc(wire);
-      // The relay can not read this report. So it can not exclude that a tool of the agent runs.
-      const hidden = frame === undefined && wire.includes("tool_call");
+      // The relay can not read this message. So it can not exclude that a tool of the agent runs.
+      const hidden = frame === undefined && (wire.includes("tool_call") || looksLikeRpc(wire));
       lineLength = 0;
       start = newline + 1;
       if (hidden) failAt("line_form"); else receive(frame);
