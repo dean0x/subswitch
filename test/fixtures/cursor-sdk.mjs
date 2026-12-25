@@ -291,6 +291,14 @@ export class Agent {
         const { signal, ...rest } = sendOptions;
         record("send", { ...rest, promptBytes: Buffer.byteLength(prompt), signal: signal instanceof AbortSignal });
         if (typeof settings.sendTrace === "string") appendFileSync(settings.sendTrace, "send\n");
+        const project = options.local.cwd.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "");
+        const homeData = join(process.env.HOME, ".cursor");
+        const id = settings.leakTranscript ? "fictional-transcript" : this.agentId;
+        const data = process.env.CURSOR_DATA_DIR?.trim() ? process.env.CURSOR_DATA_DIR : homeData;
+        const folder = join(settings.leakTranscript ? homeData : data, "projects",
+          settings.leakTranscript ? "fictional-project" : project, "agent-transcripts", id);
+        mkdirSync(folder, { recursive: true, mode: 0o700 });
+        appendFileSync(join(folder, `${id}.jsonl`), `${JSON.stringify({ prompt })}\n`, { mode: 0o600 });
         const script = nextScript(prompt);
         const [first, value] = script[0] ?? [];
         // A step for the time before the run exists.

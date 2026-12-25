@@ -85,5 +85,5 @@ export async function fixture(options: DryRunOptions = {}) {
     assert.ok(folders.length === 1 && folder !== undefined);
     return readFile(join(scratchRoot, folder, "report.json"), "utf8");
   };
-  return { hosts: install.hosts, run, reportText, remove };
+  return { scratchRoot, hosts: install.hosts, run, reportText, remove };
 }

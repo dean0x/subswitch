@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { dirname, join } from "node:path";
 import { removeOldSignInCopies } from "./cursor-sdk-sign-in.js";
 import { sweepCursorStores } from "./cursor-sdk-stores.js";
 import { err, ok, type Result } from "./result.js";
@@ -35,15 +35,39 @@ const makePrivate = (path: string): boolean => {
   return isPrivateFolder(lstatSync(path));
 };
 
-/** The folders of the Cursor CLI route in earlier versions. No code uses them now. */
-const OLD_ROUTE_FOLDERS = ["cursor", "cursor-cwd", "cursor-config"];
+const privateFolders = (...paths: readonly string[]): boolean => paths.every((path) => {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return stat !== undefined && isPrivateFolder(stat);
+});
 
-/** Remove what an earlier version left. A folder that is not private stays as it is and does not stop a start. */
-const removeOldRouteFolders = (stateDir: string): void => {
-  for (const name of OLD_ROUTE_FOLDERS) {
-    const folder = join(stateDir, name);
-    try { if (sweepCursorStores(folder)) rmdirSync(folder); } catch { /* The next start removes the rest. */ }
+const removeOldRouteFolders = (stateDir: string, port: number): void => {
+  // A legacy relay can start before it makes a port folder. Keep its shared parents and cursor-cwd.
+  for (const name of ["cursor", "cursor-config"]) {
+    const parent = join(stateDir, name);
+    const own = join(parent, String(port));
+    try {
+      if (privateFolders(stateDir, parent, own)) rmSync(own, { recursive: true });
+    } catch { /* The next sweep can remove the rest. */ }
   }
+};
+
+// The SDK can make a folder with read access outside the account. Its private home protects it.
+const ownSdkFolder = (stat: Stats | undefined): boolean =>
+  stat !== undefined && stat.isDirectory() && stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0;
+
+const removeHomeProject = ({ home, cwd }: Pick<CursorHostFolders, "home" | "cwd">): void => {
+  const root = dirname(home);
+  const dot = join(home, ".cursor");
+  const projects = join(dot, "projects");
+  try {
+    if (!privateFolders(dirname(root), root, home, dirname(cwd), cwd)) return;
+    if (![dot, projects].every((path) => ownSdkFolder(lstatSync(path, { throwIfNoEntry: false })))) return;
+    // Use the rule from SDK 1.6.1 workspace-paths.js and the real cwd of the child.
+    const name = realpathSync(cwd).replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (name === "") return;
+    const project = join(projects, name);
+    if (ownSdkFolder(lstatSync(project, { throwIfNoEntry: false }))) rmSync(project, { recursive: true });
+  } catch { /* The next sweep can remove the rest. */ }
 };
 
 const outsideRepository = (path: string): Result<void, CursorFolderFault> => {
@@ -55,6 +79,7 @@ const outsideRepository = (path: string): Result<void, CursorFolderFault> => {
 export const prepareCursorHostFolders = async (
   env: Env, home: string, { scope, sweep }: FolderOptions,
 ): Promise<Result<CursorHostFolders, CursorFolderFault>> => {
+  if (scope !== "commands" && (!Number.isInteger(scope) || scope < 1 || scope > 65_535)) return err("state_folder");
   const state = outsideRepository(subswitchStatePath(env, home));
   if (!state.ok) return state;
   const stateDir = await subswitchStateDir(env, home);
@@ -70,9 +95,10 @@ export const prepareCursorHostFolders = async (
       if (!checked.ok) return checked;
     }
     removeOldSignInCopies(folders.home);
-    if (sweep()) {
+    if (scope !== "commands" && sweep()) {
       if (!sweepCursorStores(stores)) return err("state_folder");
-      removeOldRouteFolders(stateDir.value);
+      removeHomeProject(folders);
+      removeOldRouteFolders(stateDir.value, scope);
     }
     return makePrivate(folders.store) ? ok(folders) : err("state_folder");
   } catch {
@@ -80,20 +106,25 @@ export const prepareCursorHostFolders = async (
   }
 };
 
-export const removeCursorHostStore = ({ store }: Pick<CursorHostFolders, "store">): void => {
-  try { rmSync(store, { recursive: true }); } catch { /* The next start removes the rest. */ }
+export const removeCursorHostStore = (folders: CursorHostFolders, removeProject: boolean): void => {
+  const { home, cwd, store } = folders;
+  const root = dirname(home);
+  try {
+    if (privateFolders(dirname(root), root, dirname(cwd), dirname(store), store)) rmSync(store, { recursive: true });
+  } catch { /* The next sweep can remove the rest. */ }
+  if (removeProject) removeHomeProject(folders);
 };
 
 const PASSED_NAME = /^(?:USER|LOGNAME|LANG|TMPDIR|LC_[A-Z]+)$/;
 
 /** The full env of a host. No other name of the relay reaches it. */
 export const cursorHostEnv = (
-  source: Env, { home, path }: Pick<CursorHostFolders, "home" | "path">, modelCatalog: string,
+  source: Env, { home, path, store }: Pick<CursorHostFolders, "home" | "path" | "store">, modelCatalog: string,
 ): NodeJS.ProcessEnv => {
   const env = { ...source };
   for (const name of Object.keys(env)) if (!PASSED_NAME.test(name)) Reflect.deleteProperty(env, name);
   return {
-    ...env, HOME: home, PATH: path, NO_OPEN_BROWSER: "1", CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON: modelCatalog,
+    ...env, HOME: home, PATH: path, CURSOR_DATA_DIR: store, NO_OPEN_BROWSER: "1", CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON: modelCatalog,
     // Node copies the value of the relay if this entry is absent.
     NODE_V8_COVERAGE: undefined,
   };

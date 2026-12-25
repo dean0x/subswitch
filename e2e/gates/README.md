@@ -390,6 +390,10 @@ npm run probe:cursor -- --live --root "$ROOT" --scratch-root "$SCRATCH" --eviden
 
 A refusal, limit, failed scenario, or missing evidence stops the check. The check does not retry.
 It stops the client, relay, and SDK host and removes the per-run work folder.
+After each host stops, the check compares SDK home file counts against their state before the run.
+It permits the stored sign-in, the SDK's `.gitignore`, and unchanged files from earlier runs.
+It reports `sdk_home_files` if other files remain or if it cannot complete the check.
+It does not open the files, report their names, or remove them.
 Keep the failure report. Do not proceed to later live checks after a failure.
 
 ### Dry run and report

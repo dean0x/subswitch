@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readSync, renameSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, opendir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { userInfo } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
@@ -34,6 +34,9 @@ const QUIET_MS = 3_000;
 const SIZE_LIMITS = { first: 0.5, later: 0.1, tokens: 2_000, noReply: 2 } as const;
 const MAX_CLIENT_BYTES = 2 * 1024 * 1024;
 const MAX_RECORD_BYTES = 32 * 1024;
+const MAX_SDK_HOME_ENTRIES = 8_192;
+const SDK_HOME_ALLOWED = new Set([join(".cursor", ".gitignore"), join(".cursor", "sdk", "auth.json")]);
+const sdkHomeAt = (scratchRoot: string): string => join(scratchRoot, "cache", "subswitch", "cursor-sdk", "home");
 const OBSERVER = fileURLToPath(new URL("./cursor-live-observe.mjs", import.meta.url));
 const FAKE_SDK = fileURLToPath(new URL("../../test/fixtures/cursor-sdk.mjs", import.meta.url));
 const SIGNALS = ["SIGINT", "SIGTERM"] as const;
@@ -47,7 +50,8 @@ type PreflightCode = "ci" | "evidence_root_invalid" | "scratch_root_invalid" | "
 export type CheckCode = PreflightCode | StopCode | "go_consume_failed" | "fake_sdk_required" | "invalid_input" | "check_failed"
   | "config_failed" | "listen_failed" | "interrupted" | "timeout" | "client_input" | "client_output" | "client_failed"
   | "auth" | "endpoint" | "request_cap" | "request_refused" | "answer" | "tools_missing" | "later_text"
-  | "files_changed" | "run_shape" | "size_far" | "observer_missing" | "refused_host" | "program_start" | "usage_mismatch" | "cleanup_failed" | "report_failed";
+  | "files_changed" | "run_shape" | "size_far" | "observer_missing" | "refused_host" | "program_start" | "usage_mismatch"
+  | "cleanup_failed" | "sdk_home_files" | "report_failed";
 
 interface CheckFolders { readonly root: string; readonly scratchRoot: string; readonly evidenceRoot: string; readonly part?: LivePart }
 export interface CheckClient { readonly command: string; readonly args?: readonly string[] }
@@ -93,12 +97,51 @@ async function prepareHostPaths(scratchRoot: string): Promise<boolean> {
   const cache = join(scratchRoot, "cache");
   const state = join(cache, "subswitch");
   try {
-    for (const path of [home, cache, state, join(state, "cursor-sdk"), join(state, "cursor-sdk", "home")]) {
+    for (const path of [home, cache, state, join(state, "cursor-sdk"), sdkHomeAt(scratchRoot)]) {
       await mkdir(path, { recursive: true, mode: 0o700 });
       if (!await ownFolder(path)) return false;
     }
     return true;
   } catch { return false; }
+}
+
+type SdkHomeFiles = ReadonlyMap<string, number>;
+
+/** Count files by metadata only. Do not retain paths or open files. */
+async function countSdkHomeFiles(home: string): Promise<Result<SdkHomeFiles, "sdk_home_files">> {
+  const counts = new Map<string, number>();
+  const pending = [home];
+  let entries = 0;
+  try {
+    if (!await ownFolder(home)) return err("sdk_home_files");
+    for (let i = 0; i <= MAX_SDK_HOME_ENTRIES + 1; i++) {
+      const path = pending.pop();
+      if (path === undefined) return ok(counts);
+      if (!(await lstat(path)).isDirectory()) return err("sdk_home_files");
+      const dir = await opendir(path);
+      try {
+        for (; entries <= MAX_SDK_HOME_ENTRIES; entries++) {
+          const entry = await dir.read();
+          if (entry === null) break;
+          if (entries === MAX_SDK_HOME_ENTRIES) return err("sdk_home_files");
+          const child = join(path, entry.name);
+          if (entry.isDirectory()) { pending.push(child); continue; }
+          const stat = await lstat(child, { bigint: true });
+          if (stat.isFile() && SDK_HOME_ALLOWED.has(relative(home, child))) continue;
+          const id = `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+          counts.set(id, (counts.get(id) ?? 0) + 1);
+        }
+      } finally { await dir.close(); }
+    }
+  } catch { return err("sdk_home_files"); }
+  return err("sdk_home_files");
+}
+
+async function sdkHomeIsClean(home: string, before: SdkHomeFiles): Promise<boolean> {
+  const after = await countSdkHomeFiles(home);
+  if (!after.ok) return false;
+  for (const [id, count] of after.value) if (count > (before.get(id) ?? 0)) return false;
+  return true;
 }
 
 // Do not follow a link or wait on a special file. Read at most the phrase and one extra byte.
@@ -372,6 +415,7 @@ interface Exercise {
   /** It ends with the time of the scenario or of the whole check. */
   readonly signal: AbortSignal;
   readonly words: readonly string[];
+  readonly sdkHomeBefore: SdkHomeFiles;
   readonly admitSend: () => boolean;
 }
 
@@ -505,6 +549,7 @@ async function exercise(run: Exercise, prepare: ScenarioPlan["sessions"][number]
       if (cleanup.some(({ status }) => status !== "fulfilled")) stop("cleanup_failed");
     } finally { clearTimeout(hardStop); }
   }
+  if (childHost !== undefined && !await sdkHomeIsClean(sdkHomeAt(options.scratchRoot), run.sdkHomeBefore)) stop("sdk_home_files");
   const facts = guard?.facts() ?? null;
   const work = guard?.work() ?? null;
   const observation = await observationOf(record);
@@ -554,24 +599,28 @@ export async function runCheck(options: CheckOptions): Promise<CheckReport> {
     if (signal.aborted) return report(statusOf(signal));
     if (!await prepareHostPaths(options.scratchRoot)) return report("scratch_root_invalid");
     evidence = await mkdtemp(join(options.evidenceRoot, "cursor-check-"));
-    scratch = await mkdtemp(join(options.scratchRoot, "cursor-run-"));
-    const account = userInfo();
-    const words = [account.username, account.homedir, process.env["USER"] ?? "", process.env["LOGNAME"] ?? ""];
-    const moduleAt = (name: string) => pathToFileURL(join(options.root, "dist", `${name}.js`)).href;
-    const server: ServerModule = await import(moduleAt("server"));
-    const host: HostModule = await import(moduleAt("cursor-host"));
-    for (const plan of plans) {
-      const run = { options, server, host, words, admitSend, plan, budget: plan.budget(budget),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(plan.timeoutMs)]) };
-      for (const prepare of plan.sessions) {
-        if (signal.aborted) { code = statusOf(signal); break; }
-        const folder = await mkdtemp(join(scratch, `${plan.id}-`));
-        const step = await exercise(run, prepare, folder);
-        scenarios.push(step);
-        code = step.code;
+    const sdkHomeBefore = await countSdkHomeFiles(sdkHomeAt(options.scratchRoot));
+    if (!sdkHomeBefore.ok) code = sdkHomeBefore.error;
+    else {
+      scratch = await mkdtemp(join(options.scratchRoot, "cursor-run-"));
+      const account = userInfo();
+      const words = [account.username, account.homedir, process.env["USER"] ?? "", process.env["LOGNAME"] ?? ""];
+      const moduleAt = (name: string) => pathToFileURL(join(options.root, "dist", `${name}.js`)).href;
+      const server: ServerModule = await import(moduleAt("server"));
+      const host: HostModule = await import(moduleAt("cursor-host"));
+      for (const plan of plans) {
+        const run = { options, server, host, words, sdkHomeBefore: sdkHomeBefore.value, admitSend, plan, budget: plan.budget(budget),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(plan.timeoutMs)]) };
+        for (const prepare of plan.sessions) {
+          if (signal.aborted) { code = statusOf(signal); break; }
+          const folder = await mkdtemp(join(scratch, `${plan.id}-`));
+          const step = await exercise(run, prepare, folder);
+          scenarios.push(step);
+          code = step.code;
+          if (code !== null) break;
+        }
         if (code !== null) break;
       }
-      if (code !== null) break;
     }
   } catch { code = signal.aborted ? statusOf(signal) : "check_failed"; }
   finally {

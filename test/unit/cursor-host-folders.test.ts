@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { cursorHostEnv, cursorHostHome, prepareCursorHostFolders, removeCursorHostStore } from "../../src/cursor-host-folders.js";
 import { cleanUp } from "../helpers/clean-up.js";
@@ -38,47 +38,81 @@ it("makes four private folders, and a new empty store for each start", async (t)
   assert.equal(command.ok && command.value.cwd, join(root, "commands/cwd"));
 });
 
-it("removes old stores and keeps the sign-in, but not while another relay can be alive", async (t) => {
-  const { ready } = fixture(t);
+const fileIn = (root: string, path: string): string => {
+  const file = join(root, path);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, "x", { mode: 0o600 });
+  return file;
+};
+
+const transcriptPath = "agent-transcripts/chat/chat.jsonl";
+const homeProject = (home: string, cwd: string): string =>
+  join(home, ".cursor/projects", cwd.split(/[^a-zA-Z0-9]+/).filter(Boolean).join("-"));
+
+it("removes this port's stores and home transcripts at a sweep and at stop", async (t) => {
+  const { ready, prepare } = fixture(t);
   const first = await ready();
-  writeFileSync(join(first.home, "auth.json"), "x");
-  writeFileSync(join(first.store, "run"), "x");
+  const other = await prepare(false, 4242);
+  const command = await prepare(false, "commands");
+  assert.ok(other.ok && command.ok);
+  const ownProject = homeProject(first.home, first.cwd);
+  const kept = [fileIn(first.home, ".cursor/sdk/auth.json"), fileIn(other.value.store, transcriptPath),
+    fileIn(homeProject(first.home, other.value.cwd), transcriptPath), fileIn(homeProject(first.home, command.value.cwd), transcriptPath)];
+  const stale = [fileIn(first.store, transcriptPath), fileIn(ownProject, transcriptPath)];
   await ready(false);
-  assert.equal(existsSync(join(first.store, "run")), true);
-  const third = await ready();
-  assert.deepEqual([existsSync(first.store), readdirSync(join(third.store, "..")).length, readdirSync(third.home)], [false, 1, ["auth.json"]]);
-  removeCursorHostStore(third);
-  removeCursorHostStore(third);
-  assert.equal(existsSync(third.store), false);
+  assert.ok(stale.every(existsSync));
+  const next = await ready();
+  assert.ok(stale.every((file) => !existsSync(file)));
+  assert.equal(readdirSync(join(next.store, "..")).length, 1);
+  const current = [fileIn(next.store, transcriptPath), fileIn(ownProject, transcriptPath)];
+  removeCursorHostStore(next, true);
+  removeCursorHostStore(next, true);
+  assert.ok(current.every((file) => !existsSync(file)));
+  assert.ok(kept.every(existsSync));
 });
 
-it("removes the folders of the earlier route and keeps the sign-in and each other folder", async (t) => {
-  const { base, root, ready, prepare } = fixture(t);
-  const { home } = await ready();
-  const state = join(root, "..");
-  const signIn = join(home, ".cursor/sdk/auth.json");
-  mkdirSync(join(home, ".cursor/sdk"), { recursive: true, mode: 0o700 });
-  writeFileSync(signIn, "sign-in", { mode: 0o600 });
+it("does not follow a link in the SDK home transcript path", async (t) => {
+  const { base, ready } = fixture(t);
+  const folders = await ready();
+  const project = homeProject(folders.home, folders.cwd);
+  const projects = dirname(project);
   const outside = join(base, "outside");
-  mkdirSync(outside);
-  writeFileSync(join(outside, "keep"), "x");
-  const old = ["cursor", "cursor-cwd", "cursor-config"];
-  const kept = ["agy", "cursor-usage", "cursor-other", "cursor-sdk"];
-  const plant = (): void => {
-    for (const name of [...old, ...kept]) {
-      mkdirSync(join(state, name, "4141/inner"), { recursive: true, mode: 0o700 });
-      writeFileSync(join(state, name, "4141/inner/file"), "x");
-    }
-    for (const name of old) symlinkSync(outside, join(state, name, "link"));
-  };
-  plant();
+  const keep = fileIn(outside, join(basename(project), transcriptPath));
+  mkdirSync(dirname(projects), { mode: 0o700 });
+  symlinkSync(outside, projects);
+  const next = await ready();
+  removeCursorHostStore(next, true);
+  assert.equal(lstatSync(projects).isSymbolicLink(), true);
+  assert.ok(existsSync(keep));
+});
+
+it("removes only the earlier route folders of its own port", async (t) => {
+  const { root, prepare } = fixture(t);
+  const state = join(root, "..");
+  const own = [fileIn(state, "cursor/4141/chat/AGENTS.md"), fileIn(state, "cursor-config/4141/cli/file")];
+  const other = [fileIn(state, "cursor/4242/chat/AGENTS.md"), fileIn(state, "cursor-config/4242/cli/file")];
+  mkdirSync(join(state, "cursor-cwd"), { mode: 0o700 });
   assert.equal((await prepare(false)).ok, true);
-  assert.deepEqual(readdirSync(state).sort(), [...old, ...kept].sort());
+  assert.equal((await prepare(true, "commands")).ok, true);
+  assert.ok([...own, ...other].every(existsSync));
   assert.equal((await prepare()).ok, true);
-  assert.deepEqual(readdirSync(state).sort(), [...kept].sort());
-  for (const name of kept) assert.equal(readFileSync(join(state, name, "4141/inner/file"), "utf8"), "x", name);
-  assert.equal(readFileSync(signIn, "utf8"), "sign-in");
-  assert.deepEqual(readdirSync(outside), ["keep"]);
+  assert.ok(own.every((file) => !existsSync(file)));
+  assert.ok(other.every(existsSync));
+  assert.ok(existsSync(join(state, "cursor-cwd")));
+  // Version 0.17.0 creates each chat under these existing port folders.
+  for (const path of ["cursor/4242/new-chat", "cursor-config/4242/new-chat"]) mkdirSync(join(state, path), { mode: 0o700 });
+});
+
+it("keeps shared folders while a legacy relay starts before it makes its port folders", async (t) => {
+  const { root, prepare } = fixture(t);
+  const state = join(root, "..");
+  for (const path of ["cursor/4141", "cursor-config/4141", "cursor-cwd"]) {
+    mkdirSync(join(state, path), { recursive: true, mode: 0o700 });
+  }
+  assert.equal((await prepare()).ok, true);
+  assert.deepEqual(readdirSync(join(state, "cursor-cwd")), []);
+  // A legacy relay can still be between the parent and port mkdir calls.
+  for (const path of ["cursor/4242", "cursor-config/4242"]) mkdirSync(join(state, path), { mode: 0o700 });
 });
 
 it("leaves an earlier folder that is open to others or is a link, and still starts", async (t) => {
@@ -174,10 +208,12 @@ it("gives the host only the names of the list", () => {
   const dropped = ["CURSOR_API_KEY", "CURSOR_BASE_URL", "GROK_BUILD_API_KEY", "HTTPS_PROXY", "http_proxy", "NO_PROXY", "NODE_OPTIONS",
     "NODE_EXTRA_CA_CERTS", "ANTHROPIC_API_KEY", "SHELL", "XDG_CACHE_HOME", "LC_all", "XLC_ALL", "USERNAME", "TMPDIR2"];
   const env = cursorHostEnv({
-    ...passed, ...Object.fromEntries(dropped.map((name) => [name, "x"])), HOME: "/real", PATH: "/usr/bin", NODE_V8_COVERAGE: "/coverage",
-  }, { home: "/state/home", path: "/state/path" }, "[]");
+    ...passed, ...Object.fromEntries(dropped.map((name) => [name, "x"])), HOME: "/real", PATH: "/usr/bin",
+    CURSOR_DATA_DIR: "/foreign-data", NODE_V8_COVERAGE: "/coverage",
+  }, { home: "/state/home", path: "/state/path", store: "/state/private-store" }, "[]");
   assert.deepEqual(env, {
-    ...passed, HOME: "/state/home", PATH: "/state/path", NO_OPEN_BROWSER: "1", CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON: "[]", NODE_V8_COVERAGE: undefined,
+    ...passed, HOME: "/state/home", PATH: "/state/path", CURSOR_DATA_DIR: "/state/private-store",
+    NO_OPEN_BROWSER: "1", CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON: "[]", NODE_V8_COVERAGE: undefined,
   });
   assert.equal(Object.hasOwn(env, "NODE_V8_COVERAGE"), true);
 });

@@ -523,7 +523,7 @@ export const liveCursorHostDeps = ({
   spawn: (folders) => spawn(process.execPath, [hostEntry], {
     cwd: folders.cwd, env: cursorHostEnv(env, folders, modelCatalog), shell: false, stdio: ["ignore", "ignore", "ignore", "pipe"],
   }),
-  release: removeCursorHostStore,
+  release: (folders) => removeCursorHostStore(folders, options.scope !== "commands" && options.sweep()),
   clock: options.clock ?? liveCursorClock,
 });
 

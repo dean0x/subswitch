@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
+import { lstat, mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { it } from "node:test";
 import { fixture } from "../helpers/cursor-live-dry-run.js";
 
 it("passes the three simulated scenarios and writes only closed report fields", async (t) => {
   const site = await fixture();
   t.after(site.remove);
+  const old = join(site.scratchRoot, "cache/subswitch/cursor-sdk/home/.cursor/projects/earlier-port/agent-transcripts/chat");
+  const transcript = join(old, "old-transcript.jsonl");
+  await mkdir(old, { recursive: true, mode: 0o700 });
+  await writeFile(transcript, "fictional old text\n", { mode: 0o600 });
   const report = await site.run();
+  assert.ok((await lstat(transcript)).isFile());
   assert.equal(report.mode, "simulated");
   assert.equal(report.code, null);
   assert.equal(report.success, true);
@@ -31,4 +38,14 @@ it("passes the three simulated scenarios and writes only closed report fields", 
   const hosts = site.hosts();
   assert.equal(hosts.length, 3);
   for (const pid of hosts) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+it("stops after the first scenario if a new transcript stays in the SDK home", async (t) => {
+  const site = await fixture({ sdk: { leakTranscript: true } });
+  t.after(site.remove);
+  const report = await site.run();
+  assert.equal(report.success, false);
+  assert.equal(report.code, "sdk_home_files");
+  assert.deepEqual(report.scenarios.map(({ id, code }) => [id, code]), [["L1", "sdk_home_files"]]);
+  assert.doesNotMatch(await site.reportText(), /fictional-(?:project|transcript)|The sample word/);
 });
