@@ -339,8 +339,7 @@ npm install -g subswitch          # then run `subswitch <command>`
 # or, without installing, prefix any command with npx, e.g. `npx subswitch serve`
 ```
 
-The install includes the optional Cursor SDK, about 37 to 43 MB on disk.
-If you do not use `cursor:` models, add `--omit=optional` to leave it out. See [Cursor install](#cursor-install).
+The install includes the Cursor SDK, about 37 to 43 MB on disk, also if you do not use `cursor:` models. See [Cursor install](#cursor-install).
 
 **2. Run interactive setup:**
 
@@ -1612,7 +1611,8 @@ The SDK is an optional npm dependency of Subswitch. npm installs it by default, 
   npm gets the package from its publisher. Subswitch contains no SDK file.
 - The route works with `npm install -g subswitch` and with `npx subswitch`.
   An install with pnpm, Yarn, Bun or Volta, a source checkout, or an install in a project does not find the SDK.
-- `npm install -g subswitch --omit=optional` leaves the SDK out. All other routes work.
+- npm ignores `--omit=optional` for the dependencies of a global package, so this option does not leave the SDK out.
+- If npm can not get the SDK, it still installs Subswitch, and all other routes work.
   A `cursor:` request then gets HTTP 503: `The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.`
 - If the SDK has another version, another file layout or unsafe file permissions, the reply is HTTP 503:
   `The Cursor SDK is not compatible. Subswitch supports version 1.6.1. Reinstall Subswitch with optional dependencies.`

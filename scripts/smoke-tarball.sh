@@ -78,18 +78,13 @@ NODE
 # Start each installed program from this folder. The loader refuses an install below the current folder.
 cd "${WORK}"
 
-install_package() {
-  local prefix="$1"
-  shift
-  echo "Smoke: installing ${TARBALL} into ${prefix} $*"
-  mkdir -m 755 "${prefix}"
-  npm install -g --prefix "${prefix}" --no-audit --no-fund "$@" "${SCRATCH}/${TARBALL}" > "${SCRATCH}/install.log" 2>&1 ||
-    { cat "${SCRATCH}/install.log" >&2; fail "npm can not install the package. The test needs the npm registry."; }
-}
-
-install_package "${SCRATCH}/default"
-PACKAGE_ROOT="${SCRATCH}/default/lib/node_modules/subswitch"
-SUBSWITCH="${SCRATCH}/default/bin/subswitch"
+PREFIX="${SCRATCH}/default"
+echo "Smoke: installing ${TARBALL} into ${PREFIX}"
+mkdir -m 755 "${PREFIX}"
+npm install -g --prefix "${PREFIX}" --no-audit --no-fund "${SCRATCH}/${TARBALL}" > "${SCRATCH}/install.log" 2>&1 ||
+  { cat "${SCRATCH}/install.log" >&2; fail "npm can not install the package. The test needs the npm registry."; }
+PACKAGE_ROOT="${PREFIX}/lib/node_modules/subswitch"
+SUBSWITCH="${PREFIX}/bin/subswitch"
 if [ ! -d "${PACKAGE_ROOT}/node_modules/@cursor/sdk" ]; then
   fail "the default install has no Cursor SDK. npm skips an optional package that it can not get from the npm registry."
 fi
@@ -219,16 +214,9 @@ SERVE_PID="$!"
 wait_for_health
 stop_serve
 
-# An install with no optional package keeps each other route. A Cursor request gets one fixed reply.
-install_package "${SCRATCH}/no-optional" --omit=optional
-CURSOR_SCOPE="${SCRATCH}/no-optional/lib/node_modules/subswitch/node_modules/@cursor"
-if [ -d "${CURSOR_SCOPE}" ]; then
-  FIRST_CURSOR_ENTRY="$(find "${CURSOR_SCOPE}" -mindepth 1 -maxdepth 1 -print -quit)"
-  if [ -n "${FIRST_CURSOR_ENTRY}" ]; then
-    fail "the install with no optional package has a Cursor entry: ${FIRST_CURSOR_ENTRY}"
-  fi
-fi
-SUBSWITCH="${SCRATCH}/no-optional/bin/subswitch"
+# npm skips an optional package that it can not get. Remove the SDK to make that install.
+# npm ignores --omit=optional for the dependencies of a global package (npm/cli issue 8284).
+rm -rf "${PACKAGE_ROOT}/node_modules/@cursor"
 "${SUBSWITCH}" doctor --json > "${SCRATCH}/doctor.json"
 CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}" "${SUBSWITCH}" serve &
 SERVE_PID="$!"
@@ -247,6 +235,6 @@ assert.equal(reply.status, 503);
 assert.deepEqual((await reply.json()).error, {
   type: "api_error", message: "The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.",
 });
-console.log("  install with no optional package: a Cursor request gets the fixed reply");
+console.log("  install with no SDK: a Cursor request gets the fixed reply");
 NODE
 stop_serve

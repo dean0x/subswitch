@@ -184,7 +184,7 @@ One live check passed on 2026-12-25 with Claude Code 2.1.358 and `cursor:grok-4.
 ## Constraints
 
 - The route uses the user's own Cursor plan. Paid models are off by default. Subswitch can not see on-demand charges after the included usage ends.
-- The SDK is an optional dependency. Each other route must work without it, and no relay module may import it.
+- The SDK is an optional dependency. Each other route must work without it, and no relay module may import it. npm ignores `--omit=optional` for the dependencies of a global package (npm/cli issue 8284), so a user can not leave the SDK out with it. The smoke test removes the SDK folder for its test with no SDK.
 - The SDK license does not permit a copy in this package. Do not bundle, patch or vendor SDK files.
 - Request limits: no image, no document, no `stop_sequences`, no forced `tool_choice`. A tool name has 1 to 128 letters, digits, underscores or hyphens, and is not `task`.
 - The host env has no proxy names, so the route has no proxy support.

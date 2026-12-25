@@ -20,8 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   What can stop working:
   - A Cursor plan with no SDK access can not use the route. This includes the Legacy Start plan. For such a plan, stay on version 0.17.0.
   - The route works only with a global npm install or `npx`. Other package managers and source checkouts do not find the SDK.
-- The npm install is about 37 to 43 MB larger, because the SDK is an optional dependency. To leave it out, install with `--omit=optional`.
-  A `cursor:` request then gets a message that tells you how to add it.
+- The npm install is about 37 to 43 MB larger, because it includes the SDK, also if you do not use the Cursor route.
+  If npm can not get the SDK, the other routes work. A `cursor:` request then gets a message that tells you how to add it.
 - `providers.cursor.binaryPath` has no effect. The relay logs `cursor_binary_path_ignored`, and `subswitch doctor` shows a notice. You can remove the key.
 - An alias key of another provider that starts with `grok-build:` no longer applies. For example, `grok-build:x` in `providers.codex.aliases` now selects Cursor.
 - A Cursor tool call can wait up to 30 minutes for its result, and the model gets a native tool result.

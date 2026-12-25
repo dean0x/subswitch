@@ -289,7 +289,7 @@ It gets no key of another provider. Its own tools, settings, hooks and MCP serve
 Claude Code runs each tool. If the model uses another tool, Subswitch stops the run.
 This process is not a sandbox of the operating system. The SDK code runs with the rights of your account and could read your files.
 Subswitch accepts only SDK version 1.6.1 from its own npm install, and it checks the owner and the permissions of the SDK files.
-Subswitch contains no SDK file. To leave the SDK out, install with `--omit=optional`.
+Subswitch contains no SDK file. A global npm install always gets the SDK from the npm registry if it is available there.
 
 **Local access and data.** Any local process that can reach the relay can use the route.
 Paid models need `providers.cursor.allowPaidModels: true`. Subswitch always refuses unknown or unverified models.

@@ -115,13 +115,11 @@ describe("release workflow", () => {
     assert.match(runs[2] ?? "", /^npx -y npm@\S+ publish --ignore-scripts /);
   });
 
-  it("the smoke test makes global installs with and without the optional packages", () => {
+  it("the smoke test makes one global install and removes the SDK for its last part", () => {
     const script = readFileSync(new URL("scripts/smoke-tarball.sh", repoRoot), "utf8");
     assert.equal(spawnSync("/bin/bash", ["-n", fileURLToPath(new URL("scripts/smoke-tarball.sh", repoRoot))]).status, 0);
     assert.deepEqual(script.match(/^.*npm install .*$/gm)?.map((line) => line.trim().split(" ").slice(0, 5)),
-      [["npm", "install", "-g", "--prefix", '"${prefix}"']]);
-    assert.deepEqual(script.match(/^install_package ".*$/gm),
-      ['install_package "${SCRATCH}/default"', 'install_package "${SCRATCH}/no-optional" --omit=optional']);
+      [["npm", "install", "-g", "--prefix", '"${PREFIX}"']]);
     // The SDK loader refuses a shared parent folder.
     assert.match(script, /^SCRATCH="\$\(mktemp -d "\$\{HOME\}\/\.subswitch-smoke\.X+"\)"$/m);
     // The script compares fixed texts of the product.
@@ -136,7 +134,7 @@ describe("release workflow", () => {
       ['CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}"', '"${SUBSWITCH}"', "serve"],
     ]);
     assert.ok(script.includes(String.raw`^ *cursor sign-in: +CURSOR_API_KEY \(from this shell; Cursor did not check it\)$`));
-    assert.match(script, /^SUBSWITCH="\$\{SCRATCH\}\/no-optional\/bin\/subswitch"\n"\$\{SUBSWITCH\}" doctor --json [^\n]+\nCURSOR_API_KEY=/m);
+    assert.match(script, /^rm -rf "\$\{PACKAGE_ROOT\}\/node_modules\/@cursor"\n"\$\{SUBSWITCH\}" doctor --json [^\n]+\nCURSOR_API_KEY=/m);
   });
 
   it("release.yml publishes with a pinned npm that has trusted publishing", () => {
