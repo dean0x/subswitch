@@ -139,13 +139,22 @@ it("refuses a dry run when the located SDK does not match the fixture", async (t
   await writeFile(join(root, "dist/other.js"), "throw new Error('Do not load this SDK');\n");
   await writeFile(join(root, "dist/cursor-sdk-loader.js"), `const { pathToFileURL } = require('node:url');
 exports.locateCursorSdk = () => ({ ok: true, value: { entryUrl: new URL('other.js', pathToFileURL(__filename)) } });\n`);
-  const report = await runCheck({ ...folders, root, mode: "dry-run", client: { command: process.execPath } });
+  const report = await runCheck({ ...folders, root, mode: "dry-run", client: { command: process.execPath }, consumeGo: () => true });
   assert.deepEqual([report.code, report.success, report.scenarios], ["fake_sdk_required", false, []]);
   assert.deepEqual((await readdir(folders.scratchRoot)).sort(), ["lib", "npm-cache"]);
 });
 
 const entry = fileURLToPath(new URL("../../e2e/gates/cursor-live-check.ts", import.meta.url));
 const execute = promisify(execFile);
+it("refuses to start live mode if the go file is absent", async (t) => {
+  const { folders: { root, scratchRoot, evidenceRoot } } = await fixture(t);
+  await assert.rejects(execute(process.execPath, ["--import", import.meta.resolve("tsx"), "--import",
+    import.meta.resolve("../helpers/network-guard.mjs"), entry, "--live", "--root", root, "--scratch-root", scratchRoot,
+    "--evidence-root", evidenceRoot], { env: {}, timeout: 4_000, maxBuffer: 8_192, killSignal: "SIGKILL" }),
+  { code: 1, stdout: '{"success":false,"code":"go_missing"}\n', stderr: "" });
+  assert.deepEqual(await readdir(scratchRoot), ["npm-cache"]);
+});
+
 for (const mode of ["no mode", "double option", "relative path", "an unknown part", "two parts"]) {
   it(`returns exit 2 and starts no run for ${mode}`, async (t) => {
     const { folders } = await fixture(t);

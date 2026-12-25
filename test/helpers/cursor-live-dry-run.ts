@@ -26,8 +26,8 @@ const WORD = "[a-z]+-[a-f0-9]{8}";
 /** Tool steps, each with its count after its tools end. */
 const steps = (first: number, last: number, make: (id: string) => Send[number], count = "counted"): Send =>
   Array.from({ length: last - first + 1 }, (_, i) => `step-${first + i}`).flatMap((id): Send => [make(id), ["settle"], [count, id]]);
-const follow = (first: number, last: number, count?: string): Send => steps(first, last, (id) => ["follow", id, id], count);
-const chainReply: Send[number] = ["found", `Remember the word (${WORD})\\.`, `(?:^|\\t)The sample word is (${WORD})\\. The next`, `last file\\. The sample word is (${WORD})\\.`];
+export const follow = (first: number, last: number, count?: string): Send => steps(first, last, (id) => ["follow", id, id], count);
+export const chainReply: Send[number] = ["found", `Remember the word (${WORD})\\.`, `(?:^|\\t)The sample word is (${WORD})\\. The next`, `last file\\. The sample word is (${WORD})\\.`];
 const readAlpha: Send = [["read", "first", "read", "alpha.txt"], ["settle"], ["counted", "first"], ["found", `The sample word is (${WORD})\\.`], ["counted", "reply"]];
 /** Good answers of the provider for part 2. The key is the ID of the scenario. */
 export const workSends = {
@@ -51,7 +51,7 @@ export const workScripts = (changed: Partial<WorkSends> = {}): readonly FakeSdkS
   ];
 };
 
-type DryRunOptions = Pick<Extract<CheckOptions, { mode: "dry-run" }>, "clock" | "signal" | "part"> & {
+type DryRunOptions = Pick<Extract<CheckOptions, { mode: "dry-run" }>, "clock" | "signal" | "part" | "consumeGo"> & {
   readonly scripts?: readonly FakeSdkSendScript[];
   readonly sdk?: Readonly<Record<string, unknown>>;
   readonly client?: Extract<CheckOptions, { mode: "dry-run" }>["client"];
@@ -62,7 +62,7 @@ export const fakeClient = (name: string, ...modes: readonly string[]) => ({ comm
   import.meta.resolve("./network-guard.mjs"), fileURLToPath(new URL(`../../e2e/gates/${name}.ts`, import.meta.url)), ...modes] });
 
 export async function fixture(options: DryRunOptions = {}) {
-  const { part = 1, clock, signal, client = fakeClient(part === 2 ? "cursor-live-work-client" : "cursor-live-fake-client") } = options;
+  const { part = 1, clock, signal, consumeGo, client = fakeClient(part === 2 ? "cursor-live-work-client" : "cursor-live-fake-client") } = options;
   const scratchRoot = await mkdtemp(join(await realpath(options.parent ?? tmpdir()), "cursor-dry-"));
   const install = installCursorServe();
   const remove = async () => {
@@ -77,7 +77,8 @@ export async function fixture(options: DryRunOptions = {}) {
     throw error;
   }
   const run = () => runCheck({ mode: "dry-run", part, root: dirname(install.roots[0] ?? ""), scratchRoot, evidenceRoot: scratchRoot,
-    client, ...(clock === undefined ? {} : { clock }), ...(signal === undefined ? {} : { signal }) });
+    client, ...(clock === undefined ? {} : { clock }), ...(signal === undefined ? {} : { signal }),
+    ...(consumeGo === undefined ? {} : { consumeGo }) });
   const reportText = async () => {
     const folders = (await readdir(scratchRoot)).filter((name) => name.startsWith("cursor-check-"));
     const [folder] = folders;

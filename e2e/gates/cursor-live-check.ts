@@ -52,7 +52,8 @@ export type CheckCode = PreflightCode | StopCode | "go_consume_failed" | "fake_s
 interface CheckFolders { readonly root: string; readonly scratchRoot: string; readonly evidenceRoot: string; readonly part?: LivePart }
 export interface CheckClient { readonly command: string; readonly args?: readonly string[] }
 export type CheckOptions = CheckFolders & { readonly signal?: AbortSignal } & (
-  { readonly mode: "live" } | { readonly mode: "dry-run"; readonly client: CheckClient; readonly clock?: CursorHostClock });
+  { readonly mode: "live" } | { readonly mode: "dry-run"; readonly client: CheckClient; readonly clock?: CursorHostClock;
+    readonly consumeGo?: () => boolean });
 
 type Guard = ReturnType<typeof guardHost>;
 interface ScenarioReport {
@@ -537,7 +538,7 @@ export async function runCheck(options: CheckOptions): Promise<CheckReport> {
   let code: CheckCode | null = null;
   try {
     if (signal.aborted) return report(statusOf(signal));
-    let admitSend = () => true;
+    let admitSend: () => boolean;
     if (options.mode === "live") {
       const ready = await preflightLive(options);
       if (!ready.ok) return report(ready.error);
@@ -548,6 +549,7 @@ export async function runCheck(options: CheckOptions): Promise<CheckReport> {
       if (!plainAbsolute(options.scratchRoot) || !await ownFolder(options.scratchRoot)) return report("scratch_root_invalid");
       if (!plainAbsolute(options.evidenceRoot) || !await privateFolder(options.evidenceRoot)) return report("evidence_root_invalid");
       if (!await checkFakeSdk(options.root)) return report("fake_sdk_required");
+      admitSend = options.consumeGo ?? (() => true);
     }
     if (signal.aborted) return report(statusOf(signal));
     if (!await prepareHostPaths(options.scratchRoot)) return report("scratch_root_invalid");
