@@ -1154,7 +1154,7 @@ Do not use `subswitch restart` for this step, because the old relay can still se
 For the login service, use the [service restart command](#macos-login-service).
 
 **Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
-Subswitch supports Ollama versions `0.40.23`, `0.40.24`, and `0.40.25`.
+Subswitch supports Ollama versions `0.40.23`, `0.40.24`, `0.40.25`, and `0.40.26`.
 To let Subswitch start Ollama, use a trusted `/Applications/Ollama.app` on macOS,
 a trusted `ollama` executable at `/usr/local/bin/ollama`, or the Homebrew formula `ollama` on macOS.
 Homebrew must use its standard location, `/opt/homebrew` or `/usr/local`, with its standard folder permissions.

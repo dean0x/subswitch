@@ -305,8 +305,8 @@ it("checks the 64 MiB total cap with valid lines", async () => {
 
 it("accepts the verified key set for all supported tags and rejects unverified tags", () => {
   const valid = line(ollamaChatChunkWithOptionalKeys);
-  for (const tag of ["0.40.23", "0.40.24", "0.40.25"]) assert.equal(validateOllamaChunk(valid, tag).ok, true);
-  assert.deepEqual(validateOllamaChunk(valid, "0.40.26"), { ok: false, error: { code: "bad_reply" } });
+  for (const tag of ["0.40.23", "0.40.24", "0.40.25", "0.40.26"]) assert.equal(validateOllamaChunk(valid, tag).ok, true);
+  assert.deepEqual(validateOllamaChunk(valid, "0.40.27"), { ok: false, error: { code: "bad_reply" } });
 });
 
 it("rejects an argument number that cannot round-trip in JSON", async () => {
