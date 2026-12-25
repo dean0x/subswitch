@@ -23,8 +23,9 @@ Claude Code keeps its agents, tools, permissions and execution loop.
   See [Together AI (paid API key)](#together-ai-paid-api-key).
 - **Claude Code → Kimi Code:** A Kimi request uses your Kimi CLI sign-in.
   The global region does not need a config block. See [Kimi Code](#kimi-code-kimi-cli-sign-in).
-- **Claude Code → Cursor CLI:** A Cursor request uses your Cursor CLI sign-in. No config block is required.
-  Paid models need explicit opt-in and can incur charges. See [Cursor (CLI)](#cursor-cli).
+- **Claude Code → Cursor:** A `cursor:` or `grok-build:` request uses your Cursor plan through the Grok Build SDK.
+  Sign in one time with `subswitch login cursor`. No config block is required.
+  Paid models need explicit opt-in and can incur charges. See [Cursor (Grok Build SDK)](#cursor-grok-build-sdk).
 - **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
   Read the [Z.ai terms and setup](#zai-glm-coding-plan) first. The live protocol check is still pending.
 - **Claude Code → agy:** Opt in with `subswitch login agy` and use a listed `agy:` name.
@@ -41,7 +42,7 @@ An unknown model with no other route goes to Anthropic. The relay does not patch
 Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
                          ├─► Kimi for Kimi models
-                         ├─► Cursor CLI for cursor: models
+                         ├─► Cursor for cursor: and grok-build: models
                          ├─► Z.ai for zai: models (opt-in)
                          ├─► agy for agy: models (opt-in)
                          ├─► Ollama for ollama: models (local, opt-in)
@@ -298,9 +299,10 @@ Run the command for your provider in your own terminal:
 | Codex | `codex login` |
 | Kimi (global) | `kimi login` |
 | Kimi (mainland China) | `kimi login --region mainland-cn` |
-| Cursor | `agent login` |
+| Cursor | `subswitch login cursor` |
 
 After you sign in again, retry the request. The next request can use the new sign-in without a relay restart.
+For Cursor, this can take up to 30 seconds.
 An HTTP 401 from a setup call or a token service does not qualify.
 An HTTP 403 from the model call does not cause a switch. The relay never switches after it starts the client reply.
 Only complete Claude Code `/v1/messages` requests within `limits.maxBufferedBodyBytes` can switch.
@@ -325,6 +327,7 @@ See [Log events](#log-events) for the switch, ignored entries and the history st
 - A claude.ai subscription login in Claude Code (no `ANTHROPIC_API_KEY` set)
 - Codex CLI logged in (`codex login` → `~/.codex/auth.json`)
 - Optional, for the paid Together AI route only: your own Together API key
+- Optional, for `cursor:` models: a Cursor plan with SDK access, and the default npm install with [the Cursor SDK](#cursor-install)
 - Optional, for `ollama:` models: a supported [local Ollama install](#ollama-local-models)
 
 ## Quick start
@@ -335,6 +338,9 @@ See [Log events](#log-events) for the switch, ignored entries and the history st
 npm install -g subswitch          # then run `subswitch <command>`
 # or, without installing, prefix any command with npx, e.g. `npx subswitch serve`
 ```
+
+The install includes the optional Cursor SDK, about 37 to 43 MB on disk.
+If you do not use `cursor:` models, add `--omit=optional` to leave it out. See [Cursor install](#cursor-install).
 
 **2. Run interactive setup:**
 
@@ -526,6 +532,7 @@ The Z.ai row reports `not_checked` unless the route is on. It checks only the en
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
+| `sdk` | Only in the Cursor row. The state of the Cursor SDK in this install. See below. |
 
 | State | Meaning |
 |-------|---------|
@@ -544,20 +551,30 @@ The Ollama row has `expiresAt: null` and `renewable: false`.
 `doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
 It takes no Kimi lock, writes no file, does not renew the sign-in and prints no tokens.
 
-The command checks for a Cursor sign-in even without a Cursor block.
-On macOS, the command queries only Keychain item attributes for Cursor. It does not read the item value.
-For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
-The text doctor uses `cursor-agent status` for a configured Cursor provider. The JSON doctor never runs the Cursor CLI.
-The two views use different evidence and can report different states.
+The command checks the Cursor sign-in and the Cursor SDK even without a Cursor block.
+The two checks are local. They do not load the SDK, start its process, or read the content of the sign-in file.
+
+- `state` is `signed_in` if `CURSOR_API_KEY` is set in this shell, or if the file of `subswitch login cursor` exists.
+  A stored sign-in after its end date still shows `signed_in`. A key with a wrong form gives `unknown`.
+- `sdk` is `present`, `absent`, `incompatible` or `unknown`. Only `present` can serve requests.
+  To correct `absent` or `incompatible`, see [Cursor install](#cursor-install).
+
+With an enabled Cursor block, the text doctor starts the SDK process to check the SDK and the sign-in.
+It shows the SDK version and the end date of the stored sign-in. It sends nothing to Cursor.
+Thus the two views can report different states.
+
+| Text doctor row | Meaning |
+|-----------------|---------|
+| `cursor SDK:` | The SDK version, or `FAIL` with the reason. |
+| `cursor sign-in:` | `CURSOR_API_KEY (from this shell; Cursor did not check it)`, or `stored sign-in (expires <time>)`, or `FAIL` with the command to run. |
+| `cursor host:` | Only after another fault of the SDK process, for example a state folder that is not private. |
+| `cursor paid models:` | `enabled` or `disabled`, from `providers.cursor.allowPaidModels`. |
+
 The Gemini, Cursor and `agy` JSON rows always have `expiresAt: null` and `renewable: false`.
 The `agy` row reports `not_checked`. It does not check the executable or sign-in.
 The Devin row reports `not_checked` when off. When on, it checks for a regular sign-in file without opening it.
 Its `expiresAt` is `null` and its `renewable` is `false`. The text doctor checks the CLI version and calls `devin auth status`.
-Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
-
-In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
-A locked keychain can still give `signed_in` because the lookup checks only if the item exists.
-This result is not a macOS guarantee.
+Subswitch never turns a provider off because of a row state.
 
 **Exit codes:**
 
@@ -626,8 +643,9 @@ If the new relay exits after it takes ownership, start a relay again.
 For a 0.14.0 relay, the command gives a hint only. Restart when no session is busy.
 For a relay that launchd manages, use the [service restart command](#macos-login-service).
 
-A restart does not move open Cursor chats. A Cursor tool result for the old chat gets HTTP 400 from the new relay.
-Start a new chat, or use `/compact`.
+A restart does not move open Cursor chats. You can continue your session.
+At the next message or tool result, the new relay starts a new Cursor chat with the full history as text.
+This uses the input tokens of the history again.
 
 ### macOS login service
 
@@ -651,8 +669,8 @@ Node reads the certificate file at each service start.
 Run install again if those paths or the port change.
 To remove the extra certificate path, run install again with `NODE_EXTRA_CA_CERTS` unset.
 For Together requests, use the [Keychain item](#together-key), not `TOGETHER_API_KEY`.
-The service does not use your shell's `PATH`. For Cursor, set `providers.cursor.binaryPath`
-to the absolute path of the CLI if the service cannot find it.
+For Cursor requests, use the stored sign-in of `subswitch login cursor`, not `CURSOR_API_KEY`.
+The service does not use the environment of your shell. See [Cursor sign-in](#cursor-sign-in).
 
 `subswitch restart` does not restart the installed service. To restart it, run:
 
@@ -979,7 +997,7 @@ Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
 Health reports `configured: false` for Kimi and Cursor in auto mode or when the route is off.
 For an enabled Kimi block, health checks if the sign-in file exists.
 The serve banner shows `(auto)` for Kimi and Cursor without a provider block.
-It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host or `Cursor CLI`.
+It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host or `Grok Build SDK`.
 The Cursor count shows the compiled model versions that the current policy permits.
 If a Claude Code agent selects Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
 This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
@@ -1546,52 +1564,107 @@ If an `acp` record has no `countScope` field, do not add its counts to the count
 Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
 A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.
 
-## Cursor (CLI)
+<a id="cursor-cli"></a>
 
-> **Cursor uses auto mode without a config block.** Cursor requires a verified sign-in before it sends a prompt.
+## Cursor (Grok Build SDK)
+
+This route lets Claude Code use Grok and Composer models through your own Cursor plan.
+Subswitch uses the official Cursor SDK, `@cursor/sdk`, now also named the Grok Build SDK. It does not use the Cursor command-line program.
+Claude Code still runs each tool with its own permissions. The model gets each result as a tool result.
+
+> **Cursor uses auto mode without a config block.** The route needs a sign-in before it sends a prompt.
 > Set `providers.cursor.enabled: false` to turn Cursor off. Cursor never falls back to Anthropic.
 > If a body exceeds `limits.maxBufferedBodyBytes` and `model` is not its first field,
-> SubSwitch streams the body to Anthropic unmodified.
+> Subswitch streams the body to Anthropic unmodified.
 
-The live evidence for this CLI route covers macOS only.
-The [Cursor SDK live check](e2e/gates/README.md#cursor-live-check) tests a separate route.
-
-1. Install Cursor CLI. Sign in from your terminal with `agent login`.
-2. Use the installed SubSwitch package. If you use a source checkout, build it first
-   with `npm run build`. The route needs `dist/cursor-mcp.js`.
-3. For explicit diagnostics, add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
+1. Install Subswitch with npm. The SDK comes with it. See [Cursor install](#cursor-install).
+2. In your own terminal, run `subswitch login cursor`. See [Cursor sign-in](#cursor-sign-in).
+3. Start the relay with `subswitch serve`.
+4. Set the model of a Claude Code subagent to `cursor:grok-4.7`. Keep the small, fast model on Anthropic.
+5. To let `subswitch doctor` check the SDK and the sign-in, add this block to your user config
+   or to the file that `SUBSWITCH_CONFIG` names. The route itself does not need the block.
 
    ```json
    { "providers": { "cursor": {} } }
    ```
 
-4. Run `subswitch doctor` to check the binary, version, sign-in, and paid model status.
-   An unknown sign-in status gives a warning.
    If the relay is already on, it can apply this change at the next [config check](#reload-the-config).
-5. Set the model of a Claude Code subagent to `cursor:composer-2.5`. Keep the small,
-   fast model on Anthropic to avoid Cursor CLI start and new-chat costs for those requests.
+
+One small live check passed. See the [Cursor live status](#cursor-live-status) for the parts with no live test.
+
+### Cursor install
+
+The SDK is an optional npm dependency of Subswitch. npm installs it by default, so there is no extra step.
+
+- The version is exactly `1.6.1`. Subswitch refuses every other version. A new SDK version needs a new Subswitch release.
+- The SDK adds about 37 to 43 MB on disk and about 10 to 12 MB to the download, also if you never use this route.
+- License of the SDK: "© Anysphere Inc. All rights reserved. Use is subject to Cursor's [Terms of Service](https://cursor.com/terms-of-service)."
+  npm gets the package from its publisher. Subswitch contains no SDK file.
+- The route works with `npm install -g subswitch` and with `npx subswitch`.
+  An install with pnpm, Yarn, Bun or Volta, a source checkout, or an install in a project does not find the SDK.
+- `npm install -g subswitch --omit=optional` leaves the SDK out. All other routes work.
+  A `cursor:` request then gets HTTP 503: `The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.`
+- If the SDK has another version, another file layout or unsafe file permissions, the reply is HTTP 503:
+  `The Cursor SDK is not compatible. Subswitch supports version 1.6.1. Reinstall Subswitch with optional dependencies.`
+
+The old route through the Cursor command-line program is gone. Subswitch 0.17.0 is the last version that has it.
+A plan with no SDK access can not use the new route. This includes the Legacy Start plan.
+It is not known if the X Subscription plans have SDK access.
+
+### Cursor sign-in
+
+Sign in one time with this command in your own terminal:
+
+```sh
+subswitch login cursor
+```
+
+1. The command prints a URL. Open it in your browser and sign in to Cursor. You have 25 minutes.
+2. Wait for the line `The Cursor sign-in is stored.`
+
+The sign-in is valid for 90 days. Then run the same command again. `subswitch doctor` shows the end date.
+A relay that runs uses the new sign-in for new conversations, with no restart.
+After a refused request, this can take up to 30 seconds.
+
+The old command `agent login` has no effect on Subswitch. If you used it before, run `subswitch login cursor` one time.
+
+**With a key.** You can use a Cursor API key and no sign-in. Set `CURSOR_API_KEY` in the environment of the relay, then start the relay.
+The key has priority over the stored sign-in. If the key has a wrong form, the relay refuses it and does not use the stored sign-in.
+A relay keeps the key that it had at its start. To change the key, run `subswitch restart` from a shell with the new key.
+
+**Same home folder.** The command and the relay must use the same `HOME` and `XDG_CACHE_HOME`.
+The [macOS login service](#macos-login-service) gets no `CURSOR_API_KEY` and no `XDG_CACHE_HOME` from your shell.
+For the service, use the stored sign-in in the default folder.
+
+**To end the sign-in.** There is no logout command.
+
+1. In the folder `~/.cache/subswitch/cursor-sdk/home`, delete the file `.cursor/sdk/auth.json`.
+   If you set `XDG_CACHE_HOME`, use the folder `subswitch/cursor-sdk/home` in it.
+2. Revoke the key in the list of API keys in your Cursor dashboard. Without this step, the key stays valid until its end date.
+
+After step 1, a tool call that waits can still get its result. Each new message gets HTTP 401.
 
 ### Cursor models
 
+- Use `cursor:<id>` or `grok-build:<id>`. Both names select the same model with the same sign-in, usage and rules.
+  Subswitch prints names with `cursor:`. The JSON reports give the second prefix as `aliasQualifier`.
 - Use `composer` or `grok` to select a Cursor family. `composer` selects Composer 2.5.
   `grok` selects Grok 4.7 and defaults to `high`. Existing bare aliases keep priority.
   Use `cursor:composer` or `cursor:grok` to select Cursor directly.
 - Bare `astra` goes to Codex. To select a Cursor model, use a qualified name such as `cursor:gpt-6.3-astra`.
   Bare `opus`, `sonnet`, `haiku`, `fable`, `best`, `inherit` and `claude-*` go to Anthropic.
   These routes do not change when you turn a provider off.
-- Use `cursor:` before a Cursor version or exact CLI ID. Names are case-sensitive.
+- After the prefix, use a family, a version or an exact model ID. Names are case-sensitive.
   If a family has a verified included version, it selects the newest such version.
   The paid option does not change this choice.
 - Use `output_config.effort` to select `low`, `medium`, `high`, `xhigh`, or `max`, if the version supports it.
-  For example, `cursor:grok-4.6` with `medium` sends `cursor-grok-4.6-medium` to the CLI.
+  For example, `cursor:grok-4.6` with `medium` selects the ID `cursor-grok-4.6-medium`.
   If a version does not support the requested effort, Subswitch uses the default.
   An exact effort ID, such as `cursor:grok-4.7-high`, ignores the request effort.
-- To use a verified paid model, set `providers.cursor.allowPaidModels` to `true` and select a specific version or CLI ID.
+- To use a verified paid model, set `providers.cursor.allowPaidModels` to `true` and select a specific version or model ID.
   For example, select `cursor:claude-opus-5-5-high` for a paid Opus pin.
   A paid-only family name such as `cursor:opus` does not select a version.
   Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.
-- `subswitch models` shows verified base-pool and allowed paid CLI IDs in separate groups.
-  The relay does not request the catalog for each turn.
 
 | Cursor models in the compiled table | Billing |
 | --- | --- |
@@ -1600,103 +1673,162 @@ The [Cursor SDK live check](e2e/gates/README.md#cursor-live-check) tests a separ
 | GPT-6.3 Astra | Paid only |
 | Gemini 4 Carbon and Neon | Paid only |
 
-Only Composer and Grok are in the base pool. The relay checks the final CLI ID after effort selection.
-Included runs draw from your plan pool. Subswitch cannot see the balance or prevent on-demand charges after the pool runs out.
-Legacy Teams plans can have on-demand billing on by default.
+Only Composer and Grok are in the base pool. The relay checks the final model ID after effort selection.
+
+Text `subswitch models` prints one Cursor line. It starts with `cursor:<model-id> or grok-build:<model-id>`.
+
+- Without a block, the line ends with `auto (no block)`. With `enabled: false`, it ends with `turned off (enabled: false)`.
+- With a block, the command asks Cursor for the models of your account. It shows the known versions in the groups `base pool` and `paid`.
+  The paid group shows only with `allowPaidModels`. The account list does not show what your plan includes.
+- If the command can not get the list, the line shows `model list unknown` and the reason.
+
+The relay does not ask for this list.
 
 ### Cursor requests and recovery
 
-| Request | Cursor CLI starts |
+The first valid Cursor Messages request starts one child process with the SDK. This process serves all Cursor conversations of the relay.
+Token counts, health checks and config reloads do not start it. `count_tokens` gives a local estimate.
+Streamed and JSON reply IDs start with `msg_cursor_`.
+
+**Tool calls.** When the model calls a tool, its run waits. Claude Code runs the tool, and the same run gets the result with its error mark.
+
+| Limit of a run | Value |
 | --- | --- |
-| New chat | One sign-in status check, one inference run and one `mcp enable`, plus at most one `mcp list` |
-| Resume, including a tool result | One sign-in status check and one inference run, plus at most one `mcp list` |
-| `count_tokens` | None. SubSwitch returns a local estimate. |
-| Paid model refusal on `messages` (default unless `allowPaidModels` is `true`) | None. Subswitch returns a local 400. |
+| Time that a tool call can wait for its result, with each permission prompt | 30 minutes, or `conversationIdleMs` if it is shorter |
+| Tool calls that can wait at the same time | 32 |
+| Tool calls in one run | 256 |
+| Model calls in one run | 256 |
+| One tool result | 1 MiB |
+| Input of one tool call | 256 KiB |
+| Prompt text, with the history of a new conversation | 4 MiB |
+| Tools in one request | 256, with at most 64 KiB for each description |
 
-A successful `mcp list` check is shared and stays valid for 30 s. For a tool round trip,
-SubSwitch stops the first run after the tool call window. Claude Code executes the tools.
-The next request resumes the chat with the results. Streamed and JSON reply IDs start
-with `msg_cursor_`.
+At 200 tool calls, 200 model calls or 200,000 output tokens, the next tool results start a new run with the full history.
+A run that waits for a tool result counts for `maxConcurrentRuns`. If all places are in use, a new request ends the oldest waiting run.
+If a result comes after its run ended, Subswitch starts a new conversation with the full history as text. No tool runs again.
+Text that Claude Code sends after tool results goes into the last tool result, after the line `Additional user text follows:`.
 
-A new chat holds user messages and later system text messages, with no assistant turn. A
-resume continues after the last assistant turn. The messages of a turn join in order into
-one prompt, so later system text reaches the Cursor CLI as prompt text. A resume must match the stored history, system
-text, tool list, and any pending tool calls. A restart, eviction, cancel, rewind,
-`max_tokens` stop, or `/model` switch ends the Cursor chat. If an effort change selects
-another CLI ID, start a fresh chat. See [Restart a relay](#restart-a-relay) for tool results after a restart.
-If a session cannot resume, start a new session, or use `/compact`.
-SubSwitch sends the full conversation to a new Cursor chat only after a tool search in Claude Code adds a tool.
-The new chat replaces the old one and offers the found tool. No tool call runs again, but the conversation
-uses input tokens again. In every other case, SubSwitch does not replay the conversation.
+**Conversations.** Subswitch keeps a conversation open for the next message. It finds the conversation by its content:
+the model ID, the history, the system text and the tool list. It does not use a client session ID.
 
-SubSwitch identifies a Cursor chat by this content only, not by a client session ID.
-Two sessions with the same model, history, system text, and tool list match the same
-stored chat. For example, a forked session can continue the Cursor chat of the other
-session. The other session then gets the resume refusal and must start again.
+In these cases, Subswitch starts a new Cursor conversation and sends the full history as text.
+The history uses input tokens again. You do not have to do anything:
 
-SubSwitch refuses image and document blocks, `stop_sequences`, and `tool_choice` types
-`"tool"` and `"any"`. The `"none"` type removes the tool list. The route ignores
-`temperature`, `top_p`, `top_k`, and `thinking`. Each encoded
-tool result can use at most 1 MiB. The CLI echoes the prompt as a JSON string.
-If that string plus a 1 KiB event allowance exceeds 4 MiB, SubSwitch refuses the request
-before the CLI starts. A failure does not route to another model or provider.
-If Cursor returns a refusal as assistant text, the relay passes that text through unchanged.
-A general CLI run failure gives a fixed 502 error. It names Cursor and lists a usage limit as one possible cause.
-Before it sends a prompt, the relay checks the sign-in in the turn's workspace.
-If Cursor reports that you are signed out, the relay returns 401 with the `agent login` command.
-If the status is unknown, it returns a local 503. The relay also checks the sign-in source at run time.
-The relay does not include CLI diagnostics in these errors.
+- a relay start or [restart](#restart-a-relay)
+- an edit or a rewind of the history
+- another model or another effort
+- a stop at `max_tokens`, or a run that failed
+- a tool that a tool search in Claude Code added
+- a conversation that expired, or that made room for another one
+
+After a cancel, the conversation can continue. If the system text or the tool list changes in an open conversation,
+the request gets HTTP 409. Send the message again to start a new conversation.
+Two sessions with the same content match the same conversation. If both send a message at the same time, one of them can get HTTP 429.
+
+**Not supported.** The route refuses image and document blocks, `stop_sequences`, and the `tool_choice` types `"tool"` and `"any"`.
+This also applies to an image in a tool result or in the history. The `"none"` type removes the tool list.
+The route ignores `temperature`, `top_p`, `top_k` and `thinking`. It gives no thinking text to the client.
+A tool name can have 1 to 128 letters, digits, underscores or hyphens. The name `task` is reserved.
+
+### Cursor failures
+
+Subswitch gives fixed messages. It never switches to another model or provider, and it does not send a failed request to Cursor again.
+
+| HTTP | Message or cause | What to do |
+| --- | --- | --- |
+| 401 | `Subswitch has no valid Cursor sign-in.` The sign-in is absent or its 90 days are over. | Run `subswitch login cursor`. |
+| 401 | `Cursor refused the key, or the form of the key is wrong.` | Check `CURSOR_API_KEY`, or sign in again. |
+| 403 | `Your Cursor plan does not permit this request through the Cursor SDK.` | Check the plan in your Cursor account. |
+| 404 | `Cursor did not accept this model for this account.` | Select another Cursor model. |
+| 409 | The model provider refused the request. See the message below. | Change your message, start a new session or select another model. |
+| 409 | `Cursor tried to use a tool of its own, outside the allowed set.` Subswitch stopped the run. | Send a new message. |
+| 429 | `Your Cursor account has reached a usage limit. Check the usage in your Cursor account.` | Check your account. |
+| 429 | `Cursor limits the number of requests at this time.` | Wait, then send the message again. |
+| 429 | The relay reached `maxConcurrentRuns` or `maxConversations`. | Wait, or increase the limit. |
+| 502 | `The connection to Cursor failed.` | Check your network, then send the message again. |
+| 503 | The SDK is missing or not compatible, or the state folder or the sign-in file is not private. | Follow the message. |
+| 504 | The start, the reply or the wait for an update took too long. | Send a new message. |
+
+If the model provider refuses a request, you see this message:
+
+> The model provider refused this request under its usage guidelines. Subswitch did not send it again, did not change it and
+> did not use another model. Change your message, start a new session or select another model.
+
+The cause can be your message, or the text of a file or a tool result. An equal request in the next 60 seconds usually gets the same message, with no new model call.
+
+If the SDK process does not start, the relay waits 30 seconds before it tries again. The first valid request after that time starts it.
+If the model writes a refusal as normal text, the relay passes that text through unchanged.
+Subswitch does not put text of the SDK in an error or in a log.
 
 ### Cursor usage and cost
 
-The output bound uses the lower of `max_tokens` and `providers.cursor.maxRunOutputTokens`.
-The CLI has no hard per-request output cap. SubSwitch stops it at a local estimate that
-can pass the bound by one delta. Each CLI start took about 2 to 3 s in early checks.
-A new chat took about 6 to 9 s before the first token and used about 8,000 to 14,000
-harness tokens. The bounded live check does not measure first-token time.
+- Included models use the included usage of your own plan. Subswitch adds no charge. It can not see how much usage is left.
+- When the included usage ends, Cursor can charge money if on-demand usage is on in your Cursor account.
+  Subswitch can not see or stop these charges. Turn off on-demand usage or set a spend limit in your Cursor account.
+- Paid-only models cost money from the first request. Subswitch refuses them unless you set `allowPaidModels`.
+- The first use of each tool in a conversation usually costs one more model call, because the SDK lets the model read the tool form first.
+- A new conversation with a full history costs the input tokens of that history again.
+- In the live check, three small tasks used 3 to 5 model calls and about 49,000 to 86,000 input tokens each. Cached tokens are in these numbers.
 
-SubSwitch uses CLI usage when present. If a run stops without usage, SubSwitch estimates
-input from stdin bytes divided by four, rounded up. For a new chat it includes the bytes
-of the system text and tool file and adds 8,000 harness tokens. The actual harness cost can
-be about 6,000 tokens higher. The output estimate divides the characters of text, hidden
-thinking, and tool input by four and rounds up.
+The output limit of a reply is the lower of `max_tokens` and `providers.cursor.maxRunOutputTokens`. Hidden thinking and tool input count too.
+Subswitch stops the run at a local estimate, so the real count can be a little higher.
 
-On resume, the input estimate omits the history that the CLI sends again. The estimate
-is correct only if all that history counts as cache reads. A cache miss makes it too low.
+The token numbers in a reply are partly an estimate, because the SDK gives the count of a model call only after its tools end.
+The usage file has the counts of the SDK. If they are not complete, it has an estimate.
+
 The conversation sum includes input, output, and cache writes, but not cache reads.
-If the sum exceeds `providers.cursor.maxConversationTokens`, SubSwitch refuses the next
-turn. This is not a hard spend cap. There is no daily or per-conversation run cap.
+If the sum exceeds `providers.cursor.maxConversationTokens`, Subswitch refuses the next message or tool result with HTTP 409.
+This is not a hard spend cap. There is no daily cap.
 
-Each recorded run adds a line to `<stateDir>/cursor-usage/<port>/cursor-usage.jsonl`.
+Each recorded run adds a line to `<stateDir>/cursor-usage/<port>/cursor-usage.jsonl`. One run can include many tool calls.
 Each line has a `runId` UUID for readers to identify repeats. The `source` field is
-`result` or `estimate`. Rotation keeps eight files of up to 2 MiB each, or 16 MiB per
+`result` for the counts of the SDK, or `estimate`. Rotation keeps eight files of up to 2 MiB each, or 16 MiB per
 port. Read the files before rotation removes them. A run can lose its record if it
 cannot put the record in the queue before the shutdown deadline.
 
 ### Cursor data and local access
 
-The CLI sends your prompt, system text, tool definitions, and tool results to Cursor.
-Tool results can contain file contents. Cursor's terms and data policies apply.
-Any local process that can reach the relay can submit a Cursor request when the route is on.
+**What goes to Cursor.** The SDK sends your prompt, the system text, the tool definitions and the tool results to Cursor.
+The system text of Claude Code can include your `CLAUDE.md` files. Tool results can contain file contents.
+Subswitch does not change or shorten the system text. Cursor's terms and data policies apply.
+
+**Hosts.** The SDK connects to `api2.cursor.sh`. Subswitch uses the SDK to list the models of your account, and that list comes from `api.cursor.com`.
+The route has no proxy support.
+
+**Telemetry.** The SDK sends its own telemetry to Cursor. For each run, this includes IDs, the model, the length and a SHA-256 hash of the prompt,
+the result, error codes and times. Subswitch has no setting to turn this off. Subswitch itself sends no telemetry.
+
+**The child process.** The SDK runs only in a child process of Subswitch, not in the relay.
+
+- It gets only these names from the environment of the relay: `USER`, `LOGNAME`, `LANG`, `LC_*` and `TMPDIR`.
+  It does not get the keys of other providers. Subswitch gives `CURSOR_API_KEY` to it through a private channel, not in its environment.
+- It has its own private home folder and working folder. The path of these folders usually contains your account name.
+- The file tools, shell, settings, hooks and MCP servers of the SDK are off. The model can use only the tools of Claude Code.
+  If it tries another tool, Subswitch stops the run.
+- Subswitch blocks program starts in this process.
+
+**This is not a sandbox of the operating system.** The SDK code runs with the rights of your account.
+It could read each file that your account can read. The fixed version, and the check of the owner and permissions of its files, make this risk smaller. They do not remove it.
+
+**Local access.** Any local process that can reach the relay can submit a Cursor request when the route is on.
 Such requests can use your base pool or incur charges on your Cursor account.
 
-`<stateDir>` is `~/.cache/subswitch` by default, or `subswitch` under an absolute
-`XDG_CACHE_HOME`. SubSwitch uses the private `<stateDir>/cursor-cwd` folder for CLI
-commands that do not use a chat. Chat workspaces use `<stateDir>/cursor/<port>/<uuid>`.
-They hold the system text and tool definitions.
+**Terms.** Use the route only with your own account and for your own work.
+Cursor's [Acceptable Use Policy](https://cursor.com/acceptable-use-policy) limits automated access.
+Many subagents at the same time can send more requests than a person types. `maxConcurrentRuns` limits them.
 
-The private `cursor-config` folder holds the CLI config. The inference run,
-`agent mcp enable` and the status check for each turn use `<stateDir>/cursor-config/<port>/<uuid>`.
-SubSwitch removes that folder with the workspace. The text doctor's `status`, plus
-`mcp list`, `models` and `--version`, use `<stateDir>/cursor-config/<port>/cli`.
-The first valid Cursor Messages request starts Cursor after the model and billing checks.
-This applies in auto mode and with a Cursor block. Token counts do not start Cursor.
-This first start removes old workspace and UUID config folders for the relay port but keeps `cli`.
+**Local files.** `<stateDir>` is `~/.cache/subswitch` by default, or `subswitch` under an absolute
+`XDG_CACHE_HOME`. It must be private and outside each git repository. The route uses these folders in it:
 
-Before each turn, SubSwitch checks `agent status` in the chat workspace without a prompt.
-If Cursor reports no sign-in, the relay returns 401 and tells you to run `agent login`.
-If the check cannot confirm the sign-in, the relay returns a local error.
-The relay checks again on the next request. It never sends a Cursor request to Claude.
+| Folder | Content |
+| --- | --- |
+| `cursor-sdk/home` | The home folder of the SDK, with the sign-in file `.cursor/sdk/auth.json` |
+| `cursor-sdk/<port>` | The working folder and the conversation store of the SDK for one relay |
+| `cursor-sdk/commands` | The same folders for `login`, `doctor` and `models` |
+| `cursor-usage/<port>` | The [usage records](#cursor-usage-and-cost) |
+
+Subswitch removes the conversation store when the child process ends. After a crash, the text of a conversation can stay on disk.
+The next Cursor start of a relay on the same port removes it.
 
 ### Cursor configuration
 
@@ -1707,44 +1839,42 @@ The [config reference](#config-reference) lists every key. Cursor does not use a
 
 Set `providers.cursor.enabled: false` to turn Cursor off with no restart.
 After the off setting takes effect, new Cursor requests get a local 400 (`Cursor is not turned on.`). The relay appends `hints.notEnabled`
-if you set it. A run that already started can finish. The relay does not log a restart
+if you set it. A reply that already started can finish. A later tool result gets the same local 400. The relay does not log a restart
 notice for this change. Set `enabled: true` to turn Cursor on. If Cursor already started,
 the relay uses the same Cursor instance. Remove the block to return to auto mode.
+The relay keeps Cursor conversations when you turn Cursor off, until they expire.
 
-The relay keeps Cursor conversations and their workspaces when you turn Cursor off.
-A chat can resume after you turn Cursor on again if it has not expired and the request matches.
-The relay removes an expired chat when a request tries to resume it. When the relay stores a new chat,
-it also removes idle chats. Shutdown removes retained chats and their workspaces.
-
-If Cursor setup fails or times out, the relay waits at least 30 seconds before it tries again.
-The next valid Cursor Messages request starts the retry after the previous setup ends.
-An off-to-on change does not reset the wait.
-
-Set `providers.cursor.aliases` to map a name under `cursor:` to a Cursor family, version or CLI ID.
-For example, `"aliases": { "quick": "grok" }` makes `cursor:quick` select the Grok family.
+Set `providers.cursor.aliases` to map a name under `cursor:` or `grok-build:` to a Cursor family, version or model ID.
+For example, `"aliases": { "quick": "grok" }` makes `cursor:quick` and `grok-build:quick` select the Grok family.
 The alias does not apply to bare `quick`. The relay follows one alias only.
 Alias keys and targets must be valid Cursor IDs and must not use reserved Claude names.
 The Cursor model and billing checks still apply to the final ID.
 
+An alias key of another provider can not take a Cursor prefix. If `providers.codex.aliases` has the key `grok-build:x`, that name now selects Cursor.
+
+`providers.cursor.binaryPath` has no effect. A config with this key still loads, and you can remove the key.
+The relay logs the warning `cursor_binary_path_ignored` at its start and at each accepted reload.
+Text `doctor` says: `The Cursor route does not use providers.cursor.binaryPath. You can remove this key.`
+
 `aliases`, `allowPaidModels` and `maxRunOutputTokens` use the config in effect at the start of each request.
-The relay keeps the first Cursor start values for `binaryPath`, `requestTimeoutMs`, `streamIdleTimeoutMs`,
+The relay keeps the first Cursor start values for `requestTimeoutMs`, `streamIdleTimeoutMs`,
 `maxConversationTokens`, `toolCallWindowMs`, `maxConversations`, `conversationIdleMs`, and `maxConcurrentRuns`.
 If the new values differ from the first start values, the relay logs `config_restart_required`.
 This rule also applies when you remove the block to return to auto mode. It does not apply when you turn Cursor off.
 
 Paid model runs need `providers.cursor.allowPaidModels: true`. No restart is necessary.
-To turn off paid runs, remove the key or set it to `false`. The change applies after the reload.
-A request with an older config can still start or finish a paid run and incur charges.
+To turn off paid runs, remove the key or set it to `false`. The change applies after the reload, also to the next tool result of an open run.
+A reply that already started can finish and incur charges.
 The paid model limit does not apply to `count_tokens`.
 Without the block, Cursor uses auto mode and does not permit paid models.
 
-SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless you set
-`providers.cursor.binaryPath`. Set that key to the absolute binary path if the macOS
-login service cannot find the CLI. The service does not use your shell's `PATH`.
+### Cursor live status
 
-SubSwitch refuses the resolved binary path if any folder belongs to an account other
-than the relay user or root. It also refuses a group- or world-writable folder without
-the sticky bit. This limit does not affect the standard Cursor CLI install.
+One live check passed on 2026-12-25 with Claude Code 2.1.358 and `cursor:grok-4.7` at low effort.
+It covered file reads, a plugin tool through tool search, text during the work, and a list of denied commands.
+
+**Not tested live:** file edits, Bash, subagents, auto mode, cancel, a usage limit, an expired key, long sessions, other models and other effort levels.
+Tests with a simulated SDK are the only evidence for some of these parts. The [live check guide](e2e/gates/README.md#cursor-live-check) describes the check.
 
 ## Removed Codex client
 
@@ -1899,7 +2029,7 @@ and the qualified [Z.ai models](#zai-glm-coding-plan).
 Routing follows the registry so a new model becomes available on upgrade with no config edit.
 An undeclared, non-reserved model ID that has no other route goes to Anthropic unchanged.
 The relay logs one `model_unresolved` warning for it.
-Cursor claims `composer`, `grok` and the `cursor:` qualifier. It sends the ID to the CLI after its
+Cursor claims `composer`, `grok` and the `cursor:` and `grok-build:` qualifiers. It sends a model to the SDK after its
 [model checks](#cursor-models). The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias
@@ -1985,7 +2115,7 @@ It does not replace the missing source with defaults.
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
 `anthropic`, `limits.pingIntervalMs`, `providers.ollama.address`, and all `providers.codex` keys except `aliases`.
-The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
+The relay keeps the start values for these keys. After Cursor first starts, its other keys, except `binaryPath`, also need a restart.
 After `agy` first starts, changes to its binary path and limits also need a restart.
 After Devin first starts, changes to its binary path and limits also need a restart.
 To apply start values with the same Subswitch version, [stop the relay](#stop-a-relay) and start it again.
@@ -2068,17 +2198,17 @@ All keys and their defaults:
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
 | `providers.cursor` | not set | Auto mode without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. |
 | `providers.cursor.enabled` | not set | Set to `false` for a fixed local off reply. An empty block enables explicit diagnostics. |
-| `providers.cursor.aliases` | `{}` | Map a name under `cursor:` to a Cursor family, version or CLI ID. Changes apply at reload. |
-| `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
+| `providers.cursor.aliases` | `{}` | Map a name under `cursor:` or `grok-build:` to a Cursor family, version or model ID. Changes apply at reload. |
+| `providers.cursor.binaryPath` | not set | No effect. The relay logs `cursor_binary_path_ignored`. You can remove this key. A value must still be an absolute path. |
 | `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |
-| `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
-| `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
-| `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |
-| `providers.cursor.maxConversationTokens` | `2000000` | Refuse a resume if the conversation token sum exceeds this limit. |
-| `providers.cursor.toolCallWindowMs` | `150` | Time to collect related tool calls before the run stops. Maximum `2000` ms. |
-| `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
-| `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
-| `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
+| `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Time limit for one Cursor reply. The time that a tool call waits for its result does not count. |
+| `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Longest time with no update from Cursor during a reply. |
+| `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per reply. A lower `max_tokens` of the request applies first. |
+| `providers.cursor.maxConversationTokens` | `2000000` | Refuse the next message or tool result if the conversation token sum exceeds this limit. |
+| `providers.cursor.toolCallWindowMs` | `150` | Time to collect parallel tool calls after the first one, before the reply ends. Maximum `2000` ms. |
+| `providers.cursor.maxConversations` | `32` | Maximum open Cursor conversations per relay. A new one replaces the oldest idle one. |
+| `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a conversation closes. The next message then starts a new one with the full history. A value below 30 minutes also limits the wait for a tool result. |
+| `providers.cursor.maxConcurrentRuns` | `4` | Maximum open Cursor runs per relay. A run that waits for a tool result counts. |
 | `providers.ollama` | not set | Off without the block. An empty block turns the route on. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Ollama](#ollama-local-models). |
 | `providers.ollama.enabled` | on with the block | Boolean. Set to `false` to turn the route off. |
 | `providers.ollama.address` | `127.0.0.1:11434` | Loopback IP literal and port from `1` to `65535`. An address change needs a relay restart. |
@@ -2232,7 +2362,7 @@ It adds 3,000 tokens for each picture, even if the relay cannot send it. Other r
 
 `subswitch models --json` returns one JSON object. It reports the model registry,
 aliases, redirect rules, and Cursor policy for the current config.
-It makes no network calls, reads no credentials, and does not start the Cursor CLI.
+It makes no network calls, reads no credentials, and does not start the Cursor SDK.
 
 ```
 subswitch models --json | jq .models[].id
@@ -2255,7 +2385,7 @@ subswitch models --json | jq .models[].id
     { "id": "together", "displayName": "Together", "routing": "registry" },
     { "id": "kimi", "displayName": "Kimi", "routing": "registry" },
     { "id": "gemini", "displayName": "Gemini", "routing": "registry", "state": "removed" },
-    { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry" }
+    { "id": "cursor", "displayName": "Grok Build SDK", "routing": "registry" }
   ],
   "models": [
     {
@@ -2295,6 +2425,7 @@ subswitch models --json | jq .models[].id
   ],
   "cursor": {
     "qualifier": "cursor:",
+    "aliasQualifier": "grok-build:",
     "active": false,
     "allowPaidModels": false,
     "basePool": ["composer-2.5", "grok-4.7-high", "cursor-grok-4.6-high"]
@@ -2307,6 +2438,7 @@ subswitch models --json | jq .models[].id
 - `schemaVersion` is an integer. A change that breaks compatibility increases it.
   For the default or `--client claude-code` output, check `schemaVersion === 1` first.
 - `modelRedirects` and `cursor` are new keys in schema 1. If either key is absent, the CLI is an older version.
+  `cursor.aliasQualifier` is also new in schema 1.
   Check for each key before use. Do not treat a missing `modelRedirects` key as an empty list.
 - `configPath` is a local path. Do not publish it.
 - `gen` is an integer tuple (`[5, 6]`), not a string (`"5.6"`). Use it to compare generations as numbers.
@@ -2369,7 +2501,8 @@ Omit `triggers` to keep the default and support those releases.
 | Field | Value |
 | --- | --- |
 | `qualifier` | `"cursor:"`. |
-| `active` | `true` when the config has a `providers.cursor` block that is not explicitly off. It does not report sign-in or CLI availability. |
+| `aliasQualifier` | `"grok-build:"`. The second prefix for the same models. |
+| `active` | `true` when the config has a `providers.cursor` block that is not explicitly off. It does not report the sign-in or the state of the SDK. |
 | `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
 | `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
 
@@ -2393,7 +2526,7 @@ It does not read sign-in data, start a provider, or make network calls. Schema 1
 
 - `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
   Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
-  Cursor also reports `allowPaidModels`.
+  Cursor also reports `aliasQualifier` and `allowPaidModels`.
   Ollama reports an opaque `endpointId` and a `snapshotRevision`. The revision is `null` if Ollama is off or no valid snapshot exists.
 - `families` includes family winners and models without a family, including all six Together models.
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.
@@ -2532,7 +2665,7 @@ how the request was dispatched. Valid values:
 | `codex:{endpoint}:{model}` | The relay sends the request to Codex, for example `codex:messages:gpt-6.2-sol` or `codex:count_tokens:gpt-6.2-sol`. |
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the full id of the registered row, or for an unlisted model the id after the `together:` prefix |
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
-| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
+| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. A `grok-build:` name has the same label. Direct requests can use auto mode. |
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
 | `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests require opt-in. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
@@ -2540,7 +2673,7 @@ how the request was dispatched. Valid values:
 | `ollama:unread_model` | The model is unread, but the Ollama guard finds an `ollama:` name. The relay returns a local 400. |
 | `ollama:unsupported_path` | A `/v1/messages` path that the Ollama route does not serve names an `ollama:` model. The relay returns a local 400. |
 | `ollama:redirect_off` | A `target` rule selects an `ollama:` model, but the route is off. The relay returns a local 400. |
-| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `ollama:`, or `devin:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
+| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `grok-build:`, `ollama:`, or `devin:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
@@ -2572,7 +2705,12 @@ Check `redirect` to identify the match.
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
 | `model_unresolved` | `warn` | model | The relay sends an undeclared model ID to Anthropic (route `anthropic:unresolved`). |
 | `unknown_provider_qualifier` | `warn` | model | Colon-qualified model name whose prefix is not a registered provider. `model` is the full as-requested name (e.g. `"kimee:k2"`). Request is forwarded to Anthropic (route `anthropic:fallback`). |
+| `cursor_binary_path_ignored` | `warn` | path | The config has `providers.cursor.binaryPath`, which has no effect. The relay logs this at startup and on each accepted reload. |
+| `cursor_summary_started` | `info` | — | The Cursor SDK makes a long conversation shorter. |
 | `host_rejected` | `warn` | path, errorCode, status | The [loopback `Host`/`Origin` gate](#loopback-hostorigin-gate) refused the request. `errorCode` is the reason (`missing_host`, `foreign_host`, `foreign_origin`) followed by the offending value, lower-cased, restricted to the authority charset and capped at 64 characters. The value appears here and nowhere else — it is never reflected into the response body. |
+
+Cursor errors use events such as `cursor_signed_out`, `cursor_key_refused`, `cursor_plan_no_sdk`, `cursor_provider_refused`,
+`cursor_usage_limit`, `cursor_sdk_missing`, and `cursor_host_start_failed`. See [Cursor failures](#cursor-failures).
 
 Ollama errors use `warn` events such as `ollama_not_installed`, `ollama_owner_refused`, `ollama_listener_exposed`,
 `ollama_owner_unverified`, `ollama_model_pending`, `ollama_model_too_large`, and `ollama_prompt_too_long`.
@@ -2610,7 +2748,7 @@ This header is present on:
   translates Together Chat Completions → Anthropic Messages.
 - **Kimi-leg responses**: the same rule applies to the Kimi leg, which rebuilds the
   Kimi Messages stream before it reaches the client.
-- **Cursor-leg responses**: SubSwitch converts Cursor CLI output to Messages replies.
+- **Cursor-leg responses**: SubSwitch converts the output of the Cursor SDK to Messages replies.
   The header is present on these replies and on local Cursor errors.
 - **Relay management endpoints**: `/__subswitch/health` (200 OK), and any
   unrecognized `/__subswitch/*` path (404 — fixed body, path not reflected).
@@ -2682,25 +2820,14 @@ End-to-end verification against the real CLI and real upstreams:
 
 ### Cursor limits
 
-- The [Cursor SDK live check](e2e/gates/README.md#cursor-live-check) does not test the Cursor CLI's tool rules.
-  Tests with a fake CLI cover parallel runs, cancel, shutdown, and orphan cleanup.
-- For built-in `read`, `shell`, `edit`, `webFetch`, `grep`, and `glob` calls, SubSwitch
-  waits for the result. The run can continue only if the result exactly matches the
-  expected denial shape. For `grep` and `glob`, that shape is an empty result.
-  Any other built-in result stops the request: `Cursor CLI returned an unexpected built-in tool result.`
-- The eighth denied built-in call stops the run. An unknown tool kind or a call to
-  another MCP server stops the request as soon as the call starts. The respective log
-  events are `cursor_builtin_result_not_denied`, `cursor_denied_builtin_limit`, and
-  `cursor_tool_not_allowed` for the unexpected result, denial limit, and disallowed call.
-- The CLI uses your home folder. Your Cursor hooks, rules, parent `AGENTS.md` files,
-  and global MCP servers can still load. The CLI controls which local files it sends
-  to Cursor. SubSwitch cannot prevent the CLI from sending files that your account can read.
-- The CLI can keep chat data under its own home folder. SubSwitch does not remove that data.
-  `agent mcp enable` saves its approval under your home, outside the per-workspace config.
-  SubSwitch cannot remove that approval.
-- If the relay crashes, a CLI process can finish its current turn. The next Cursor start
-  removes old workspaces for the same port. A chat that cannot resume can retain its
-  workspace until eviction, idle cleanup, or shutdown.
+- One small live check passed. Most parts have only tests with a simulated SDK. See the [Cursor live status](#cursor-live-status).
+- The SDK is one fixed version. If Cursor ends support for it, the route needs a new Subswitch release.
+- The SDK process is not a sandbox of the operating system. See [Cursor data and local access](#cursor-data-and-local-access).
+- The route has no proxy support and accepts no images or documents.
+- Subswitch can not see the usage that is left in your plan, and it can not stop on-demand charges.
+- Subswitch recognizes a refusal of the model provider by a phrase in the SDK error. If Cursor changes that phrase,
+  you get a general provider error (HTTP 502) instead.
+- After a reply reaches its time limit, one more run than `maxConcurrentRuns` can start for a few seconds.
 
 ## Contributing
 
