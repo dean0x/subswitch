@@ -300,7 +300,7 @@ Subswitch has no setting to turn this telemetry off.
 
 **Local files.** The SDK writes conversation data and transcripts to a private store under `cursor-sdk/<port>/store`.
 Subswitch removes the host's store when its child process ends.
-When port cleanup is enabled, it also removes that port's project under `cursor-sdk/home/.cursor/projects`.
+When port cleanup is enabled, it also removes that port's project under `.cursor/projects` in the folder `cursor-sdk/home`.
 If the relay crashes, chat text can stay on disk until a Cursor start on the same port can safely remove it.
 The stored sign-in and the SDK's `.gitignore` can stay in the SDK home. The commands do not create chats or remove old chat files.
 See [Cursor data and local access](README.md#cursor-data-and-local-access).
