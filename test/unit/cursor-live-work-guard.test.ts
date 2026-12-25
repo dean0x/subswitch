@@ -253,6 +253,8 @@ it("stops all of part 2 at 18 sends and at 110 model calls, above the rows", () 
     sends.release(2);
   }
   assert.deepEqual(sends.reserve(), err("send_cap"));
+  assert.equal(sends.totals().sends, 18);
+  assert.deepEqual(LIVE_PARTS[2].budget().reserve(99), ok(40));
   const total = LIVE_PARTS[2].budget();
   const calls = createBudget({ sends: 99, modelCalls: 999 }, { most: 40, least: 2 }, total);
   assert.deepEqual([calls.reserve(), calls.reserve(), calls.reserve(), calls.reserve()], [ok(40), ok(40), ok(30), err("model_call_cap")]);

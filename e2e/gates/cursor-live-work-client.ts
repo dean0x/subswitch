@@ -150,6 +150,8 @@ async function run(): Promise<void> {
   assert.deepEqual([await readdir(home), await readdir(config)], [[], []]);
   assert.equal(valueOf("--permission-mode"), "dontAsk");
   assert.equal(valueOf("--effort"), "low");
+  // A test can ask for a change that the task does not have.
+  if (args[0] === "extra-file") await writeFile("extra.txt", "extra");
   const messages: Message[] = [];
   let turn = Promise.resolve();
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -170,8 +172,6 @@ async function run(): Promise<void> {
       + "</task-notification>\n</system-reminder>")] });
     emitResult(await converse(messages));
   };
-  // A test can ask for a change that the task does not have.
-  if (args[0] === "extra-file") await writeFile("extra.txt", "extra");
   for await (const line of input) {
     const row = objectFromJson(line);
     if (row?.["type"] === "control_request") {

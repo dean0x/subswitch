@@ -75,11 +75,11 @@ it("permits only the exact change, the exact new file and the exact command", as
   assert.ok(s.files?.get("alpha.txt")?.includes(String(edit["new_string"])));
 });
 
-const launched = (id: string, other = id) => `Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)
+const launched = (id: string, other = id, file = other) => `Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)
 agentId: ${id} (internal ID - do not mention to user. Use SendMessage with to: '${other}', summary: '<5-10 word recap>' to continue this agent.)
 The agent is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives — do not report, assume, or predict them; continue other work or respond to the user in the meantime.
 Do not duplicate this agent's work — avoid working with the same files or topics it is using.
-output_file: /private/tmp/claude-501/-private-sample-work/01234567-89ab-4cde-8f01-23456789abcd/tasks/${other}.output
+output_file: /private/tmp/claude-501/-private-sample-work/01234567-89ab-4cde-8f01-23456789abcd/tasks/${file}.output
 Do NOT Read or tail this file via the shell tool — it is the full subagent JSONL transcript and reading it will overflow your context. If the user asks for progress, say the agent is still running; you'll get a completion notification.`;
 
 it("permits one exact subagent, and holds the subagent to one file", async (t) => {
@@ -91,7 +91,7 @@ it("permits one exact subagent, and holds the subagent to one file", async (t) =
   assert.equal(s.helper?.ask, start["prompt"]);
   const forms = s.results("Agent", start);
   assert.ok(matches(forms, launched("0123456789abcdef0")));
-  for (const text of [launched("0123456789abcdef0", "fffffffffffffffff"), `${launched("0123456789abcdef0")} more`, "Async agent launched successfully."]) {
+  for (const text of [launched("0123456789abcdef0", "fffffffffffffffff"), launched("0123456789abcdef0", "0123456789abcdef0", "fffffffffffffffff"), `${launched("0123456789abcdef0")} more`, "Async agent launched successfully."]) {
     assert.ok(!matches(forms, text));
   }
   assert.ok(s.results("Agent", { ...start, run_in_background: true }).length > 0);
