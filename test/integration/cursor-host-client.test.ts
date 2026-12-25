@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import type { ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Duplex } from "node:stream";
+import type { CursorHostClock } from "../../src/cursor-host-connection.js";
+import { createFakeHost } from "../helpers/cursor-fake-host.js";
 import { join } from "node:path";
 import { after, before, it, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -23,11 +27,13 @@ const CHAT = { model: MODEL, tools: [READ_TOOL] };
 /** The real client, folders and process start, with the host entry next to the fake SDK. The end of the test kills each host. */
 const startClient = (t: TestContext, options: {
   readonly hostEntry?: string; readonly env?: Readonly<Record<string, string>>; readonly install?: FakeSdkInstall;
+  readonly clock?: CursorHostClock;
 } = {}) => {
   const { base: folder, entry, roots } = options.install ?? install;
   const base = mkdtempSync(join(folder, "client-"));
   const deps = liveCursorHostDeps({
     scope: 4141, sweep: () => true, modelCatalog: "[]", home: base, hostEntry: options.hostEntry ?? entry,
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
     env: { ...process.env, XDG_CACHE_HOME: join(base, "cache"), CURSOR_API_KEY: HOST_KEY, ...options.env },
     locate: () => ok({ root: roots[0] ?? "", entryUrl: pathToFileURL(entry), version: "1.6.1" }),
   });
@@ -98,6 +104,44 @@ it("stops a real host with a held call in less than 3 s, gives the counts and le
   assert.ok(performance.now() - started < 3_000);
   assert.deepEqual(await read(run), { text: "", end: "cancelled", counts: CHANNEL_COUNTS });
   assert.deepEqual([children.map(isGone), stores()], [[true], []]);
+});
+
+async function shutdownProbe(t: TestContext, mode: "soon" | "hang", clock?: CursorHostClock) {
+  const hostEntry = fileURLToPath(new URL("../fixtures/cursor-host-shutdown-probe.mjs", import.meta.url));
+  const { host, children, own } = startClient(t, { hostEntry, ...(clock === undefined ? {} : { clock }) });
+  const chat = valueOf(await host.create(CHAT));
+  const [child] = children;
+  assert.ok(child !== undefined);
+  const channel = child.stdio[3];
+  assert.ok(channel instanceof Duplex);
+  writeFileSync(join(own, "cwd/exit-mode"), mode);
+  return { host, chat, child, ended: once(channel, "end"), closed: once(child, "close") };
+}
+
+it("lets a stopped host exit normally after it closes the channel", async (t) => {
+  const { host, child, ended, closed } = await shutdownProbe(t, "soon");
+  await Promise.all([host.stop(), ended, closed]);
+  assert.deepEqual([child.exitCode, child.signalCode], [0, null]);
+});
+
+it("kills a stopped host that closes the channel but outlasts its deadline", async (t) => {
+  const time = createFakeHost();
+  const { host, child, ended, closed } = await shutdownProbe(t, "hang", time.clock);
+  const stopping = host.stop();
+  await ended;
+  await time.advance(2_749);
+  assert.equal(isGone(child), false);
+  await time.advance(1);
+  await Promise.all([stopping, closed]);
+  assert.equal(child.signalCode, "SIGKILL");
+});
+
+it("loses a host at once if its channel closes without a stop", async (t) => {
+  const time = createFakeHost();
+  const { host, chat, child, closed } = await shutdownProbe(t, "hang", time.clock);
+  assert.deepEqual(await host.check(chat), { ok: false, error: "host_stopped" });
+  await closed;
+  assert.equal(child.signalCode, "SIGKILL");
 });
 
 it("fails the test file if a real host of the relay tries to leave this machine", async (t) => {
