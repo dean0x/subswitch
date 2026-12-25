@@ -217,117 +217,104 @@ Two concurrent `agy` starts remain untested live. This check does not add a conc
 
 ## Cursor live check
 
-```sh
-npm run probe:cursor -- --dry-run --evidence-root <absolute private folder>
-npm run probe:cursor -- --live --evidence-root <absolute private folder>
-```
+The check tests the Cursor SDK route from Claude Code on `cursor:grok-4.7` with low effort.
+It uses a private loopback relay and does not forward requests to Anthropic.
+Claude Code uses a fresh home and config for each scenario, with hooks off and no session storage.
+Its work folder contains only sample files.
+The host guard checks prompts, history, tools, and exact sample results before it passes them on.
+It rejects private text and permission rules outside the sample list.
 
-Run from a source checkout with its dependencies installed. The command builds the package
-first and requires `dist/cursor-mcp.js`. Use an existing private evidence folder that you own.
-Only the owner runs `--live`, with an active Cursor CLI sign-in (`agent login`). The live mode refuses CI,
-requires a terminal on stdin and stdout, and requires the exact phrase it prints. It then
-starts `claude --version` with the same `PATH` as the steps. If that start fails, the check
-stops with `claude_unavailable` before the cooldown. It then waits 75 s. It refuses a `providers.cursor` user config block. In the default mode, it forces
-`allowPaidModels` off in the check's own relay. Composer and Grok are the only included families.
-The compiled Claude, GPT and Gemini rows are paid only. The default mode does not run them.
+| Scenario | Task | Required evidence |
+| --- | --- | --- |
+| L1 | Load a sample `CLAUDE.md`. Ask for two `Read` calls in one step, then send more text. | The reply uses both file values. The extra text follows a tool result. |
+| L2 | Add a sample plugin with one skill and one MCP tool. Ask Claude Code to load the tool with `ToolSearch`, then call it with `Read`. | The reply uses the file and lookup values. The extra text follows a tool result or appears in the history of the new chat. |
+| L3 | Repeat L1 with a sample list of denied commands. Leave Claude Code in `dontAsk` mode. | The reply uses both file values. The extra text follows a tool result. The check refuses rules outside the sample list. |
 
-Install Claude Code before the live check. The check starts `claude --print` once per
-step and sends its requests to the loopback relay. The client uses a temporary home and
-Claude config folder. It loads no hooks or MCP servers. Its work folder contains only a
-copy of `package.json`. Only step 2 enables `Read`, with the `Read(./package.json)` allow
-rule. The fixed prompt asks for one call of the `Read` tool of the
-`subswitch_cursor_bridge` MCP server, no built-in tool, and only the `name` field value. The relay checks the tool call and the exact file result before resumption.
+For each scenario, Claude Code must exit with code 0 and give a successful final result.
+The reply must include every expected sample value and the word from the extra text.
+The report must show `Read` in all scenarios and the sample lookup in L2.
+The host must record at least one model call and finish with no program starts or refused hosts.
+The SDK host permits connections only to `api2.cursor.sh` in live mode.
+The usage file must have one record per send. Its result counts must match the host token totals.
+L2 can include one estimate for the stopped tool search.
 
-The base check has three steps:
+### Before a live run
 
-1. `plain_stream`: Stream one plain turn on the short name `cursor:composer`.
-   Each CLI run must get `composer-2.5`.
-2. `tool_round_trip`: Use the same model for one tool round trip. Stop the first run for the tool call.
-   Resume once with the tool result and check the final text.
-3. `paid_refusal`: Request `cursor:subswitch-probe-unknown-model`, an ID outside the table.
-   Require the fixed local 400 for a model with no verified billing.
-   This step permits no Cursor CLI start in either mode.
+Run from a source checkout with its dependencies and Claude Code available.
+Use an existing scratch folder that you own, outside your home and the checkout.
+Use mode `0700`. Do not include your account name in its path.
+Set `SCRATCH` to its absolute path without links.
+Set `ROOT` to the installed Subswitch package at
+`$SCRATCH/npm-cache/_npx/<16 lowercase hex digits>/node_modules/subswitch`.
+Use a trusted npm cache tree with the optional Cursor SDK version `1.6.1` in the same `node_modules`.
+A project-local install does not pass. The check loads the built relay and host from `ROOT`.
+Set `EVIDENCE` to the absolute path of an existing evidence folder that you own.
+Use a path without links and give only the owner write access.
 
-Each step in `report.json` also records `client` and `refusals`. `client` holds the closed
-exit facts of `claude`: the failure kind, the exit code, the signal, and the answer class
-(`none`, `result` or `error_result`). It never holds client text. `refusals` counts the
-loopback requests that the relay refused in the step. It names the first refusal reason and,
-for a refused body, its closed shape: stream class, message count, roles and block counts.
-`cliExits` lists the closed exit facts of each Cursor CLI process that ended in the step: the
-kind (`run`, `status`, `mcp-list` or `mcp-enable`), the runner failure code, the exit code, the signal, a
-stdout size class (inference runs only), and a fixed stderr class (`empty`, `unknown_model`,
-`sign_in`, `usage_limit`, `other` or `unread`). It never holds CLI text.
-`diagnosis` counts the admitted Cursor requests. It names the fixed event of the first leg
-failure, the probe reply check that refused (`reply_shape`, `extra_tool`, `plain_stop`,
-`tool_stop`, `read_input` or `read_path`), and `toolRefusal`: the stream path that refused a
-CLI tool event, with the schema issue code, path and key names. Its `shape` gives the type
-class of each field (`absent`, `null`, `boolean`, `integer`, `fraction`, `digits`, `string`,
-`array` or `object`) and the issues of each schema check run on its own, so one run names every
-refused field. `streamRefusal` names the stream check that ended a run with `run_failed`
-(`line`, `envelope`, `init`, `init_repeat`, `resume_chat`, `chat_order`, `result`, `thinking`,
-`assistant`, `tool_input`, `no_result` or `tool_window`), with the schema issue code, path and
-key names. `readInput` gives the Read call that the relay built: the type class of each
-input field, the extra keys that Claude Code's Read tool defines with their declared types,
-and `exactPath`. An extra Read key passes only if that tool defines it with a matching type
-and the path is exact. `continuation` gives the first continuation request: the failed check
-and, per message, the block kinds in order, the reminder text blocks, and for the tool result
-its content form, size class, `is_error` form and text class, and `detail`: line counts, the
-number format, the extra lines before and after the file, a reminder tag, and whether the
-file text is in the result after the numbers are stripped. The Read result is the whole
-file, raw or numbered as Claude Code numbers it, with at most one empty last numbered line,
-and can end with one reminder block. Only name-like values (letters, digits,
-`_ . : -`, at most 64 characters) and closed classes enter these facts.
-`claudeRequests` counts only the requests for Claude models, which never go upstream.
+Use `subswitch login cursor` from the scratch install with `HOME="$SCRATCH/home"` and `XDG_CACHE_HOME="$SCRATCH/cache"`.
+Keep these folders private. The check does not install a package or sign in for you.
 
-The first valid Cursor Messages request starts Cursor after the model and billing checks.
-Each turn checks `status` in its own workspace before the prompt.
-In the base check, `START_CAPS` permits three inference runs and three `status` starts.
-It also permits three `mcp list` starts and two `mcp enable` starts.
-The runner checks the cap for each form before each start. Each run has a
-64 KiB prompt cap and a 90 s deadline. The gate counts raw Cursor CLI stdout bytes before the NDJSON parser.
-It cancels the run at the first byte over 256 KiB, even in the first chunk. These are local cutoffs, not provider limits.
-A built-in tool event stops the check. The check stops at the first failed step and does not retry.
+Run live only with approval. The check refuses CI.
+`$SCRATCH/cursor-live.go` must be a regular file that you own, with mode `0600` and one link.
+Its modification time must not be in the future or more than 24 hours old.
+It must contain exactly this line, with or without a final newline:
 
 ```text
-start the Cursor live check: 7 admitted Claude requests, 3 CLI runs, 3 status checks, 3 mcp lists, 2 mcp enables, 256 KiB and 90 s per run, no paid models
+start the Cursor live check: 8 sends, 40 model calls, cursor:grok-4.7, low effort
 ```
 
-Claude model side requests do not start Cursor or reach Anthropic. The relay returns a
-local token count or refuses a Messages request. The check permits at most eight Claude
-side requests in total and at most 24 admitted loopback requests.
-
-In the base check, `plain_stream` admits one Cursor request and `tool_round_trip` admits two.
-In both modes, Claude Code can retry `paid_refusal` even with `x-should-retry: false`.
-The step admits the first request and at most three retries, for at most four requests.
-Each must get the unverified-model refusal. The CLI counts, including `status`, must not change.
-`diagnosis.paidRequests` gives the closed shape of each admitted request in `paid_refusal`.
-A refused request also records its closed body shape.
-
-The check writes `report.json` in a new folder under the evidence root. Each row holds
-only the step, outcome, CLI start counts, Claude side request counts, and usage source
-label. The check removes its scratch folder. `--dry-run` skips consent and cooldown.
-It uses a fake Claude Code client and a fake Cursor CLI. It does not establish live behavior.
-
-### Paid mode (`--paid-grok`)
+The check waits 75 seconds before it starts the scenarios.
+Before the first SDK send, it checks the file again and renames it with a `.used-<uuid>` suffix.
+One go file permits one run that reaches a send.
 
 ```sh
-npm run probe:cursor -- --live --paid-grok --evidence-root <absolute private folder>
+npm run probe:cursor -- --live --root "$ROOT" --scratch-root "$SCRATCH" --evidence-root "$EVIDENCE"
 ```
 
-The default mode refuses paid models. With `--paid-grok`, the check enables the paid option in its private config.
-It runs `paid_refusal` first to prove that the option does not permit the unknown ID.
-If refusal passes, `paid_reply` admits one plain turn on the included model `cursor:grok-4.7-high`.
-The mode stops if the table does not list this ID as verified and included.
-`PAID_START_CAPS` permits one inference run, one `status` start, one `mcp list` start, and one `mcp enable` start.
-The check refuses a second start of any form and a retry of `paid_reply`.
-The run has the same 64 KiB prompt cap, 256 KiB stdout cutoff, and 90 s deadline.
-These are local cutoffs of this check, not provider limits. The mode requires its own phrase:
+### Limits and stop rule
 
-```text
-start the Cursor paid check: 5 admitted Claude requests, 1 CLI run on included model grok-4.7-high, 1 status check, 1 mcp lists, 1 mcp enables, 256 KiB and 90 s per run, local cutoffs only, no provider limit
+- The check permits 8 sends and 40 model calls in total.
+  It reserves 4 to 12 model calls per send and returns unused calls only after a normal end with complete counts.
+- Each send has a limit of 16,000 output tokens. Each scenario permits 24 loopback requests.
+- The host guard caps the prompt with history at 256 KiB, the tool list at 128 KiB, and text after a result at 16 KiB.
+- The client has 16 KiB for stdin and 2 MiB for stdout and stderr combined.
+  The check reads at most 32 KiB from each usage or host record file.
+- The time limits are 4 minutes per scenario and 15 minutes for the full check, which includes the cooldown.
+
+A refusal, limit, failed scenario, or missing evidence stops the check. The check does not retry.
+It stops the client, relay, and SDK host and removes the per-run work folder.
+Keep the failure report. Do not proceed to later live checks after a failure.
+
+### Dry run and report
+
+Run the simulated rehearsal first. It uses a fake Claude Code client and the fake SDK.
+Build the checkout only for this test fixture, then run the three scenarios:
+
+```sh
+npm run build
+node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/helpers/network-guard.mjs --import ./test/helpers/exit-guard.mjs --test --test-concurrency=2 --test-timeout=30000 test/integration/cursor-live-dry-run.test.ts
 ```
 
-The check accepts the flag once. `--dry-run --paid-grok` runs both steps with fakes.
+For a manual dry run, set `DRY_ROOT` to a test install at `.../lib/node_modules/subswitch`.
+Use the [test fixture](../../test/helpers/cursor-live-dry-run.ts) to prepare this tree with the fake SDK and fake sign-in.
+The check compares the SDK entry with its repository fixture before it starts the relay.
+Set `CLIENT` to the absolute path of a test client executable for the Claude Code stream JSON interface.
+The command accepts no extra client arguments. Use private scratch and evidence folders for this run.
+
+```sh
+npm run probe:cursor -- --dry-run --root "$DRY_ROOT" --scratch-root "$SCRATCH" --evidence-root "$EVIDENCE" --client "$CLIENT"
+```
+
+A dry run skips the go file and cooldown. It does not prove live behavior.
+After preflight, the check writes `cursor-check-*/report.json` under the evidence folder with mode `0600`.
+The report labels the run `live` or `simulated`.
+It records pass or failure codes, tool names, budget and token counts, memory peaks, and event-loop delay.
+It never holds credentials, local paths, or text from the client, tools, or provider.
+The script prints only success and a fixed code, even when preflight stops before it creates a report.
+
+After the final approved live check, remove `.cursor/sdk/auth.json` from `$SCRATCH/cache/subswitch/cursor-sdk/home`.
+Revoke that key in the Cursor dashboard.
+Do both at once if the check fails.
 
 ## Direct backend checks
 

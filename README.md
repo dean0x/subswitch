@@ -1409,9 +1409,8 @@ Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the b
 > If a body exceeds `limits.maxBufferedBodyBytes` and `model` is not its first field,
 > SubSwitch streams the body to Anthropic unmodified.
 
-Only macOS Cursor CLI sign-in has
-live evidence. See the [Cursor live check](e2e/gates/README.md#cursor-live-check)
-for the scope of the check.
+The live evidence for this CLI route covers macOS only.
+The [Cursor SDK live check](e2e/gates/README.md#cursor-live-check) tests a separate route.
 
 1. Install Cursor CLI. Sign in from your terminal with `agent login`.
 2. Use the installed SubSwitch package. If you use a source checkout, build it first
@@ -2501,14 +2500,8 @@ End-to-end verification against the real CLI and real upstreams:
 
 ### Cursor limits
 
-- The base owner live check has three steps: `plain_stream`, `tool_round_trip`, and `paid_refusal`.
-  In both modes, `paid_refusal` tests an unknown model and permits no Cursor CLI start.
-  `START_CAPS` permits three runs, three status checks, three `mcp list` starts, and two `mcp enable` starts.
-- The separate [`--paid-grok` mode](e2e/gates/README.md#paid-mode---paid-grok) requires its own consent phrase.
-  After `paid_refusal` passes, `paid_reply` admits one request on the included model `grok-4.7-high`.
-  `PAID_START_CAPS` permits one run, one status check, one `mcp list` start, and one `mcp enable` start.
-- Neither mode rechecks the CLI's tool rules. Tests with a fake CLI cover parallel runs,
-  cancel, shutdown, and orphan cleanup, not which calls the real CLI denies.
+- The [Cursor SDK live check](e2e/gates/README.md#cursor-live-check) does not test the Cursor CLI's tool rules.
+  Tests with a fake CLI cover parallel runs, cancel, shutdown, and orphan cleanup.
 - For built-in `read`, `shell`, `edit`, `webFetch`, `grep`, and `glob` calls, SubSwitch
   waits for the result. The run can continue only if the result exactly matches the
   expected denial shape. For `grep` and `glob`, that shape is an empty result.
