@@ -1155,6 +1155,21 @@ describe("runDoctor — agent model scan", () => {
     assert.equal(exitCode, 0, "provider_unconfigured finding must not cause failure");
   });
 
+  it("names the models that work for a retired Together pin, and keeps the general text for other providers", async () => {
+    const lines: string[] = [];
+    const pins: Record<string, string> = { "/a/together.md": "qwen3.8-flash", "/a/codex.md": "gpt-5.5" };
+    await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
+      ...enoentAuthIO(lines),
+      listAgentFiles: async () => Object.keys(pins),
+      readTextFile: async (path: string) => `---\nmodel: ${pins[path]}\n---\n`,
+    });
+    const retiredText = (path: string) => lines.find((line) => line.includes(path) && line.includes("which is retired"))?.split("which is retired")[1]?.trimEnd();
+    assert.deepEqual({ together: retiredText("/a/together.md"), codex: retiredText("/a/codex.md") }, {
+      together: " — use one of these model names: together:deepseek-v4.1-flash, together:glm-5.3, together:glm-5.3-flash, together:moonshotai/Kimi-K3.1-Pro",
+      codex: " — switch to an active model",
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // unknown_provider severity — ADR-010: informational, not exit-1
   //

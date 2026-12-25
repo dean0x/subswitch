@@ -537,7 +537,7 @@ Controls, in this order:
 4. Load the key.
 5. Part 0 (free): read `GET /v1/models` once. Stop when a planned row has no live
    input or output price that is a number at or above 0. The planned rows are the Part 1
-   and Part 2 rows and the six Part 3 rows. The probe prints
+   and Part 2 rows and the four Part 3 rows. The probe prints
    `{"success":false,"code":"live_price_missing","rows":["<id>",...]}` with the ids of
    those rows, sends no paid request and exits 2. A catalog price is not confirmed, so it
    does not replace a missing live price.
@@ -556,12 +556,12 @@ without a normal end. Claude Code does not retry a local 400. The relay uses a l
 to refuse each of these:
 
 - a paid request after a reply reports usage above its part's input or output token bound (`usage_over_bound`);
-- a paid request above the cap of its part (request 19 of 18 gets a refusal);
+- a paid request above the cap of its part (request 17 of 16 gets a refusal);
 - a body above the bound of its part. The relay reads and drops a body above 1 MiB up to
   32 MiB, then sends the 400 and closes the connection. Above 32 MiB, it closes the
   connection with no reply;
 - a `max_tokens` value above the bound of its part, or no `max_tokens`;
-- a model that is not one of the six catalog rows;
+- a model that is not one of the four offered catalog rows;
 - an `n` value other than 1 (`choices`);
 - a top-level body field that the proxy translator and the Part 3 direct body do not
   build (`body_field`). An `n` field of 1 is one of these;
@@ -590,8 +590,8 @@ run, because the probe makes a new UUID for each run.
 | Part | Requests | Body bound | max_tokens | Checks |
 |---|---|---|---|---|
 | 1 | 4 | first 128 KiB, later first + 64 KiB | 4,096 | Claude Code parent (two turns, one retry per request) with a Read-only `together:moonshotai/Kimi-K3.1-Pro` sub-agent: tool call, tool result, continuation and stream |
-| 2 | 8 | 16 KiB | 2,048 | Kimi non-stream reply, mid-stream cancel, fabricated-key 401 and two-turn text replay; GLM-5.3 at max_tokens 16 (reasoning that fills max_tokens); DeepSeek V4 Pro forced zero-argument tool call and its continuation |
-| 3 | 6 | 8 KiB | 16 | One 8x8 PNG for each row. The two rows without image support go straight to the relay with a probe-built body |
+| 2 | 8 | 16 KiB | 2,048 | Kimi non-stream reply, mid-stream cancel, fabricated-key 401 and two-turn text replay; GLM-5.3 at max_tokens 16 (reasoning that fills max_tokens); DeepSeek V4.1 Flash forced zero-argument tool call and its continuation |
+| 3 | 4 | 8 KiB | 16 | One 8x8 PNG for each row. The row without image support goes straight to the relay with a probe-built body |
 
 The worst case counts body bytes as input tokens. It assumes that an image uses at most
 4,096 input tokens and `max_tokens` also caps reasoning tokens. It uses the highest row
@@ -599,8 +599,8 @@ price (Kimi K3.1 Pro: 2.00 USD in and 10.00 USD out for each 1M tokens):
 
 - Part 1: 4 × (196,608 × 2 + 4,096 × 10) / 1e6 = 1.736704
 - Part 2: 8 × (16,384 × 2 + 2,048 × 10) / 1e6 = 0.425984
-- Part 3: 6 × ((8,192 + 4,096) × 2 + 16 × 10) / 1e6 = 0.148416
-- Total: 2.311104 USD. Set the ceiling to 2.32 or more.
+- Part 3: 4 × ((8,192 + 4,096) × 2 + 16 × 10) / 1e6 = 0.098944
+- Total: 2.261632 USD. Set the ceiling to 2.27 or more.
 
 The first output line is the plan. The last line is the report, or a refusal
 `{"success":false,"code":"<code>"}`. The report holds statuses, stop reasons, token counts,

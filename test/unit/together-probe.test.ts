@@ -54,17 +54,17 @@ const relayFixture = async (t: TestContext, handler: UpstreamHandler = okSse, ti
 };
 
 describe("worstCaseUsd", () => {
-  it("gives 2.311104 USD for the fixed phases at the catalog prices", () => {
-    assert.equal(worstCaseUsd(), 2.311104);
+  it("gives 2.261632 USD for the fixed phases at the catalog prices", () => {
+    assert.equal(worstCaseUsd(), 2.261632);
   });
 
   it("raises the worst case when a live price is above the catalog price", () => {
-    // 4 × (196,608 × 3 + 4,096 × 10) + 8 × (16,384 × 3 + 2,048 × 10) + 6 × (12,288 × 3 + 16 × 10), per 1e6.
-    assert.equal(worstCaseUsd(new Map<string, Price>([[KIMI, { in: 3, out: 10 }]])), 3.302336);
+    // 4 × (196,608 × 3 + 4,096 × 10) + 8 × (16,384 × 3 + 2,048 × 10) + 4 × (12,288 × 3 + 16 × 10), per 1e6.
+    assert.equal(worstCaseUsd(new Map<string, Price>([[KIMI, { in: 3, out: 10 }]])), 3.228288);
   });
 
   it("keeps the catalog price when a live price is below it", () => {
-    assert.equal(worstCaseUsd(new Map<string, Price>([[KIMI, { in: 0.5, out: 1 }]])), 2.311104);
+    assert.equal(worstCaseUsd(new Map<string, Price>([[KIMI, { in: 0.5, out: 1 }]])), 2.261632);
   });
 });
 
@@ -74,8 +74,8 @@ describe("planRun", () => {
   });
 
   it("accepts an empty CI value and a ceiling at or above the worst case", () => {
-    assert.deepEqual(planRun({ CI: "", [ACK]: "2.32" }),
-      { ok: true, value: { paidRequests: 18, ceilingUsd: 2.32, worstCaseUsd: 2.311104 } });
+    assert.deepEqual(planRun({ CI: "", [ACK]: "2.27" }),
+      { ok: true, value: { paidRequests: 16, ceilingUsd: 2.27, worstCaseUsd: 2.261632 } });
   });
 
   it("refuses with no acknowledgement", () => {
@@ -90,7 +90,7 @@ describe("planRun", () => {
   });
 
   it("refuses a ceiling below the worst case", () => {
-    assert.deepEqual(planRun({ [ACK]: "2.31" }), { ok: false, error: "above_ceiling" });
+    assert.deepEqual(planRun({ [ACK]: "2.26" }), { ok: false, error: "above_ceiling" });
   });
 
   it("refuses when live prices raise the worst case above the ceiling", () => {
@@ -158,15 +158,15 @@ describe("createCountingRelay", () => {
     assert.equal(upstream.requests.length, 4);
   });
 
-  it("refuses request 19 after the 18 paid requests", async (t) => {
+  it("refuses request 17 after the 16 paid requests", async (t) => {
     const { relay, sendMany, upstream } = await relayFixture(t);
     relay.setPart(1);
     await sendMany(4);
     relay.setPart(2);
     await sendMany(8);
     relay.setPart(3);
-    assert.deepEqual(await sendMany(7), [200, 200, 200, 200, 200, 200, 400]);
-    assert.equal(upstream.requests.length, 18);
+    assert.deepEqual(await sendMany(5), [200, 200, 200, 200, 400]);
+    assert.equal(upstream.requests.length, 16);
   });
 
   it("refuses a first Part 1 body above 128 KiB", async (t) => {
@@ -501,10 +501,10 @@ describe("renderReport", () => {
 });
 
 describe("runProbe control order", () => {
-  // The six catalog rows, in catalog order. Part 3 sends one request to each, so each needs a live price.
-  const QWEN = "Qwen/Qwen3.8-Flash", DEEPSEEK = "deepseek-ai/DeepSeek-V4-Pro-0813";
-  const ROWS = [QWEN, DEEPSEEK, "deepseek-ai/DeepSeek-V4.1-Flash-1017", "zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash", KIMI];
-  /** A live price for each of the six rows: the Kimi row at `input` USD per 1M input tokens, the others below the catalog. */
+  // The four offered rows, in catalog order. Part 3 sends one request to each, so each needs a live price.
+  const DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash-1017", GLM = "zai-org/GLM-5.3";
+  const ROWS = [DEEPSEEK, GLM, "zai-org/GLM-5.3-Flash", KIMI];
+  /** A live price for each of the four rows: the Kimi row at `input` USD per 1M input tokens, the others below the catalog. */
   const pricedRows = (input: number): Record<string, unknown>[] =>
     ROWS.map((id) => ({ id, pricing: id === KIMI ? { input, output: 10 } : { input: 0.1, output: 0.1 } }));
   /** A free model list of `rows`, as an array or as `{ data: [...] }`. */
@@ -543,8 +543,8 @@ describe("runProbe control order", () => {
   });
 
   it("refuses above the ceiling before any key read", async (t) => {
-    const run = await probe(t, { [ACK]: "2.31" });
-    assert.deepEqual(run.lines, ['{"success":false,"code":"above_ceiling","worstCaseUsd":2.311104}']);
+    const run = await probe(t, { [ACK]: "2.26" });
+    assert.deepEqual(run.lines, ['{"success":false,"code":"above_ceiling","worstCaseUsd":2.261632}']);
     assert.deepEqual([run.code, run.keyReads, run.upstream.requests.length], [2, 0, 0]);
   });
 
@@ -552,16 +552,16 @@ describe("runProbe control order", () => {
     const run = await probe(t, { [ACK]: "2.50" });
     assert.equal(run.lines.length, 2);
     const plan = JSON.parse(run.lines[0] ?? "{}").plan;
-    assert.deepEqual([plan.paidRequests, plan.worstCaseUsd, plan.ceilingUsd], [18, 2.311104, 2.5]);
+    assert.deepEqual([plan.paidRequests, plan.worstCaseUsd, plan.ceilingUsd], [16, 2.261632, 2.5]);
     assert.deepEqual(plan.bounds, { part1: { requests: 4, firstBodyBytes: 131_072, laterBodyBytes: "first + 65536", maxTokens: 4096 },
-      part2: { requests: 8, bodyBytes: 16_384, maxTokens: 2048 }, part3: { requests: 6, bodyBytes: 8_192, maxTokens: 16 } });
+      part2: { requests: 8, bodyBytes: 16_384, maxTokens: 2048 }, part3: { requests: 4, bodyBytes: 8_192, maxTokens: 16 } });
     assert.equal(run.lines[1], '{"success":false,"code":"key_missing"}');
     assert.deepEqual([run.code, run.keyReads, run.upstream.requests.length], [2, 1, 0]);
   });
 
   it("refuses after the free model list when live prices raise the worst case, with no paid request", async (t) => {
     const run = await probe(t, { [ACK]: "2.50" }, { upstream: modelList(3), keychain: keychainKey });
-    assert.equal(run.lines.at(-1), '{"success":false,"code":"above_ceiling","worstCaseUsd":3.302336}');
+    assert.equal(run.lines.at(-1), '{"success":false,"code":"above_ceiling","worstCaseUsd":3.228288}');
     assert.deepEqual(run.upstream.requests.map((request) => `${request.method} ${request.url}`), ["GET /v1/models"]);
     assert.equal(run.upstream.requests[0]?.headers["authorization"], `Bearer ${KEY}`);
     assert.ok(run.lines.every((line) => !line.includes(KEY)));
@@ -579,7 +579,7 @@ describe("runProbe control order", () => {
 
   it("reads the live prices from a model list in the { data: [...] } shape", async (t) => {
     const run = await probe(t, { [ACK]: "2.50" }, { upstream: modelList(3, "data"), keychain: keychainKey });
-    assert.equal(run.lines.at(-1), '{"success":false,"code":"above_ceiling","worstCaseUsd":3.302336}');
+    assert.equal(run.lines.at(-1), '{"success":false,"code":"above_ceiling","worstCaseUsd":3.228288}');
     assert.deepEqual([run.code, run.liveRuns], [2, 0]);
   });
 
@@ -596,10 +596,10 @@ describe("runProbe control order", () => {
   });
 
   it("counts a string price and a negative price as missing", async (t) => {
-    const bad: Record<string, object> = { [QWEN]: { input: "0.15", output: 0.47 }, [DEEPSEEK]: { input: 1.32, output: -1 } };
+    const bad: Record<string, object> = { [DEEPSEEK]: { input: "0.30", output: 1.2 }, [GLM]: { input: 1.4, output: -1 } };
     const rows = pricedRows(2).map((row) => ({ ...row, pricing: bad[String(row["id"])] ?? row["pricing"] }));
     const run = await probe(t, { [ACK]: "2.50" }, { upstream: listOf(rows), keychain: keychainKey });
-    assert.equal(run.lines.at(-1), `{"success":false,"code":"live_price_missing","rows":["${QWEN}","${DEEPSEEK}"]}`);
+    assert.equal(run.lines.at(-1), `{"success":false,"code":"live_price_missing","rows":["${DEEPSEEK}","${GLM}"]}`);
     assert.deepEqual(run.upstream.requests.map((request) => `${request.method} ${request.url}`), ["GET /v1/models"]);
     assert.deepEqual([run.code, run.liveRuns], [2, 0]);
   });
@@ -623,7 +623,7 @@ describe("runProbe control order", () => {
     assert.deepEqual([run.code, run.liveRuns], [1, 1]);
   });
 
-  it("runs the live parts once when all six rows have a live price and both checks pass, and prints their report", async (t) => {
+  it("runs the live parts once when all four rows have a live price and both checks pass, and prints their report", async (t) => {
     const run = await probe(t, { [ACK]: "2.50" }, { upstream: modelList(2), keychain: keychainKey });
     assert.equal(run.lines.at(-1), '{"success":true}');
     assert.deepEqual([run.code, run.keyReads, run.liveRuns], [0, 1, 1]);

@@ -747,13 +747,13 @@ model: together:<model-id>   # replace with a Together model ID available to you
 ---
 ```
 
-- SubSwitch registers six Together models (see [Together models](#together-models)).
+- SubSwitch offers four Together models (see [Together models](#together-models)).
   The full id and `together:<id>` of each row route to Together. If a row has a
   family, its family name and `together:<family>` also route to Together.
   **All of these names use your Together balance.**
 - A Together model ID that is not in the table routes to Together only with the
   `together:` prefix. Without the prefix, it does not route to Together.
-- `subswitch models` shows the six rows, then the `together:<model-id>` pass-through line
+- `subswitch models` shows the four rows, then the `together:<model-id>` pass-through line
   with the output cap.
 - The ID must start with a letter or digit, use only letters, digits and `. _ / : -`, and
   have at most 200 characters. Any other name after `together:` gets a local 400
@@ -767,13 +767,22 @@ model: together:<model-id>   # replace with a Together model ID available to you
 
 | Model | Full id | Family | Context (tokens) | Max output (tokens) | Images | Price in / out (USD per 1M tokens) |
 |---|---|---|---|---|---|---|
-| Qwen3.8 Flash | `Qwen/Qwen3.8-Flash` | `qwen3.8-flash` | 1,000,000 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.15 / 0.47 (UNCONFIRMED) |
-| DeepSeek V4 Pro | `deepseek-ai/DeepSeek-V4-Pro-0813` | `deepseek-v4-pro` | 1,048,576 | 16,384 (UNCONFIRMED) | no (UNCONFIRMED) | 1.32 / 3.96 (UNCONFIRMED) |
 | DeepSeek V4.1 Flash | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `deepseek-v4.1-flash` | 1,000,000 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.30 / 1.20 (UNCONFIRMED) |
-| GLM-5.3 | `zai-org/GLM-5.3` | `glm-5.3` | 1,048,575 | 16,384 (UNCONFIRMED) | no (UNCONFIRMED) | 1.40 / 4.40 (UNCONFIRMED) |
+| GLM-5.3 | `zai-org/GLM-5.3` | `glm-5.3` | 1,048,575 | 16,384 (UNCONFIRMED) | no (UNCONFIRMED) | 1.26 / 3.96 (UNCONFIRMED) |
 | GLM-5.3 Flash | `zai-org/GLM-5.3-Flash` | `glm-5.3-flash` | 1,048,575 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.15 / 0.50 (UNCONFIRMED) |
 | Kimi K3.1 Pro | `moonshotai/Kimi-K3.1-Pro` | — | 1,048,576 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 2.00 / 10.00 (UNCONFIRMED) |
 
+Together stops these two models. SubSwitch does not offer them any more:
+
+| Model | Full id | Family | Together stops it on |
+|---|---|---|---|
+| DeepSeek V4 Pro | `deepseek-ai/DeepSeek-V4-Pro-0813` | `deepseek-v4-pro` | 2026-12-09 |
+| Qwen3.8 Flash | `Qwen/Qwen3.8-Flash` | `qwen3.8-flash` | 2027-01-04 |
+
+- The dates come from the [Together deprecations page](https://docs.together.ai/docs/deprecations). It names no replacement.
+- Before its date, a model still works with its old names. From that date (UTC), the route answers each of these names with a local 400
+  that lists the names that work. Nothing goes upstream.
+- `models --json` lists both with `retired: true`. `doctor` reports each agent that uses one of them, and lists the names that work.
 - Kimi K3.1 Pro has no Together family name so that Together and Kimi Code use distinct model names.
 - The ids, context windows and prices come from Together's public model pages. The
   live check has not run yet, so no price and no image value is confirmed. Each of
@@ -870,9 +879,8 @@ conversation:
   back. SubSwitch sends it only when the text of that turn in the request is an exact
   match of the stored answer. A changed character or an extra text block sends no
   reasoning.
-- DeepSeek V4 Pro gets the reasoning back in the `reasoning` field of the assistant
-  message. All other models, an unlisted `together:` model too, get it in the
-  `reasoning_content` field.
+- Each Together model, an unlisted `together:` model too, gets the reasoning back in the
+  `reasoning_content` field of the assistant message.
 - Reasoning above the per-turn bound (`reasoningCache.maxTurnBytes`, 1 MiB by default),
   or in a request that SubSwitch cannot link to a conversation, is not kept and is not
   sent back.
@@ -935,7 +943,7 @@ A workspace file can name a Together model, for example in a project
 available, those requests spend your Together balance and send the conversation to
 Together. Before you use Claude Code in a cloned repository, check its agent files and
 settings for Together model names. `subswitch doctor` lists a Together agent pin only
-when no usable key is found.
+when no usable key is found or when Together removes the model.
 
 ### Together live check
 

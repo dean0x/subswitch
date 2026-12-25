@@ -33,6 +33,8 @@ export interface TogetherModel extends TogetherCapabilities {
   /** List price in USD per 1,000,000 output tokens. */
   readonly priceOutPerMTokens: number;
   readonly confirmed: TogetherConfirmation;
+  /** Day in UTC on which Together stops the model on its serverless service. Subswitch does not offer a model with this date. */
+  readonly removedOn?: string;
 }
 
 /** Output token cap for a Together request when the user config sets none. */
@@ -42,6 +44,8 @@ export const TOGETHER_DEFAULT_OUTPUT_CAP = 16_384;
 // No live check has confirmed price or image support yet, so each row is UNCONFIRMED.
 // Together states no max output value. Every row uses the Subswitch default output
 // cap instead, and that value is UNCONFIRMED too.
+// The removal dates come from https://docs.together.ai/docs/deprecations (checked 2026-12-25). That page names no
+// replacement for the two models. Keep a removed row, so that its names still give a clear error.
 const UNCONFIRMED: TogetherConfirmation = { price: false, images: false };
 
 export const TOGETHER_MODELS: readonly TogetherModel[] = [
@@ -50,6 +54,7 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
     contextWindow: 1_000_000, maxOutputTokens: TOGETHER_DEFAULT_OUTPUT_CAP, images: true,
     reasoningReplay: "tool-turns", reasoningField: "reasoning_content",
     priceInPerMTokens: 0.15, priceOutPerMTokens: 0.47, confirmed: UNCONFIRMED,
+    removedOn: "2027-01-04",
   },
   {
     // This model reads replayed reasoning from the "reasoning" field.
@@ -57,6 +62,7 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
     contextWindow: 1_048_576, maxOutputTokens: TOGETHER_DEFAULT_OUTPUT_CAP, images: false,
     reasoningReplay: "tool-turns", reasoningField: "reasoning",
     priceInPerMTokens: 1.32, priceOutPerMTokens: 3.96, confirmed: UNCONFIRMED,
+    removedOn: "2026-12-09",
   },
   {
     name: "DeepSeek V4.1 Flash", id: "deepseek-ai/DeepSeek-V4.1-Flash-1017", family: "deepseek-v4.1-flash",
@@ -68,7 +74,7 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
     name: "GLM-5.3", id: "zai-org/GLM-5.3", family: "glm-5.3",
     contextWindow: 1_048_575, maxOutputTokens: TOGETHER_DEFAULT_OUTPUT_CAP, images: false,
     reasoningReplay: "tool-turns", reasoningField: "reasoning_content",
-    priceInPerMTokens: 1.40, priceOutPerMTokens: 4.40, confirmed: UNCONFIRMED,
+    priceInPerMTokens: 1.26, priceOutPerMTokens: 3.96, confirmed: UNCONFIRMED,
   },
   {
     name: "GLM-5.3 Flash", id: "zai-org/GLM-5.3-Flash", family: "glm-5.3-flash",
@@ -84,6 +90,24 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
     priceInPerMTokens: 2.00, priceOutPerMTokens: 10.00, confirmed: UNCONFIRMED,
   },
 ];
+
+/** The models that Subswitch offers. */
+export const OFFERED_TOGETHER_MODELS: readonly TogetherModel[] = TOGETHER_MODELS.filter(({ removedOn }) => removedOn === undefined);
+
+/** The names that work, for the error text and the doctor line. */
+const OFFERED_TOGETHER_NAMES = OFFERED_TOGETHER_MODELS.map(({ family, id }) => `together:${family ?? id}`).join(", ");
+
+/** The error text for a model after its removal day. Before that day, Together still serves the model. */
+export const togetherRemovalText = (model: TogetherModel | undefined, now: number): string | undefined => {
+  if (model?.removedOn === undefined || now < Date.parse(model.removedOn)) return undefined;
+  return `Together removed ${model.name} on ${model.removedOn}. Use one of these model names: ${OFFERED_TOGETHER_NAMES}.`;
+};
+
+/** The advice in the doctor line for a retired pin. Only a Together model has a list of names. */
+export const retiredPinAdvice = (id: string): string =>
+  TOGETHER_MODELS.some((model) => model.id === id && model.removedOn !== undefined)
+    ? `use one of these model names: ${OFFERED_TOGETHER_NAMES}`
+    : "switch to an active model";
 
 export const TOGETHER_DEFAULT_CAPABILITIES: TogetherCapabilities = {
   contextWindow: undefined,

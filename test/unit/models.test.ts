@@ -129,6 +129,21 @@ describe("Together registry guards", () => {
     }
   });
 
+  it("does not list a removed Together model, and lets a config alias take its short name", () => {
+    const removed = ["Qwen/Qwen3.8-Flash", "deepseek-ai/DeepSeek-V4-Pro-0813"];
+    assert.equal(routableModelCount(MODEL_REGISTRY, "together"), 4);
+    const listed = buildAliasRows(MODEL_REGISTRY, emptyAliases()).filter(({ provider }) => provider === "together");
+    assert.deepEqual(listed.filter(({ canonical }) => removed.some((id) => canonical.endsWith(id))), []);
+    assert.equal(listed.length, 4);
+    const rows = buildModelRows(MODEL_REGISTRY, emptyAliases()).filter(({ id }) => removed.includes(id));
+    assert.deepEqual(rows.map(({ routable, retired, aliases }) => [routable, retired, aliases]), [[false, true, []], [false, true, []]]);
+
+    const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), together: { "deepseek-v4-pro": "zai-org/GLM-5.3" } });
+    for (const name of ["deepseek-v4-pro", "together:deepseek-v4-pro"]) {
+      assert.partialDeepStrictEqual(resolveModel(table, name), { kind: "resolved", target: { id: "zai-org/GLM-5.3" } }, name);
+    }
+  });
+
   it("requires the catalog families to have one provider and no reserved names", () => {
     const build = buildRoutingTable([...MODEL_REGISTRY, vetted], emptyAliases());
     assert.deepEqual(build.ambiguousFamilies, []);
@@ -217,8 +232,11 @@ describe("model family rules", () => {
   const codex = { id: "fixture/codex", provider: "codex", family: "fixture-family", gen: [1] } satisfies ModelEntry;
   const together = { id: "fixture/together", provider: "together", gen: [1] } satisfies ModelEntry;
 
-  it("finds no violations in the compiled registry", () => {
-    assert.deepEqual(violationsFor(MODEL_REGISTRY), noViolations);
+  it("finds only the two removed Together families in the compiled registry", () => {
+    // These names still resolve, so that the Together handler can name the models that work.
+    assert.deepEqual(violationsFor(MODEL_REGISTRY), {
+      ...noViolations, familiesWithoutLiveWinner: ["qwen3.8-flash", "deepseek-v4-pro"],
+    });
   });
 
   it("reports a family with two providers and no unique winner", () => {
@@ -745,7 +763,7 @@ describe("formatModelsReport", () => {
       assert.equal(columns[2], expectedProvider(columns[1]!), `row must name the provider of its model: ${line}`);
       return columns[2];
     });
-    assert.equal(providers.filter((provider) => provider === "together").length, TOGETHER_CATALOG.length);
+    assert.equal(providers.filter((provider) => provider === "together").length, 4);
     assert.equal(providers.filter((provider) => provider === "kimi").length, 4);
     assert.equal(providers.filter((provider) => provider === "zai").length, 3);
   });

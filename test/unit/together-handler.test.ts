@@ -32,6 +32,38 @@ it("checks the Messages entry limit before it sends to Together", async (t) => {
   assert.equal(fetchImpl.mock.callCount(), 0);
 });
 
+it("answers a removed model locally before a key read, and sends a model before its removal day", async (t) => {
+  const config = loadConfig({ configPath: "inline-removed.json", readFile: () => "{}" });
+  assert.ok(config.ok);
+  const getCredentials = t.mock.fn(async () => ok({ provider: "together" as const, authHeaders: {} }));
+  const fetchImpl = t.mock.fn(async () => new Response(null, { status: 502 }));
+  let day = "2027-01-03";
+  const handler = createTogetherHandler({
+    provider: config.value.config.providers.together, logger: { log() {} }, fetchImpl, now: () => Date.parse(day),
+    auth: { getCredentials, forceRefresh: getCredentials, refreshable: false },
+    getReasoning: () => undefined, putReasoning: () => {},
+  });
+  const send = async (id: string) => {
+    const req = new IncomingMessage(new Socket());
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, "end");
+    const body = { model: `together:${id}`, max_tokens: 64, messages: [{ role: "user", content: "hello" }] };
+    await handler.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, id);
+    return { status: res.statusCode, error: JSON.parse(String(end.mock.calls[0]?.arguments[0])).error };
+  };
+
+  assert.equal((await send("Qwen/Qwen3.8-Flash")).status, 502);
+  assert.deepEqual([getCredentials.mock.callCount(), fetchImpl.mock.callCount()], [1, 1]);
+  day = "2027-01-04";
+  for (const [id, text] of [["Qwen/Qwen3.8-Flash", "Together removed Qwen3.8 Flash on 2027-01-04."],
+    ["deepseek-ai/DeepSeek-V4-Pro-0813", "Together removed DeepSeek V4 Pro on 2026-12-09."]] as const) {
+    const { status, error } = await send(id);
+    assert.deepEqual([status, error.type], [400, "invalid_request_error"]);
+    assert.ok(error.message.startsWith(`${text} Use one of these model names: together:deepseek-v4.1-flash, `), error.message);
+  }
+  assert.deepEqual([getCredentials.mock.callCount(), fetchImpl.mock.callCount()], [1, 1]);
+});
+
 it("logs each Together request warning once and uses the safe label when set", async () => {
   const config = loadConfig({ configPath: "inline-log-label.json", readFile: () => "{}" });
   assert.ok(config.ok);
