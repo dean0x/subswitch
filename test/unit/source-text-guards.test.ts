@@ -976,7 +976,7 @@ describe("source-text guards: agy route", () => {
   });
 
   it("agy passes only the shared allow-listed env to its child", () => {
-    const allowList = readSrc("cursor-runner.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
+    const allowList = readSrc("cli-process.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
     assert.equal(allowList, "/^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/");
     assert.match(readSrc(AGY_RUNNER_FILE), /\bio\.spawn\([^\n]+,\s*\{\s*cwd\s*,\s*env:\s*cliChildEnv\(io\.env,\s*install\.binaryPath\)\s*\}\s*\)/);
   });

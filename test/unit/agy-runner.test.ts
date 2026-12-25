@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createAgyRunner, type AgyBinaryStat } from "../../src/agy-runner.js";
-import type { CursorSpawn } from "../../src/cursor-runner.js";
+import type { CliSpawn } from "../../src/cli-process.js";
 import { err, ok } from "../../src/result.js";
 import * as server from "../../src/server.js";
 
@@ -42,10 +42,10 @@ const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecu
   readonly parentStat?: { readonly uid?: number; readonly mode?: number };
   readonly env?: NodeJS.ProcessEnv;
   readonly term?: boolean;
-  readonly spawnOverride?: (args: Parameters<CursorSpawn>[1]) => ReturnType<CursorSpawn> | undefined;
+  readonly spawnOverride?: (args: Parameters<CliSpawn>[1]) => ReturnType<CliSpawn> | undefined;
   readonly processIdentity?: NonNullable<Parameters<typeof createAgyRunner>[1]["processIdentity"]>;
 } = {}) => {
-  const calls: Parameters<CursorSpawn>[] = [];
+  const calls: Parameters<CliSpawn>[] = [];
   const reads: [string, number][] = [];
   const signals: (NodeJS.Signals | 0)[] = [];
   const children: FakeAgy[] = [];

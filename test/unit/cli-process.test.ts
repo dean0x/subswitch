@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { createCliGroupOwner, readCliCommandOutput, trackCliProcess } from "../../src/cli-process.js";
+import { cliChildEnv, createCliGroupOwner, readCliCommandOutput, trackCliProcess } from "../../src/cli-process.js";
 import { err, ok } from "../../src/result.js";
 
 class SampleChild extends EventEmitter {
@@ -18,6 +18,14 @@ class SampleChild extends EventEmitter {
     this.emit("close", 0, null);
   }
 }
+
+it("gives a child only the listed names, and a PATH that starts with the folder of its program", () => {
+  const listed = { HOME: "/fake", USER: "fake", LOGNAME: "fake", LANG: "C", LC_ALL: "C", TMPDIR: "/fake/tmp" };
+  const source = { ...listed, PATH: "/untrusted", NODE_OPTIONS: "--import=/untrusted.mjs", SAMPLE_API_KEY: "sample", XHOME: "x", HOMEX: "x" };
+  const before = { ...source };
+  assert.deepEqual(cliChildEnv(source, "/install/bin/sample"), { ...listed, PATH: "/install/bin:/usr/bin:/bin:/usr/sbin:/sbin" });
+  assert.deepEqual(source, before);
+});
 
 const track = (child: SampleChild, term: boolean) => {
   const signals: (NodeJS.Signals | 0)[] = [];
