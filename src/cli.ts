@@ -8,11 +8,12 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinRunner, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
 import { readCursorModels } from "./cursor-runner.js";
+import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
 import { runDoctorJson } from "./doctor-json.js";
@@ -658,6 +659,10 @@ const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> 
 const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
   cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
 
+const devinCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>) => ({
+  stateDir: subswitchStatePath(env, home), runner: (binaryPath: string | undefined) => liveDevinRunner(binaryPath, { home, env }),
+});
+
 const doctor = async (result: LoadConfigResult): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
@@ -680,6 +685,7 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
       ollama: liveOllamaDoctorDeps(),
       cursorRunner: await prepareCursorCommand(result.config),
       agy: liveAgyDoctorDeps(result.config),
+      devin: devinCommandDeps(homedir(), process.env),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
       color,
@@ -727,6 +733,7 @@ function readModelsSnapshot(config: Config, home = homedir()) {
 const modelsJson = (result: LoadConfigResult): void => {
   const { config, configPath, fileFound } = result;
   const agyOn = providerState("agy", config.providers.agy).requestable;
+  const devinOn = directRequestable(config, "devin");
   const rows = buildModelRows(MODEL_REGISTRY, aliasesByProvider(config))
     .filter(({ provider }) => provider !== "zai")
     .map(row => isRemovedProvider(row.provider) || (row.provider === "agy" && !agyOn) ? { ...row, routable: false } : row);
@@ -747,6 +754,8 @@ const modelsJson = (result: LoadConfigResult): void => {
     models: rows,
     modelRedirects: modelRedirectRows(config),
     cursor: cursorPolicy(config),
+    ...(devinOn ? { devin: { qualifier: DEVIN_MODEL_QUALIFIER, ...devinRouteReport(devinOn),
+      families: DEVIN_FAMILIES.map(({ id }) => id) } } : {}),
   };
   out(JSON.stringify(payload));
 };
@@ -813,6 +822,10 @@ const models = async (config: Config): Promise<void> => {
   }
   out(formatServeProviderBanner(config, "agy"));
   out(await cursorModelsLine(config));
+  if (directRequestable(config, "devin")) {
+    out("  Devin families. Subswitch does not know what the account offers.");
+    for (const { id } of DEVIN_FAMILIES) out(`  ${DEVIN_MODEL_QUALIFIER}${id}`);
+  }
   const local = readModelsSnapshot(config);
   if (local !== undefined) {
     const models = routableOllamaModels(local.snapshot);
@@ -911,6 +924,7 @@ const main = async (): Promise<void> => {
         validateConfig: config => vetConfig(config, noopLogger).ok,
         serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
         checkAgyVersion: binaryPath => checkAgyLoginVersion(binaryPath, home, process.env),
+        devin: devinCommandDeps(home, process.env),
       });
       return;
     }

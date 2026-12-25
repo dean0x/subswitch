@@ -17,10 +17,11 @@ it("keys the stream failure by model, history, tools and system text, not stream
   const prior = hashAcpHistory("sample", []);
   const full = history.ok ? hashAcpHistory("sample", history.value) : history;
   assert.ok(parsed.ok && full.ok && prior.ok);
-  const store = createAcpFailures(2, () => 0);
-  store.record(full.value, parsed.value, "sample_error");
+  const store = createAcpFailures(2, () => 0, "any");
+  const detail = { error: "sample_error", detail: "Fixed detail." };
+  store.record(full.value, parsed.value, detail);
   const same = body({ stream: false });
-  assert.equal(store.find(same, prior, same.messages), "sample_error");
+  assert.deepEqual(store.find(same, prior, same.messages), detail);
   assert.equal(store.find(same, hashAcpHistory("other", []), same.messages), undefined);
   for (const changed of [body({ messages: [{ role: "user", content: "other" }] }),
     body({ system: "Other settings." }), body({ tools: [{ name: "Read", input_schema: {} }] })]) {

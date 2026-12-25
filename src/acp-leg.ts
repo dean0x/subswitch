@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { AcpBridgeOwner } from "./acp-bridge.js";
 import type { AcpClientDeps, AcpFact, createAcpClient } from "./acp-client.js";
-import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession } from "./acp-conversation.js";
+import type { AcpConversationDeps, AcpConversationError, AcpConversationReply, AcpSession, AcpSubmitResult } from "./acp-conversation.js";
 import type { AcpToolUse } from "./acp-history.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { isBridgeName, type McpHttpServer } from "./acp-rpc.js";
@@ -10,6 +10,7 @@ import { estimateUsage, type AcpUsage, type AcpUsageRecorder } from "./acp-usage
 import type { AcpStartTime, AcpWorkspaces } from "./acp-workspace.js";
 import type { CliProcess } from "./cli-process.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse, type AnthropicError } from "./errors.js";
+import type { AcpStopRecord } from "./acp-profile.js";
 import type { Logger } from "./logger.js";
 import { object } from "./plain-object.js";
 import type { ProviderHandler } from "./provider-handler.js";
@@ -27,7 +28,8 @@ type LegProcess = CliProcess<"process_exited" | "acp_protocol" | "start_failed">
 };
 
 export interface AcpLegRuntime<W extends Workspace, E extends string, H> {
-  readonly runner: { readonly start: (cwd: string, signal: AbortSignal) => Promise<Result<LegProcess, Code<E>>> };
+  readonly runner: { readonly start: (cwd: string, signal: AbortSignal,
+    context: { readonly model: string; readonly workspace: W }) => Promise<AcpSubmitResult<LegError<E>, LegProcess>> };
   readonly workspaces: Pick<AcpWorkspaces<W, string>, "create" | "check" | "markPending" | "markStarted" | "remove">;
   readonly controls: {
     readonly checkControls: (workspace: W, phase: Parameters<Session<E, H>["checkControls"]>[0]) => Promise<Result<void, Code<E>>>;
@@ -47,18 +49,22 @@ interface AcpLegErrorRow extends AnthropicError {
 
 export interface AcpLegProfile<E extends string, H> {
   readonly errors: Readonly<Record<Code<E>, AcpLegErrorRow>>;
-  readonly events: { readonly controlsUnavailable: string };
+  readonly events: { readonly controlsUnavailable: string; readonly reportSkipped?: string };
   readonly messageIdPrefix: string;
   readonly limits: { readonly maxHeldCalls: number; readonly holdTimeoutMs: number; readonly startTimeoutMs: number };
   readonly bind: (owner: AcpBridgeOwner<Code<E>> & { readonly process: Pick<LegProcess, "exited"> }) =>
     Result<{ readonly server: McpHttpServer; readonly revoke: () => void }, Code<E>>;
-  readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools">) =>
-    Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel">;
+  readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools"> & {
+    readonly permissionTools: AcpClientDeps<LegError<E>>["tools"];
+  }) =>
+    Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel"> & { readonly resolvedModel?: Session<E, H>["resolvedModel"] };
   readonly createConversations: (deps: LegDeps<E, H>) => {
-    readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => Result<void, Code<E>>;
+    readonly submit: (model: string, body: unknown, reply: AcpConversationReply<LegError<E>>) => AcpSubmitResult<LegError<E>>;
     readonly close: () => Promise<void>;
   };
   readonly createRecorder: (stateDir: string, port: number, logger: Pick<Logger, "log">) => Recorder;
+  /** By default a repeat uses the first row and its fixed text. */
+  readonly repeatFailure?: (error: Code<E>, detail: string | undefined) => { readonly error: Code<E>; readonly detail?: string };
 }
 
 interface LegOptions<W extends Workspace, E extends string, H> extends Pick<LegDeps<E, H>, "now" | "onStart"> {
@@ -207,7 +213,7 @@ const startSession = <W extends Workspace, E extends string, H>(
     return err(pending.error.code);
   }
   // The runner checks the version and the verified executable layout before it starts ACP.
-  const process = await runner.start(workspace.cwd, signal);
+  const process = await runner.start(workspace.cwd, signal, { model: context.model, workspace });
   if (!process.ok) {
     settleLifetime(err("start_failed"));
     binding.value.revoke();
@@ -264,13 +270,15 @@ const startSession = <W extends Workspace, E extends string, H>(
       return checked.ok ? result : checked;
     };
     return ok({ bridgeName: workspace.bridgeName, checkControls, prompt,
-      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
+      ...(acp.resolvedModel === undefined ? {} : { resolvedModel: acp.resolvedModel }),
+      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence,
+      ...(child.errorOutputBytes === undefined ? {} : { errorOutputBytes: child.errorOutputBytes }) });
   } finally { signal.removeEventListener("abort", abort); }
 };
 
 export const createAcpLeg = <W extends Workspace, E extends string, H>(profile: AcpLegProfile<E, H>, options: LegOptions<W, E, H>):
 ProviderHandler & { close(): Promise<void> } => {
-  const { errors, events, createConversations, createRecorder } = profile;
+  const { errors, events, repeatFailure, createConversations, createRecorder } = profile;
   const { pingIntervalMs, logger, now, onStart, probe } = options;
   const scheduleGroupCheck = options.scheduleGroupCheck ?? ((ms, check) => {
     const timer = setInterval(check, ms).unref();
@@ -300,8 +308,9 @@ ProviderHandler & { close(): Promise<void> } => {
     preparation = undefined;
     return err("start_failed" as const);
   });
-  const report = (error: Code<E>): void => {
-    logger.log("warn", errors[error].event);
+  const report = (error: Code<E>, stop?: AcpStopRecord): void => {
+    if (stop === undefined) logger.log("warn", errors[error].event);
+    else logger.log("warn", errors[error].event, stop);
     probe?.onError?.(error);
   };
   const conversations = createConversations({
@@ -314,15 +323,19 @@ ProviderHandler & { close(): Promise<void> } => {
       const ready = await prepare();
       return ready.ok ? ready.value(context) : ready;
     },
-    report, recordUsage: (sample) => { recorder?.record(sample); probe?.onUsage?.(sample); },
+    report, reportSkip: skipSource => { if (events.reportSkipped !== undefined) logger.log("info", events.reportSkipped, { skipSource }); },
+    recordUsage: (sample) => { recorder?.record(sample); probe?.onUsage?.(sample); },
   });
   return {
     handleMessages: async (_req, res, _raw, parsed, model) => {
       const { reply, done } = createReply<LegError<E>>(res, model, object(parsed)?.stream === true, pingIntervalMs, profile);
       const admitted = conversations.submit(model, parsed, reply);
       if (!admitted.ok) {
-        report(admitted.error);
-        reply.fail(admitted.error);
+        const { error, detail } = admitted.repeat === true
+          ? (repeatFailure?.(admitted.error, admitted.detail) ?? { error: admitted.error })
+          : admitted;
+        report(error);
+        reply.fail(error, detail);
       }
       await done;
       return undefined;

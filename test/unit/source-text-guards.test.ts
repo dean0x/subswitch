@@ -21,7 +21,7 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { fileURLToPath } from "node:url";
-import { join, dirname } from "node:path";
+import { join, dirname, basename } from "node:path";
 import { homedir } from "node:os";
 import { providerState } from "../../src/config.js";
 import { upstreamStatusToAnthropicError } from "../../src/errors.js";
@@ -435,7 +435,7 @@ describe("source-text guards: relay lifecycle", () => {
 
 describe("source-text guards: model redirects", () => {
   it("G10: each provider leg declares a PROVIDER-ISOLATION test", () => {
-    const legs = new Set(["agy", ...PROVIDER_IDS.filter(id => providerState(id, { optedIn: true }).requestable)]);
+    const legs = new Set(["agy", "devin", ...PROVIDER_IDS.filter(id => providerState(id, { optedIn: true }).requestable)]);
     for (const id of legs) {
       const file = `integration/${id}-leg.test.ts`;
       assert.ok(/^\s*(?:it|test)\(\s*["'`]PROVIDER-ISOLATION\b/m.test(readFileSync(join(TEST_DIR, file), "utf8")),
@@ -498,7 +498,7 @@ const misplacedCursorFixture = (file: string, source: string): boolean =>
 const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
 const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
 const SHARED_CLI_FILES = ["cli-binary.ts", "cli-process.ts"];
-const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy)-[^/]+$/;
+const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy|devin)-[^/]+$/;
 const MODULE_REEXPORT = /\bexport\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s*(["'])([^"']+)\1/g;
 const LOCAL_EXPORT = /^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*$/gm;
 const STATIC_IMPORT = /^\s*import\s+(?:[^;"'`]*?\s+from\s*)?(["'])[^"']+\1\s*;?\s*$/gm;
@@ -538,6 +538,11 @@ it("shared source control catches static, dynamic, type and re-export loads", ()
   assert.deepEqual(sharedImportViolations("cli-binary.ts", () => 'import { x } from "node:path";'), []);
 });
 
+it("shared source control catches a Devin module import", () => {
+  const sample = 'import { x } from "./devin-x.js";';
+  assert.deepEqual(sharedImportViolations("cli-binary.ts", () => sample), ["devin-x.ts"]);
+});
+
 it("shared source control catches a provider module behind a neutral export", () => {
   for (const entry of ['import { X } from "./pass.js";', 'export { X } from "./pass.js";']) {
     for (const pass of ['export * from "./nested/../cursor-x.js";', 'export type { X } from "./cursor-x.js";',
@@ -575,6 +580,128 @@ it("shared ACP source control catches provider names in identifiers, comments an
     }
   }
   assert.doesNotMatch('const name = "sample";', ACP_PROVIDER_NAME);
+});
+
+const FORBIDDEN_DEVIN_FLAG = /--(?:permission-mode|cloud|refusal-fallback|export|agent-type|respect-workspace-trust)(?![\w-])/;
+const FORBIDDEN_DEVIN_MODE = /(["'`])(?:dangerous|bypass|autonomous|accept-edits|yolo)\1/;
+const START_MODE_DECLARATION = /^export const DEVIN_START_MODE = "accept-edits";$/m;
+const START_MODE_IMPORT = /^import \{ DEVIN_START_MODE \} from "\.\/devin-contract\.js";$/m;
+const START_MODE_CHECK = /^const isStartMode = \(current: unknown\): boolean => current === DEVIN_START_MODE;$/m;
+const ALWAYS_PERMISSION = /(["'`])(?:allow_always|reject_always)\1/;
+const ALLOW_ONCE = /(["'`])allow_once\1/;
+const DEVIN_RUNNER_MAKER = /\bcreateDevinRunner\b/;
+const DEVIN_FIXTURE_MARKER = new RegExp(["FAKE", "DEVIN"].join("-"), "i");
+
+const devinSourceViolations = (file: string, source: string): string[] => {
+  const violations: string[] = [];
+  const modes = file === "devin-contract.ts" ? source.replace(START_MODE_DECLARATION, "") : source;
+  const references = file === "devin-profile.ts" ? modes.replace(START_MODE_IMPORT, "").replace(START_MODE_CHECK, "") : modes;
+  if (FORBIDDEN_DEVIN_FLAG.test(source) || FORBIDDEN_DEVIN_MODE.test(modes)
+    || /accept-edits|\bDEVIN_START_MODE\b|session\/set_mode\b/.test(references)) violations.push("names an excluded Devin option");
+  if (ALWAYS_PERMISSION.test(source) || (file !== "acp-client.ts" && ALLOW_ONCE.test(source))) {
+    violations.push("names an excluded ACP permission");
+  }
+  if (file !== LIVE_FACTORY_HOME && file !== "devin-runner.ts" && DEVIN_RUNNER_MAKER.test(source)) {
+    violations.push("names the Devin runner factory outside its two files");
+  }
+  return violations;
+};
+
+const misplacedDevinFixture = (file: string, source: string): boolean =>
+  !(file.startsWith("test/") && /devin/i.test(basename(file))) && DEVIN_FIXTURE_MARKER.test(source);
+
+describe("source-text guards: Devin route", () => {
+  it("keeps excluded Devin controls out of source", () => {
+    for (const file of globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR })) {
+      assert.deepEqual(devinSourceViolations(file, readSrc(file)), [], file);
+    }
+  });
+
+  it("keeps marked Devin fixtures out of other files", () => {
+    const files = globSync("{src,test,e2e}/**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: REPO_DIR });
+    assert.deepEqual(files.filter((file) => misplacedDevinFixture(file, readRepo(file))), []);
+  });
+  it("catches each excluded Devin flag and mode in source", () => {
+    for (const flag of ["--permission-mode", "--cloud", "--refusal-fallback", "--export", "--agent-type",
+      "--respect-workspace-trust", "--force-manual-token-flow"]) {
+      for (const value of [flag, `${flag}=sample`]) {
+        const source = JSON.stringify(value);
+        assert.ok(forbiddenCursorFlag(source) || devinSourceViolations("server.ts", source).length > 0, value);
+      }
+    }
+    for (const mode of ["dangerous", "bypass", "autonomous", "accept-edits", "yolo"]) {
+      for (const quote of ['"', "'", "`"]) {
+        assert.notDeepEqual(devinSourceViolations("server.ts", `${quote}${mode}${quote}`), [], mode);
+      }
+    }
+    assert.deepEqual(devinSourceViolations("devin-runner.ts", '["--config", "file", "--sandbox", "acp"]'), []);
+  });
+
+  it("permits one start mode declaration and only a read-side comparison", () => {
+    const declaration = 'export const DEVIN_START_MODE = "accept-edits";';
+    const profile = 'import { DEVIN_START_MODE } from "./devin-contract.js";\n'
+      + 'const isStartMode = (current: unknown): boolean => current === DEVIN_START_MODE;';
+    assert.deepEqual(devinSourceViolations("devin-contract.ts", declaration), []);
+    assert.deepEqual(devinSourceViolations("devin-profile.ts", profile), []);
+    for (const [file, source] of [
+      ["devin-profile.ts", declaration], ["other.ts", declaration], ["nested/devin-contract.ts", declaration],
+      ["devin-contract.ts", `${declaration}\n${declaration}`],
+      ["devin-contract.ts", declaration.replace("DEVIN_START_MODE", "OTHER_MODE")],
+      ["devin-contract.ts", declaration.replaceAll('"', "'")],
+      ["devin-contract.ts", `${declaration}\n// accept-edits`],
+      ["other.ts", profile], ["devin-profile.ts", `${profile}\nsend({ mode: DEVIN_START_MODE });`],
+      ["devin-profile.ts", 'send({ method: "session/set_mode" });'],
+    ] as const) assert.notDeepEqual(devinSourceViolations(file, source), [], `${file}: ${source}`);
+  });
+
+  it("limits source permissions to single-use options in the ACP client", () => {
+    for (const quote of ['"', "'", "`"]) {
+      for (const kind of ["allow_always", "reject_always"]) {
+        for (const file of ["server.ts", "acp-client.ts"]) {
+          assert.notDeepEqual(devinSourceViolations(file, `${quote}${kind}${quote}`), [], `${file}: ${kind}`);
+        }
+      }
+      assert.notDeepEqual(devinSourceViolations("nested/acp-client.ts", `${quote}allow_once${quote}`), []);
+      assert.deepEqual(devinSourceViolations("acp-client.ts", `${quote}allow_once${quote}`), []);
+      assert.deepEqual(devinSourceViolations("acp-client.ts", `${quote}reject_once${quote}`), []);
+    }
+  });
+
+  it("keeps process loads out of ACP and Devin source", () => {
+    for (const file of ["nested/devin-runner.mts", "acp-client.ts"]) {
+      for (const sample of ['import { spawn } from "node:child_process";', "const cp = await import('child_process');",
+        'const cp = require("node:child_process");', 'export { spawn } from "node:child_process";',
+        'process.getBuiltinModule(`node:child_process`);']) {
+        assert.deepEqual(liveFactoryViolations(file, sample), ["loads node:child_process"], `${file}: ${sample}`);
+      }
+    }
+  });
+
+  it("permits the Devin runner factory name only in its module and server.ts", () => {
+    const call = "const runner = createDevinRunner(path, io);";
+    assert.notDeepEqual(devinSourceViolations("cli.ts", call), []);
+    assert.deepEqual(devinSourceViolations("server.ts", call), []);
+    assert.deepEqual(devinSourceViolations("devin-runner.ts", "export const createDevinRunner = () => runner;"), []);
+  });
+
+  it("catches excluded ACP session methods", () => {
+    for (const method of ["session/load", "session/resume", "session/list"]) {
+      for (const quote of ['"', "'", "`"]) assert.match(`${quote}${method}${quote}`, FORBIDDEN_AGY_METHOD);
+    }
+  });
+
+  it("Devin login names no Devin settings or sign-in paths", () => {
+    const privatePath = /credentials\.toml|["'`/]\.devin(?=["'`/])|devin\//i;
+    assert.equal(privatePath.test(readSrc("devin-login.ts")), false);
+    for (const sample of ['"credentials.toml"', '".devin"', '"devin/config.json"']) assert.match(sample, privatePath);
+  });
+
+  it("keeps marked Devin fixtures in Devin-named test files", () => {
+    const marker = ["FAKE", "DEVIN"].join("-");
+    assert.equal(misplacedDevinFixture("test/devin/shared.ts", marker), true);
+    assert.equal(misplacedDevinFixture("src/devin-runner.ts", marker), true);
+    assert.equal(misplacedDevinFixture("test/fixtures/fixture-devin.json", marker.toLowerCase()), false);
+  });
 });
 
 const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
@@ -684,7 +811,7 @@ const AGY_HOOK_ENTRY = "agy-deny-hook.ts";
 const AGY_TEST_FILE = /(?:^|\/)agy-[^/]*\.ts$/;
 const AGY_FIXTURE_MARKER = /FAKE-AGY/i;
 const FORBIDDEN_AGY_FLAG = /(?<![\w-])--?(?:cloud[-_]code[-_]endpoint|override[-_]user[-_]agent[-_]name|dangerously[-_]skip[-_]permissions|use[-_]stubby[-_]auth)(?![\w-])/i;
-const FORBIDDEN_AGY_METHOD = /(["'`])(?:authenticate|session\/(?:set_mode|set_config_option))\1/;
+const FORBIDDEN_AGY_METHOD = /(["'`])(?:authenticate|session\/(?:set_mode|set_config_option|load|resume|list))\1/;
 const AGY_LOGIN_PRIVATE_TEXT = /keychain|["'`](?:\/usr\/bin\/)?security(?=["'`\s])|(?:["'`/])\.(?:agy|antigravity|gemini)(?=["'`/])|\b(?:settings|auth|credentials)\.json\b/i;
 
 const nonBuiltinHookImports = (source: string): string[] => [...source.matchAll(MODULE_LITERAL_IMPORT)]
@@ -724,6 +851,7 @@ describe("source-text guards: agy route", () => {
   it("agy login names no Keychain call or agy settings and sign-in paths", () => {
     for (const file of [
       "acp-login.ts",
+      "devin-login.ts",
       "agy-login.ts", "login-config.ts"]) {
       assert.equal(AGY_LOGIN_PRIVATE_TEXT.test(readSrc(file)), false, `Keep agy sign-in access out of ${file}`);
     }
@@ -925,12 +1053,16 @@ describe("source-text guards: removed Gemini route", () => {
   });
 });
 
-// G5: only the Cursor and agy native children receive a loopback URL and in-memory admission value.
+// G5: only named native children receive a loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
+const DEVIN_FORMS_CHILD = "e2e/gates/devin-client-forms.ts";
 const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
   "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts",
+  "e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts", DEVIN_FORMS_CHILD,
+  "e2e/gates/devin-live-step2.ts", "e2e/gates/devin-live-step2-facts.ts",
   "e2e/gates/agy-live-mode.ts"];
 const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
+  "e2e/gates/devin-live-*", DEVIN_FORMS_CHILD,
   "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
 /** An object key, a property or index assignment, or a shell prefix that sets one of these variables. */
@@ -974,11 +1106,23 @@ it("the package smoke script isolates each serve and checks repair and normal ex
 const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
 const AGY_LIVE_CHILD = "e2e/gates/agy-live-check.ts";
 const CLIENT_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
-const stripNativeChildEnv = (file: string, text: string): string =>
-  file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+const FORMS_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, TMPDIR: root,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_API_KEY: clientKey \}/u;
+const stripNativeChildEnv = (file: string, text: string): string => {
+  if (file === DEVIN_FORMS_CHILD) return text.replace(FORMS_CHILD_ENV, "");
+  return file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+};
 
 describe("source-text guards: live checks", () => {
-  it("G5: only the Cursor and agy native children get a loopback URL and admission value", () => {
+  it("G5: the client forms probe uses a private child with a loopback URL", () => {
+    const text = readRepo(DEVIN_FORMS_CHILD);
+    assert.match(text, /server\.listen\(0, "127\.0\.0\.1"/u);
+    assert.match(text, /\(deny network\*\)/u);
+    assert.match(text, /\(allow network-outbound \(remote ip "localhost:\$\{address\.port\}"\)\)/u);
+    assert.match(text, /nativeProcess\("\/usr\/bin\/sandbox-exec", \["-p", policy, "claude", \.\.\.args\]/u);
+    assert.match(text, FORMS_CHILD_ENV);
+  });
+
+  it("G5: only the permitted native children get a loopback URL and admission value", () => {
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
     for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
       "e2e/gates/cursor-live-fake-client.ts"]) {
@@ -995,6 +1139,18 @@ describe("source-text guards: live checks", () => {
     const exact = CLIENT_CHILD_ENV.exec(readRepo(CURSOR_LIVE_CHILD))?.[0];
     assert.ok(exact);
     assert.match(stripNativeChildEnv("e2e/gates/agy-live-third.ts", exact), CLIENT_VARIABLE_SET);
+  });
+
+  it("G5 control: refuses client overrides in all four Devin gate files", () => {
+    const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
+    for (const file of ["e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts",
+      "e2e/gates/devin-live-step2.ts", "e2e/gates/devin-live-step2-facts.ts"]) {
+      assert.ok(LIVE_CHECKS.includes(file), file);
+      assert.ok(files.includes(file), file);
+      const checked = stripNativeChildEnv(file, 'process.env.ANTHROPIC_API_KEY = "sample";');
+      assert.ok(liveCheckHasOverride(checked), file);
+      assert.match(checked, CLIENT_VARIABLE_SET, file);
+    }
   });
 
   it("G5 positive control: the pattern finds each way to set a variable, and not a read", () => {

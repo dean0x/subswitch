@@ -30,44 +30,71 @@ export interface CliProcess<E> {
   readonly stderr: Promise<Result<Buffer, E>>;
   readonly exited: Promise<Result<CliExit, E>>;
   readonly killGroup: () => void;
+  readonly countOutput?: (bytes: number) => boolean;
+  /** The total bytes of the error output, with the dropped part. */
+  readonly errorOutputBytes?: () => number;
 }
 
-const readCapped = <E>(stream: Readable, cap: number, stop: () => void, failure: E): Promise<Result<Buffer, E>> =>
+const readCapped = <T, E>(stream: Readable, cap: number, stop: () => void, failure: E, reader: {
+  readonly chunk: (chunk: Buffer) => void;
+  readonly finish: () => T;
+  readonly clear: () => void;
+}, countOutput?: (bytes: number) => boolean): Promise<Result<T, E>> =>
   new Promise((resolve) => {
-    const chunks: Buffer[] = [];
     let size = 0;
     let done = false;
     const fail = (): void => {
       if (done) return;
       done = true;
-      chunks.length = 0;
+      reader.clear();
       stop();
       resolve(err(failure));
     };
     stream.on("data", (chunk: Buffer) => {
       if (done || chunk.length === 0) return;
       size += chunk.length;
-      if (size > cap) fail();
-      else chunks.push(chunk);
+      if (size > cap || countOutput?.(chunk.length) === false) fail();
+      else reader.chunk(chunk);
     });
     stream.once("error", fail);
     stream.once("close", fail);
     stream.once("end", () => {
       if (done) return;
       done = true;
-      resolve(ok(Buffer.concat(chunks, size)));
-      chunks.length = 0;
+      resolve(ok(reader.finish()));
+      reader.clear();
     });
   });
+
+const bufferReader = (capture = true) => {
+  const chunks: Buffer[] = [];
+  return { chunk: (chunk: Buffer) => { if (capture) chunks.push(chunk); },
+    finish: () => Buffer.concat(chunks), clear: () => { chunks.length = 0; } };
+};
+
+/** Keep the first bytes. Count and drop the rest, so that the child can always write. */
+const prefixReader = (keep: number) => {
+  const buffer = bufferReader();
+  let total = 0;
+  return { ...buffer, total: () => total, chunk: (chunk: Buffer) => {
+    const room = keep - total;
+    total += chunk.length;
+    // Copy the part, so that the result does not hold the full chunk.
+    if (room > 0) buffer.chunk(chunk.length <= room ? chunk : Buffer.from(chunk.subarray(0, room)));
+  } };
+};
 
 export type SignalGroup = (pid: number, signal: NodeJS.Signals | 0) => boolean;
 
 export const trackCliProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
-  signalGroup, maxStderrBytes, stderrError, closeError, spawnError,
+  signalGroup, maxStderrBytes, stderrError, closeError, spawnError, maxOutputBytes, dropExtraStderr = false,
 }: {
   readonly signalGroup: SignalGroup;
   readonly maxStderrBytes: number;
   readonly stderrError: E;
+  readonly maxOutputBytes?: number;
+  /** Drop the error output after maxStderrBytes. By default more output stops the child. */
+  readonly dropExtraStderr?: boolean;
   readonly closeError: E;
   readonly spawnError: (cause: unknown) => SpawnError;
 }): Result<CliProcess<E | SpawnError>, SpawnError> => {
@@ -127,7 +154,11 @@ export const trackCliProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
     if (escalation === undefined && !closed) boundPipeClose();
   };
   const killGroup = (): void => { if (!closed) stop(); };
-  const stderr = readCapped(diagnostics, maxStderrBytes, killGroup, stderrError);
+  let outputBytes = 0;
+  const countOutput = maxOutputBytes === undefined ? undefined : (bytes: number) => (outputBytes += bytes) <= maxOutputBytes;
+  const prefix = dropExtraStderr ? prefixReader(maxStderrBytes) : undefined;
+  const stderr = readCapped(diagnostics, prefix === undefined ? maxStderrBytes : Infinity, killGroup, stderrError,
+    prefix ?? bufferReader(maxOutputBytes === undefined), countOutput);
   // The child can close stdin before the caller writes. Use its fixed exit result, not EPIPE.
   stdin.on("error", () => {});
   child.once("close", (code, signal) => {
@@ -146,12 +177,11 @@ export const trackCliProcess = <E, SpawnError>(child: ReturnType<CliSpawn>, {
     clearTimeout(escalation);
     finish();
   });
-  return ok({ stdin, stdout, stderr, exited, killGroup });
+  return ok({ stdin, stdout, stderr, exited, killGroup, ...(countOutput === undefined ? {} : { countOutput }),
+    ...(prefix === undefined ? {} : { errorOutputBytes: prefix.total }) });
 };
 
-export const readCliCommandOutput = async <E>(child: CliProcess<E>, {
-  timeoutMs, maxBytes, signal, failed, aborted, timeout, waitForStop,
-}: {
+interface CommandOutputOptions<E> {
   readonly timeoutMs: number;
   readonly maxBytes: number;
   readonly signal?: AbortSignal | undefined;
@@ -159,7 +189,11 @@ export const readCliCommandOutput = async <E>(child: CliProcess<E>, {
   readonly aborted: E;
   readonly timeout: E;
   readonly waitForStop: boolean;
-}): Promise<Result<Buffer, E>> => {
+}
+
+const readCommand = async <T, E>(child: CliProcess<E>, {
+  timeoutMs, maxBytes, signal, failed, aborted, timeout, waitForStop,
+}: CommandOutputOptions<E>, reader: Parameters<typeof readCapped<T, E>>[4], requireSuccess: boolean): Promise<Result<T, E>> => {
   let interrupt = (_failure: E): void => {};
   let stopped = false;
   const interrupted = new Promise<Result<never, E>>((resolve) => {
@@ -175,11 +209,11 @@ export const readCliCommandOutput = async <E>(child: CliProcess<E>, {
   else signal?.addEventListener("abort", callerAbort, { once: true });
   const timer = setTimeout(() => interrupt(timeout), timeoutMs);
   try {
-    const output = readCapped(child.stdout, maxBytes, () => interrupt(failed), failed);
+    const output = readCapped(child.stdout, maxBytes, () => interrupt(failed), failed, reader, child.countOutput);
     if (!child.stdin.writableEnded) child.stdin.end();
     const completed = child.exited.then((exit) => {
       if (!exit.ok) return exit;
-      if (exit.value.code !== 0 || exit.value.signal !== null) return err(failed);
+      if (exit.value.signal !== null || (requireSuccess && exit.value.code !== 0)) return err(failed);
       return output;
     });
     const result = await Promise.race([completed, interrupted]);
@@ -188,7 +222,32 @@ export const readCliCommandOutput = async <E>(child: CliProcess<E>, {
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", callerAbort);
+    reader.clear();
   }
+};
+
+export const readCliCommandOutput = <E>(child: CliProcess<E>, options: CommandOutputOptions<E>): Promise<Result<Buffer, E>> =>
+  readCommand(child, options, bufferReader(), true);
+
+/** Count every byte. Pass only the first line to the classifier. */
+export const readCliFirstLine = <T, E>(child: CliProcess<E>, options: CommandOutputOptions<E>,
+  classify: (line: Buffer) => T): Promise<Result<T, E>> => {
+  const chunks: Buffer[] = [];
+  let line: { readonly state: T } | undefined;
+  const finish = () => {
+    if (line !== undefined) return line.state;
+    const first = Buffer.concat(chunks);
+    try { return classify(first); }
+    finally { first.fill(0); chunks.length = 0; }
+  };
+  return readCommand(child, options, {
+    chunk: (chunk) => {
+      if (line !== undefined) return;
+      const newline = chunk.indexOf(10);
+      chunks.push(newline < 0 ? chunk : chunk.subarray(0, newline));
+      if (newline >= 0) line = { state: finish() };
+    }, finish, clear: () => { chunks.length = 0; },
+  }, false);
 };
 
 export const createCliGroupOwner = (signalGroup: SignalGroup) => {

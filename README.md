@@ -31,6 +31,7 @@ Claude Code keeps its agents, tools, permissions and execution loop.
   This route is experimental. See [agy (per-turn route)](#agy-per-turn-route).
 - **Claude Code → Ollama:** Use an `ollama:` model name for [local models](#ollama-local-models).
   This route is off by default. Add a `providers.ollama` block to turn it on. A live check is still pending.
+- **Claude Code → Devin CLI:** See the experimental [opt-in Devin route](#devin-per-conversation-route) for `devin:` names.
 
 Default routing does not switch models or billing modes after a failure.
 Opt-in explicit routes can select another subscription profile before response commitment.
@@ -44,6 +45,7 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Z.ai for zai: models (opt-in)
                          ├─► agy for agy: models (opt-in)
                          ├─► Ollama for ollama: models (local, opt-in)
+                         ├─► Devin CLI for devin: models (opt-in, experimental)
                          └─► Anthropic for other requests
 ```
 
@@ -279,7 +281,7 @@ An older relay refuses a config file with this key.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
   A Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
   Together needs its block for direct requests and for this table.
-  Z.ai and `agy` cannot be sources. A `zai:` or `agy:` entry fails config load.
+  Z.ai, `agy`, and Devin cannot be sources. A `zai:`, `agy:`, or `devin:` entry fails config load.
   The relay ignores an `ollama:` source, because a local model has no sign-in.
   A request for a removed Gemini model gets the removal reply, not a switch to Claude.
 
@@ -394,6 +396,7 @@ Commands:
   init      Interactive setup for Claude Code
   login zai [--accept-terms]
   login agy [--accept-terms]
+  login devin [--accept-terms]
             Turn on a provider and set up its sign-in
   models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
@@ -512,13 +515,13 @@ On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local pr
 The probe never starts Ollama or sends a model details or chat request.
 
 The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
-The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), Z.ai (`zai`), `agy` and Ollama (`ollama`).
+The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), Z.ai (`zai`), `agy`, Ollama (`ollama`), and Devin (`devin`).
 The Z.ai row reports `not_checked` unless the route is on. It checks only the environment key or Keychain item presence.
 
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi and Cursor can serve direct requests in auto mode even when this field is `false`. |
+| `enabled` | Always `true` for Codex and `false` for Gemini. For Devin, `true` only with `enabled: true`. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi and Cursor can serve direct requests in auto mode even when this field is `false`. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -547,6 +550,8 @@ The text doctor uses `cursor-agent status` for a configured Cursor provider. The
 The two views use different evidence and can report different states.
 The Gemini, Cursor and `agy` JSON rows always have `expiresAt: null` and `renewable: false`.
 The `agy` row reports `not_checked`. It does not check the executable or sign-in.
+The Devin row reports `not_checked` when off. When on, it checks for a regular sign-in file without opening it.
+Its `expiresAt` is `null` and its `renewable` is `false`. The text doctor checks the CLI version and calls `devin auth status`.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
 In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
@@ -1407,6 +1412,139 @@ The hook format comes from the [Antigravity hooks docs](https://antigravity.goog
 Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 the hook ran, its refusal had effect, and it permitted the Read calls.
 Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The live check read the refusal and the usage of `agy` 1.6.2. It does not record which of the two forms `agy` used. The `agy` sign-in error shape still needs live evidence.
 
+## Devin (per-conversation route)
+
+**This route is experimental.** A change in the Devin CLI can stop a chat at any time.
+Use this route from Claude Code. The route is off by default.
+Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
+
+1. Install the [native Devin CLI](https://docs.devin.ai/cli) with curl or Homebrew (`brew install --cask devin-cli`). Use Devin CLI 3000.17.27 or later.
+2. Sign in with `devin auth login`. If you install the CLI or sign in after a failed start, wait 30 s before you retry.
+3. Use `subswitch login devin [--accept-terms]` and accept the notice. With `--accept-terms`, the command prints the notice but does not ask for a reply.
+
+After an update, stop the old relay and start it again before you turn on Devin.
+For the login service, use the [service restart command](#macos-login-service).
+An old relay can refuse the new config or send a `devin:` request to Anthropic.
+
+Subswitch checks the executable and version before it saves the config. The command does not check the Devin sign-in.
+Alternatively, set `providers.devin.enabled` to `true` in an [accepted config file](SECURITY.md#devin-cli-sign-in).
+Without a current notice record, `subswitch doctor` and the relay log show a terms reminder.
+Another admin user of the same Mac can replace the Devin CLI from Homebrew. See [Homebrew programs](SECURITY.md#homebrew-programs).
+
+### Devin terms and data
+
+Subswitch runs your own unmodified Devin CLI.
+Cognition does not say if this use is permitted. Two clauses can apply:
+
+- [Platform Terms](https://cognition.com/legal/platform-terms-of-service) (2026-11-16):
+  > Platform Terms 2.3(iii) forbids to "use the Services to create or develop any competing products or services".
+- [Acceptable Use Policy](https://cognition.com/aup) (2026-06-30):
+  > The Acceptable Use Policy forbids use "as a part of any effort to compete with us or build a competitive product".
+
+After a breach, Platform Terms 7.2 permits Cognition to suspend or end access "at any time without notice".
+Cognition can suspend or end your access without notice. The risk stays with your Devin account.
+
+The full Claude Code request text, CLAUDE.md files, tool descriptions and tool results go to Cognition through Devin.
+Only the CLI uses your Devin sign-in. See [local effects](SECURITY.md#devin-cli-sign-in).
+Extra usage and auto-reload on your account can cost money. Subswitch can not see them.
+
+### Devin models and message limits
+
+Use a qualified `devin:` name in Claude Code, for example in a subagent `model:` field. Do not use it as a redirect target or fallback.
+
+| Compiled Devin model families |
+| --- |
+| `devin:swe`, `devin:fable`, `devin:opus`, `devin:sonnet`, `devin:gemini`, `devin:gpt`, `devin:claude` |
+
+You can also request an explicit ID such as `devin:swe-1-6-slow`. Bare Devin names do not select this route.
+`subswitch models` does not know which models the account offers. No output format lists Devin aliases.
+The text output has no Devin line when the route is off.
+The relay checks the session's model before the first prompt and on later model updates. A mismatch gives an error with the requested ID and any listed models.
+The refusal fallback model is not known.
+
+All tool results of one reply must come back in about 90 s by default. This time includes each permission prompt. Subagents and long builds often take longer.
+Devin closed a held call 107 to 122 s after the prompt started, in one test with CLI 3000.18.2.
+The relay uses a shorter limit so it can report the cause. A larger value does not make Devin wait longer.
+One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.
+These two times are defaults. The hold timer applies to each pending call. The relay does not sum waits across successive tool results.
+The server list (`mcp_list_servers`) and the tool list (`mcp_list_tools`) do not count toward the message's tool call limit.
+The server list must have empty input. If it has input, the relay ignores the call and the chat continues.
+By default, 15 minutes without a Devin update ends an active turn. This timer pauses while Claude Code runs tools.
+The route refuses images, documents, stop sequences and forced tool choices.
+A picture or document gives HTTP 400, also in a tool result or an earlier message of the same chat. Nothing goes to Devin.
+
+If the reply is still open, Claude Code gets an error when the message time, call count, or silence reaches its limit.
+Tool changes that already occurred stay.
+After the hold limit, a late result gets: “This tool call took longer than the time limit (90 s by default), with its permission prompt. Devin does not wait longer for a result. Send your message again. Start long work in the background.”
+If the call ends for another reason, a late result gets: “The Devin conversation can not use this tool result. Send a new message.”
+The next user message starts a new Devin process with the full conversation as text.
+
+If a tool search adds a tool, the relay also starts a new Devin process with the full conversation. This uses Devin quota again.
+The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of downloads](SECURITY.md#devin-cli-sign-in) for each new private folder.
+
+### Devin tool controls and live status
+
+Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
+The first text to Devin names the client tools, tells how to call them, and says that its own tools are off.
+If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
+A finished call report with no server name does not stop the turn. The session has no other MCP server.
+If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
+Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
+For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.
+If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.
+It does the same for a permission request with a file change, a file place or a tool kind. In live runs, Devin sent only the ID.
+A call through the bridge always needs the permissions of Claude Code, also after such a report.
+A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
+If Devin then calls the tool again, the action can occur twice.
+The limit of 256 tool calls for one message includes the refused calls.
+A call ID that Devin repeats counts one time.
+If a turn has no text and lost its only calls, Claude Code gets an error: “Devin ended the turn with no text and no valid tool call. Send a new message.”
+A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
+Tests with a simulated CLI do not prove that the real CLI refuses a tool.
+
+**The live check is not complete.** The start checks passed on CLI 3000.18.2.
+Seven runs of the live check sent 40 real prompts in total, the last on 2026-12-24.
+Runs 6 and 7 used the full check (step 2). They did not pass.
+In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
+The check of one slow tool call passed in run 7.
+No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
+Six more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.
+The other five, on 2026-12-25, completed the same task with 32 to 39 tool calls, in about 6 minutes each.
+In these five runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.
+In three of them, Devin refused 15 to 33 calls, most of them from replies with two calls. The first text to Devin now asks for one call in each reply.
+Only the last two runs used this text, and Devin refused no call in them.
+No built-in tool reported a start. The check found no change to a test file.
+No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
+See the [Devin live check](e2e/gates/README.md#devin-live-check).
+
+To turn the route off, remove `providers.devin` or set its `enabled` field to `false`.
+See [Devin config keys and limits](#devin-config-keys-and-limits).
+
+### Devin usage records
+
+Each recorded prompt adds a line to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [state folder location](#cursor-data-and-local-access).
+A limit before the first prompt also adds a line, with zero counts.
+
+| Field | Content |
+| --- | --- |
+| `v`, `ts`, `day` | Record version `1`, the UTC time and the UTC day |
+| `runId` | A UUID for readers to identify repeats |
+| `model` | The model ID that Subswitch requested |
+| `resolvedModel` | Optional. The model that the Devin session named |
+| `inputTokens`, `outputTokens` | Token counts. See `source` |
+| `cacheReadTokens`, `cacheWriteTokens`, `thoughtTokens`, `totalTokens` | Optional. Present only if Devin sent a valid count |
+| `source` | `acp`: Devin sent the counts. `estimate`: Subswitch divided the bytes of the text by four and rounded up |
+| `countScope` | Optional, only with `source` `acp`. `prompt`: the counts cover all model requests of this prompt, and no other prompt. Subswitch does not write this field yet |
+| `outcome` | `end_turn`, `max_tokens`, `refusal`, `cancelled`, `error` or `quota` |
+| `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call, also no refused one. This does not prove a limit |
+| `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
+
+An `acp` record has the last counts that Devin sent in the prompt. In live runs, `inputTokens` and `outputTokens` were too small for the sum of all model requests of a prompt with tool calls.
+Both counts looked like the last model request only.
+If an `acp` record has no `countScope` field, do not add its counts to the counts of other records.
+Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
+A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.
+
 ## Cursor (CLI)
 
 > **Cursor uses auto mode without a config block.** Cursor requires a verified sign-in before it sends a prompt.
@@ -1648,6 +1786,7 @@ These two effort sets are not live-verified.
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
+The Devin block in the example needs an [accepted user config](SECURITY.md#devin-cli-sign-in).
 Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
 Ollama is off without a `providers.ollama` block. See [Ollama configuration](#ollama-local-models).
@@ -1656,7 +1795,7 @@ Set `enabled: false` in the provider's block to turn it off. Older relays reject
 
 The config file is located by the following precedence (highest wins):
 
-1. `SUBSWITCH_CONFIG` env var — absolute or `~`-relative path; **missing file is an error**
+1. `SUBSWITCH_CONFIG` env var — absolute or `~`-relative path; **a missing file is a load error**. `subswitch login devin` can create an accepted user config.
 2. Permitted settings from `subswitch.config.json` in the current directory, merged over the user fallback
 3. `$XDG_CONFIG_HOME/subswitch/config.json` (default `~/.config/subswitch/config.json`), then built-in defaults.
    SubSwitch uses `XDG_CONFIG_HOME` only when it is an absolute path. A relative or empty value is ignored.
@@ -1667,8 +1806,8 @@ Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
 
 `accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
-`providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai`, `providers.agy` and `providers.ollama` blocks
-load only from the user configuration or an explicit file.
+`providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama`, and `providers.devin` blocks
+load only from the user configuration or an explicit file. Devin has [additional config source rules](SECURITY.md#devin-cli-sign-in).
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
 Move those keys to the user file, or select the file with `SUBSWITCH_CONFIG`.
@@ -1700,8 +1839,8 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship —
    a typo like `providers.codexx`, or a provider from a future release — is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy` and `ollama`.
-   Set `providers.cursor`, `providers.zai`, `providers.agy` and `providers.ollama` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
+   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy`, `ollama`, and `devin`.
+   Set `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama` and `providers.devin` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
 keys it does not recognise instead of reporting them, so the only alternative to failing
@@ -1777,6 +1916,7 @@ With default routing, each bare name selects its target in the table.
 A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
 The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare Cursor family.
 These collisions do not invalidate alias declarations. A bare Cursor family does not change an existing alias route.
+Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
 
 The Codex rows other than `astra` and `terra` match the
 [Codex catalog](https://learn.chatgpt.com/docs/models) as of 2026-11-18.
@@ -1840,12 +1980,14 @@ It does not replace the missing source with defaults.
 | `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](#cursor-configuration) |
 | `providers.agy` opt-in state | Removal or `enabled: false` turns off the `agy` route. |
 | `providers.ollama` except `address` | On or off and time limits for the local route |
+| `providers.devin.enabled`, `aliases`, and `termsNotice` | Route state, aliases, and the notice record. |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
 `anthropic`, `limits.pingIntervalMs`, `providers.ollama.address`, and all `providers.codex` keys except `aliases`.
 The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
 After `agy` first starts, changes to its binary path and limits also need a restart.
+After Devin first starts, changes to its binary path and limits also need a restart.
 To apply start values with the same Subswitch version, [stop the relay](#stop-a-relay) and start it again.
 A handover keeps the old port. To change ports, stop the old relay and start a relay on the new port.
 
@@ -1882,7 +2024,7 @@ All keys and their defaults:
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](#model-redirect). |
 | `providers.gemini` | not set | Accepted for compatibility. No key can enable the route. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](#switch-to-claude-when-a-provider-sign-in-fails). |
-| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi, Cursor or Ollama reply when that provider is off. Gemini and `agy` ignore this hint. |
+| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi, Cursor or Ollama reply when that provider is off. Gemini, `agy` and Devin ignore this hint. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only** — DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only** — max sockets in the keep-alive pool (see note below) |
@@ -2027,6 +2169,33 @@ Before the reply starts, a route error returns an HTTP error with `x-should-retr
 After the headers, the stream sends one `error` event and ends.
 Claude Code can then send the same request again without a stream. For 60 s, the relay answers it with the same error and does not start `agy`. A new stream request for the same work ends this period.
 
+### Devin config keys and limits
+
+| Key or fixed limit | Default | Maximum | Effect |
+| --- | --- | --- | --- |
+| `providers.devin.enabled` | unset | — | Only `true` turns the route on. |
+| `providers.devin.binaryPath` | `devin` on `PATH` | — | Set an absolute path to the native CLI. |
+| `providers.devin.aliases` | `{}` | — | Map aliases to CLI model IDs. Omit `devin:` from the keys and values. |
+| `providers.devin.termsNotice` | unset | 200 characters | The login command saves the notice record. |
+| `providers.devin.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
+| `providers.devin.requestTimeoutMs` | `1800000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
+| `providers.devin.streamIdleTimeoutMs` | `900000` | `1800000` | End the turn after this much silence. |
+| `providers.devin.holdTimeoutMs` | `90000` | `170000` | End the conversation if a held result does not arrive in time. A permission prompt counts. A larger value does not extend Devin's wait. |
+| `providers.devin.conversationIdleMs` | `900000` | `3600000` | Expire an idle conversation. |
+| `providers.devin.maxLiveProcesses` | `4` | `16` | Close an idle process or refuse a new one at the limit. |
+| `providers.devin.maxActivePrompts` | `4` | `16` | Refuse a new prompt at the limit. |
+| `providers.devin.maxConversations` | `32` | `256` | Refuse a new conversation at the limit. |
+| `providers.devin.maxHeldCalls` | `16` | `64` | End the turn at excess simultaneous calls. |
+| `providers.devin.toolCallWindowMs` | `150` | `2000` | Collect related tool calls within this time. |
+| `providers.devin.maxPromptBytes` | `4194304` | `16777216` | Refuse a prompt over the byte limit. |
+| `providers.devin.maxRunOutputTokens` | `128000` | `128000` | Limit reply text by byte count. The request's `max_tokens` can lower the limit. |
+| Tool input | 256 KiB | fixed | Refuse an input over the limit. |
+| Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
+| Start retry delay | 30 s | fixed | Return the start error again if a new start is due before the delay ends. |
+| Failed stream requests | 60 s; `maxConversations` records | fixed | Answer a repeat with HTTP 409 and the first error. Do not start Devin again. |
+| Version check | 5 s; 4 KiB | fixed | Refuse an over-limit version check. |
+| Error output of a Devin chat | 64 KiB | fixed | Keep the first part, count and drop the rest. The chat continues. |
+
 ### Server connection tuning
 
 subswitch configures its inbound `http.Server` with the following fixed values:
@@ -2149,9 +2318,10 @@ subswitch models --json | jq .models[].id
   narrows the accepted Responses effort vocabulary below the backend default
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
-- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor` and `agy`.
+- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, `agy`, and `devin`.
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
   The `agy` provider reports opt-in state, not sign-in or readiness.
+  The Devin provider reports route state and family count. When on, the top-level `devin` object lists the compiled families.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
   For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
@@ -2294,6 +2464,11 @@ logged. When stderr is a TTY and `NO_COLOR` is unset, level and event tokens
 are colorized and a timestamp prefix is added; the key=value structure is
 unchanged.
 
+If the relay stops an `agy` or Devin chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
+If the relay ignores or refuses one message of Devin and the chat continues, the event `devin_report_skipped` gives the reason in `skipSource`.
+The relay writes at most 256 of these events for each Devin process.
+Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
+
 Color behavior is controlled by three environment variables (all standard):
 `NO_COLOR` — disable color output; `FORCE_COLOR` — force color even when stderr
 is not a TTY (useful in terminals that misreport TTY state); `CI` — also suppresses
@@ -2361,10 +2536,11 @@ how the request was dispatched. Valid values:
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
 | `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests require opt-in. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
+| `devin:{endpoint}:{model}` | Devin route, for example `devin:messages:swe`. Direct requests require opt-in. |
 | `ollama:unread_model` | The model is unread, but the Ollama guard finds an `ollama:` name. The relay returns a local 400. |
 | `ollama:unsupported_path` | A `/v1/messages` path that the Ollama route does not serve names an `ollama:` model. The relay returns a local 400. |
 | `ollama:redirect_off` | A `target` rule selects an `ollama:` model, but the route is off. The relay returns a local 400. |
-| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, or `ollama:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
+| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `ollama:`, or `devin:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |

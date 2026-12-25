@@ -1,10 +1,11 @@
 import { isUtf8 } from "node:buffer";
 import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
+import { devinDataHome } from "./devin-runner.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
-import { credentialKeyProvider, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
+import { credentialKeyProvider, directProviderState, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
   type LoadConfigResult, type OllamaProviderConfig } from "./config.js";
 import { formatOllamaAddress, parseOllamaAddress } from "./ollama-address.js";
 import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollama-http.js";
@@ -46,6 +47,7 @@ export interface DoctorJsonDeps {
   readonly now: () => number;
   readonly platform: NodeJS.Platform;
   readonly home: string | undefined;
+  readonly env?: Readonly<NodeJS.ProcessEnv>;
   readonly apiKeys: { readonly [K in KeyProviderId]: {
     readonly env: () => Presence;
     readonly probe: (signal: AbortSignal) => Promise<Presence>;
@@ -151,12 +153,10 @@ const keychainPresence = async (deps: DoctorJsonDeps, item: KeychainItem, signal
   return result?.error === "missing" ? "absent" : "unknown";
 };
 
-const cursorFilePresence = async (deps: DoctorJsonDeps, signal: AbortSignal): Promise<Presence> => {
-  const { home } = deps;
-  if (home === undefined || !isAbsolute(home)) return "unknown";
+const filePresence = async (path: string, deps: DoctorJsonDeps, signal: AbortSignal): Promise<Presence> => {
   const presence = await observe(async () => {
     try {
-      const entry = await deps.lstat(join(home, ".cursor", "auth.json"), signal);
+      const entry = await deps.lstat(path, signal);
       return entry.isFile() ? "present" : "unknown";
     } catch (cause) {
       return cause instanceof Error && "code" in cause && cause.code === "ENOENT" ? "absent" : "unknown";
@@ -205,8 +205,16 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
   zai: apiKeyProbe("zai", false),
   gemini: async () => signIn("removed"),
   agy: async () => signIn("not_checked"),
+  devin: async (config, deps, _enabled, { signal }) => {
+    if (!directProviderState(config, "devin").requestable) return signIn("not_checked");
+    if (deps.home === undefined || !isAbsolute(deps.home)) return signIn("unknown");
+    const presence = await filePresence(join(devinDataHome(deps.env ?? {}, deps.home), "devin", "credentials.toml"), deps, signal);
+    return signIn(presenceState[presence]);
+  },
   cursor: async (_config, deps, _enabled, { signal }) => {
-    const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal), cursorFilePresence(deps, signal)]);
+    const { home } = deps;
+    const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal),
+      home === undefined || !isAbsolute(home) ? "unknown" : filePresence(join(home, ".cursor", "auth.json"), deps, signal)]);
     if (keychain === "present" || file === "present") return signIn("signed_in");
     if (keychain === "absent" && file === "absent") return signIn("signed_out");
     return signIn("unknown");

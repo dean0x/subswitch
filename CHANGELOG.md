@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Experimental opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
+  After the update, stop the old relay and start it again before you turn on Devin.
+  An old relay can refuse the new config or send a `devin:` request to Anthropic.
+  After a failed start, wait 30 s before you retry, even if you install the CLI or sign in.
+  For 60 s after a stream error, a repeat gets the first error without a new start.
+  The route refuses images, documents, stop sequences and forced tool choices. See [size limits](README.md#devin-config-keys-and-limits).
+  See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status).
+  If a tool search adds a tool, the route starts a new chat with the full conversation. This uses Devin quota again.
+  A Devin chat stops if its session mode changes.
+- Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
 - The `ollama:` route accepts Ollama 0.40.26.
   The evidence is a comparison of the Ollama source text of 0.40.25 and 0.40.26. No live run with 0.40.26 has been done yet.
 

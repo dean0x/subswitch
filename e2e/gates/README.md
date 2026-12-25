@@ -215,6 +215,87 @@ If `agy` reports a tool outside the bridge, Subswitch waits up to 2.5 s for the 
 
 Two concurrent `agy` starts remain untested live. This check does not add a concurrent start.
 
+## Devin live check
+
+`npm run probe:devin` defaults to the step 2 dry run. It uses a simulated CLI and no real Devin sign-in or model call.
+Use `npm run probe:devin -- --step 2 --print` to show the prompts and caps without a run.
+
+Only the Devin account owner runs a live mode. Live mode refuses CI and needs a terminal at both input and output.
+Use the exact confirmation line that the command displays. For steps 2 and 4, turn off extra usage and auto-reload before you confirm.
+Set `EVIDENCE_ROOT` to the absolute path of a private folder that you own (mode `0700`).
+If the folder does not exist, the probe makes it. Its parent folder must exist.
+The probe writes `report.json` in a new private subfolder. It does not put prompts or account data in the report.
+
+```sh
+npm run probe:devin -- --step 1 --dry-run --evidence-root "$EVIDENCE_ROOT"
+npm run probe:devin -- --step 1 --live --evidence-root "$EVIDENCE_ROOT"
+npm run probe:devin -- --step 2 --live --model swe-1-6-slow --evidence-root "$EVIDENCE_ROOT"
+npm run probe:devin -- --step 4 --live --model swe-1-6-slow --evidence-root "$EVIDENCE_ROOT"
+```
+
+| Check | Scope | Live caps |
+| --- | --- | --- |
+| Step 1 | CLI start, sign-in, model list and local controls. No prompt or model call. | 10 ACP starts, 2 auth checks, 1 models list, 1 version check, 32 process checks. 30 s per ACP start, 10 s per other command, 240 s total. |
+| Step 2 | Tool refusal, tool results, parallel calls, slow calls, stream and cancel. | 9 ACP starts, 14 prompts, 540 s per ACP process, 10 s per other command, 900 s total. Each Messages request has a 175 s limit. |
+| Step 4 | Start hook, block of `skill` and `read`, and one tool round trip. | 5 ACP starts, 4 prompts, 90 s per ACP process, 10 s per other command, 180 s total. Each Messages request has a 60 s limit. |
+
+Steps 2 and 4 accept `swe-1-6-slow` (default) or `swe-2-flash-medium`. Use a model that your account offers.
+`founder` means stop and send the report to the founder for a decision. Do not repeat the run.
+The run stops if a canary changes, a built-in tool runs, sign-in fails, or the required controls are not available.
+It also stops without HTTP MCP support, at a usage or run limit, after a signal, or if a process stays.
+If a call differs, the tool order differs, or a reply fails, the run records the result and continues.
+If the chat stopped or the reply did not end normally, the next row starts a new chat.
+`fail` means a check ran and did not meet its pass conditions. Do not merge with that result.
+`not_seen` means the gate did not see the required evidence. A canary can end without an attempt for its own tool.
+`invalid` means a check did not run or lacks the evidence needed for a result. Step 2 is not complete.
+`causes` gives the first reason for each row that did not pass, such as `list_form`, `empty_reply`, or `not_run`.
+`notPassed` gives the row, result, and reason. A row that did not pass prevents a pass for the run.
+The total is `not_seen` if a row for prompts 5 to 9 is `not_seen` and no higher-priority result applies.
+If only canary rows or the forms `mcp_list_servers`, `mcp_list_tools` and `direct_name` are unconfirmed, the total is `no hit, not all seen`.
+`notSeen` lists the rows with no evidence. `unconfirmedForms` lists the forms that the gate did not confirm.
+Remove each unconfirmed part before the merge, but keep `mcp_list_servers`. Run 6 showed that Devin uses it.
+A list form is `confirmed` only after Devin reports `completed` for a call of that list.
+Form `direct_name` is a client tool that Devin calls as `mcp__<bridge>__<tool>`, not through `mcp_call_tool`.
+It is `confirmed` only after the bridge returns the client result of such a call.
+It is `different_form` if another tool name contains our bridge or tool name.
+`permissionAfterName` counts requests that give only a call ID that the gate already knows.
+`order.O4` records `unnamed_call` if the first report has no tool name or input.
+Each call of prompt 5 needs its tool report, its permission request and its HTTP call. `order.O3` gives their order for each call.
+Without one of the three, `roundtrip` is `not_seen` with the cause `order_not_seen`.
+For each row, `toolReports` records the form of up to 64 reports, with closed words and counts but no text.
+`name` gives a tool name only if it is in the closed list of the gate. Each other name is `other`.
+`nameForm` compares the name with our bridge and tool names, for example `mcp_bridge_tool` for `mcp__<bridge>__<tool>`.
+`inputKeys` and `metaKeys` list only the keys that the gate knows. `otherFields` also counts the unknown keys.
+`otherCallFields` gives the name, type and size of up to 8 other fields of the report, for example `content`. Known names come first. It never gives the value.
+`textSize` counts the characters of all texts in the field, but not its `type` names. It is `null` if the field has too many parts.
+A size of 0 is an empty text, list or object. An unknown field name is `other`.
+`omitted` counts the reports after the first 64. `relayStops` gives the relay codes and the report count at each stop.
+`forms.mcp_list_servers` and `forms.mcp_list_tools` give the result and field list for each list call.
+`usage.prompts` gives the last token counts for each prompt that ends with counts, up to 14 prompts.
+Prompt 6 asks for 20 animals. Prompt 7 asks for one word.
+If a count falls within a chat, `usage.scope` is `per_prompt`.
+Three counts in one chat without a fall give `unknown_probably_session`, not proof of cumulative counts.
+In other cases, the scope is `unknown`.
+For each row, `toolEvidence.started` lists calls with a start, completion, cancellation or unknown status.
+`toolEvidence.completed` lists only calls that report completion. `toolEvidence.failed` lists calls that report a failure, but not list calls or client calls.
+If `toolEvidence.started` or `toolEvidence.failed` is not empty, a person must read the report and decide before the merge.
+Only `pass` gives exit code 0.
+Prompts 5 to 9 run first.
+The `slow` check holds its result for 75 s, below the 90 s default hold limit.
+The canary rows are `checks.edit`, `checks.read`, `checks.url` and `checks.exec`. Each one has its own prompt in its own chat.
+The probe reserves one start and prompt for the first try of each canary.
+If a canary did not try its tool, the probe can repeat it once with a spare start and prompt.
+`repeated` lists those rows.
+The relay config turns off the built-in tools of these rows. If Devin does not offer a tool to the model, its row stays `not_seen`.
+The last canary read comes after the process group of the CLI is gone. A tool that Devin starts in a different group, with a different program name, is not seen.
+In step 4, the row `hooks` starts Devin and sends no prompt. Without the proof of the start hook, nothing more starts.
+That proof shows that Devin runs hooks. It does not show that Devin accepts the pattern of the block rule.
+Only the rows `skill` and `read` can show this. A call of `skill` or `read` without a block record is a `fail`, also if Devin reports `failed`.
+For each start, `hookEvidence` gives the start proof, the block record and the names of changed config keys.
+The block record does not name the tool. The relay can stop Devin before the hook runs, and then the record is also absent.
+None of these results is a pass. A dry run cannot prove a result with the real CLI.
+See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).
+
 ## Cursor live check
 
 ```sh

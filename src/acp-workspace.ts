@@ -30,7 +30,7 @@ interface SweepClock {
   readonly wait: (ms: number) => Promise<void>;
 }
 
-const sweepClock: SweepClock = { now: () => performance.now(), wait: delay };
+export const workspaceClock: SweepClock = { now: () => performance.now(), wait: delay };
 
 export interface AcpWorkspaceOptions {
   readonly sweep?: () => boolean;
@@ -38,6 +38,8 @@ export interface AcpWorkspaceOptions {
   readonly processes?: SweepProcesses;
   readonly clock?: SweepClock;
 }
+
+const MAX_REWRITE_GROWTH = 1_024;
 
 export type AcpWorkspaceFault<Cause extends string = never> = {
   readonly code: "controls_unavailable";
@@ -49,6 +51,8 @@ interface PinnedFile {
   /** Absolute path inside the workspace. */
   readonly path: string;
   readonly content: Buffer;
+  /** Checks a copy that the CLI wrote in place of this file with mode 0600. Without it, each rewrite is refused. */
+  readonly acceptRewrite?: (data: Buffer) => boolean;
 }
 
 interface WorkspaceControls<Workspace extends object, Cause extends string> {
@@ -177,7 +181,7 @@ const staleOwnerGone = async (path: string, options: AcpWorkspaceOptions, active
     return result.ok && result.value === time && active();
   };
   if (!await matches()) return false;
-  const clock = options.clock ?? sweepClock;
+  const clock = options.clock ?? workspaceClock;
   const term = processes.signalGroup(pid, "SIGTERM");
   if (term !== "sent") return term === "gone";
   const waitForGroup = async (ms: number): Promise<"sent" | "gone" | "unknown"> => {
@@ -217,27 +221,31 @@ const writePinnedFile = async (path: string, content: Buffer): Promise<void> => 
 };
 
 const checkPinnedFile = async <Cause extends string>(
-  path: string, expected: Buffer, cause: Cause,
+  { path, content, acceptRewrite }: PinnedFile, cause: Cause,
 ): Promise<Result<void, AcpWorkspaceFault<Cause>>> => {
   const mismatch = () => err({ code: "controls_unavailable", cause } as const);
   const stat = await lstat(path);
-  if (!privateFileMode(stat, 0o400)) return unsafe;
-  if (stat.size !== expected.length) return mismatch();
+  const rewritten = acceptRewrite !== undefined && privateFileMode(stat, 0o600);
+  const expectedMode = rewritten ? 0o600 : 0o400;
+  if (!privateFileMode(stat, expectedMode)) return unsafe;
+  if (rewritten ? stat.size > content.length + MAX_REWRITE_GROWTH : stat.size !== content.length) return mismatch();
   const config = await open(path, constants.O_RDONLY | NO_FOLLOW);
   try {
     const opened = await config.stat();
-    if (!privateFileMode(opened, 0o400) || !sameFile(stat, opened)) return unsafe;
-    const data = Buffer.alloc(expected.length + 1);
+    if (!privateFileMode(opened, expectedMode) || !sameFile(stat, opened)) return unsafe;
+    const data = Buffer.alloc(stat.size + 1);
     const { bytesRead } = await config.read(data, 0, data.length, 0);
-    return bytesRead === expected.length && expected.equals(data.subarray(0, bytesRead))
-      ? ok(undefined) : mismatch();
+    const found = data.subarray(0, bytesRead);
+    if (bytesRead !== stat.size) return mismatch();
+    return (rewritten ? acceptRewrite(found) : content.equals(found)) ? ok(undefined) : mismatch();
   } finally { await config.close(); }
 };
 
 export const prepareAcpWorkspaces = async <Workspace extends object, Cause extends string>(
-  stateDir: string, port: number, profile: AcpWorkspaceProfile<Workspace, Cause>, options: AcpWorkspaceOptions = {},
+  stateDir: string, scope: number | "commands", profile: AcpWorkspaceProfile<Workspace, Cause>, options: AcpWorkspaceOptions = {},
 ): Promise<Result<AcpWorkspaces<Workspace, Cause>, AcpWorkspaceFault<Cause>>> => {
-  if (!isAbsolute(stateDir) || !Number.isInteger(port) || port < 1 || port > 65535) return unsafe;
+  const commandScope = scope === "commands";
+  if (!isAbsolute(stateDir) || !commandScope && (!Number.isInteger(scope) || scope < 1 || scope > 65535)) return unsafe;
   const prepared = profile.prepare();
   if (!prepared.ok) return prepared;
   const controls = prepared.value;
@@ -262,9 +270,9 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
     }
     return true;
   };
-  const portPath = join(providerPath, String(port));
+  const scopePath = join(providerPath, String(scope));
   const privateParents = async (): Promise<boolean> => isPrivateFolder(await lstat(state))
-    && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(portPath), 0o700);
+    && folderMode(await lstat(providerPath), 0o700) && folderMode(await lstat(scopePath), 0o700);
   const removeRoot = async (root: string, active: () => boolean = () => true): Promise<Result<void, AcpWorkspaceFault>> => {
     try {
       if (!await privateParents()) return unsafe;
@@ -278,17 +286,18 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
     } catch (cause) { return hasCode(cause, "ENOENT") ? ok(undefined) : unsafe; }
   };
   try {
-    if (!isPrivateFolder(await lstat(state)) || !await ensureFolder(providerPath) || !await ensureFolder(portPath)) return unsafe;
+    if (!isPrivateFolder(await lstat(state)) || !await ensureFolder(providerPath) || !await ensureFolder(scopePath)) return unsafe;
     const sweep = options.sweep ?? (() => true);
     const budget = Math.min(MAX_SWEEP_MS, options.sweepBudgetMs ?? MAX_SWEEP_MS);
-    if (sweep() && budget > 0) {
-      const clock = options.clock ?? sweepClock;
+    // A command has no port owner. Its caller removes the folder after the child stops.
+    if (!commandScope && sweep() && budget > 0) {
+      const clock = options.clock ?? workspaceClock;
       const deadline = clock.now() + budget;
       let finished = false;
       let timer: NodeJS.Timeout | undefined;
       const active = () => !finished && clock.now() < deadline && sweep();
       const scan = async () => {
-        const stale = await sweepTargets(portPath, active);
+        const stale = await sweepTargets(scopePath, active);
         if (stale === undefined) return active() ? unsafe : ok(undefined);
         for (const root of stale) {
           if (!active()) break;
@@ -312,8 +321,8 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
 
   const owned = new WeakMap<Workspace, { readonly root: string; readonly files: readonly PinnedFile[] }>();
   const checkFiles = async (files: readonly PinnedFile[]): Promise<Result<void, AcpWorkspaceFault<Cause>>> => {
-    for (const { path, content } of files) {
-      const checked = await checkPinnedFile(path, content, profile.contentMismatch);
+    for (const file of files) {
+      const checked = await checkPinnedFile(file, profile.contentMismatch);
       if (!checked.ok) return checked;
     }
     return ok(undefined);
@@ -326,7 +335,7 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
       let created = false;
       let ready = false;
       try {
-        root = join(portPath, randomUUID());
+        root = join(scopePath, randomUUID());
         const checked = controls.createWorkspace(root, bridgeName());
         if (!checked.ok) return checked;
         if (!await privateParents()) return unsafe;

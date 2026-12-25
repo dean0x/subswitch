@@ -2,6 +2,8 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
+import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS } from "./devin-contract.js";
+import { checkDevinConfigSource, DEVIN_CONFIG_KEY, devinConfigSourceRefusal } from "./devin-config-source.js";
 import { isEnoent, readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
 import type { ProxyError } from "./errors.js";
 import type { LogLevel } from "./logger.js";
@@ -549,13 +551,15 @@ const CursorProviderSchema = z.strictObject({
   maxConcurrentRuns: z.number().int().positive().default(4),
 }).prefault({});
 
+export const DEFAULT_ACP_HOLD_MS = 150_000;
+
 const AgyProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
   binaryPath: AbsoluteBinaryPathSchema,
   startTimeoutMs: z.number().int().positive().max(120_000).default(30_000),
   requestTimeoutMs: z.number().int().positive().max(3_600_000).default(600_000),
   streamIdleTimeoutMs: z.number().int().positive().max(900_000).default(300_000),
-  holdTimeoutMs: z.number().int().positive().max(170_000).default(150_000),
+  holdTimeoutMs: z.number().int().positive().max(170_000).default(DEFAULT_ACP_HOLD_MS),
   conversationIdleMs: z.number().int().positive().max(3_600_000).default(900_000),
   maxLiveProcesses: z.number().int().positive().max(16).default(4),
   maxActivePrompts: z.number().int().positive().max(16).default(4),
@@ -564,6 +568,15 @@ const AgyProviderSchema = z.strictObject({
   toolCallWindowMs: z.number().int().positive().max(2_000).default(150),
   maxPromptBytes: z.number().int().positive().max(16 * MIB).default(4 * MIB),
   maxRunOutputTokens: z.number().int().positive().max(128_000).default(32_000),
+});
+
+const DevinProviderSchema = AgyProviderSchema.extend({
+  requestTimeoutMs: AgyProviderSchema.shape.requestTimeoutMs.default(DEVIN_DEFAULT_MESSAGE_MS),
+  holdTimeoutMs: AgyProviderSchema.shape.holdTimeoutMs.default(DEVIN_DEFAULT_HOLD_MS),
+  streamIdleTimeoutMs: z.number().int().positive().max(1_800_000).default(900_000),
+  maxRunOutputTokens: AgyProviderSchema.shape.maxRunOutputTokens.default(128_000),
+  aliases: AliasRecordSchema.default({}),
+  termsNotice: z.string().min(1).max(200).optional(),
 }).prefault({});
 
 const GeminiProviderSchema = z.strictObject({
@@ -607,8 +620,9 @@ const PROVIDER_SCHEMAS = {
   gemini: GeminiProviderSchema.prefault({}),
   cursor: CursorProviderSchema,
   zai: ZaiProviderSchema.prefault({}),
-  agy: AgyProviderSchema,
+  agy: AgyProviderSchema.prefault({}),
   ollama: OllamaProviderSchema,
+  devin: DevinProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -742,6 +756,7 @@ interface ProviderConfigShape {
   readonly zai: ZaiProviderConfig;
   readonly agy: Readonly<FileConfig["providers"]["agy"]> & { readonly optedIn: boolean };
   readonly ollama: OllamaProviderConfig;
+  readonly devin: Readonly<FileConfig["providers"]["devin"]> & { readonly optedIn: boolean };
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -912,7 +927,8 @@ export const PROVIDER_ADMISSION = {
   zai: "opt-in",
   agy: "opt-in",
   ollama: "opt-in",
-} as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
+  devin: "explicit",
+} as const satisfies Record<ProviderId, "auto" | "opt-in" | "explicit" | "removed">;
 
 const PROVIDER_STATES = {
   configured: { kind: "configured", requestable: true },
@@ -928,6 +944,7 @@ export const providerState = (id: ProviderId,
   { optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined },
 ) => {
   if (isRemovedProvider(id)) return PROVIDER_STATES.removed;
+  if (PROVIDER_ADMISSION[id] === "explicit") return enabled === true ? PROVIDER_STATES.configured : PROVIDER_STATES.off;
   if (enabled === false) return PROVIDER_STATES.off;
   if (optedIn) return PROVIDER_STATES.configured;
   return PROVIDER_ADMISSION[id] === "auto" ? PROVIDER_STATES.auto : PROVIDER_STATES.off;
@@ -1033,6 +1050,12 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     ...(agy.binaryPath === undefined ? {} : { binaryPath: agy.binaryPath }),
   }),
   ollama: (config) => ({ displayName: "Ollama", active: directRequestable(config, "ollama"), kind: "local" }),
+  devin: ({ providers: { devin } }) => ({
+    displayName: "Devin CLI",
+    active: providerState("devin", devin).requestable,
+    kind: "acp-cli",
+    ...(devin.binaryPath === undefined ? {} : { binaryPath: devin.binaryPath }),
+  }),
 };
 
 /**
@@ -1064,6 +1087,7 @@ const collectProviderAliases = (
   zai: read("zai"),
   agy: {},
   ollama: {},
+  devin: read("devin"),
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1303,6 +1327,7 @@ const PROVIDER_RESOLVERS: {
   zai: (file, optedIn) => ({ ...file, optedIn, aliases: {} }),
   agy: (file, optedIn) => ({ ...file, optedIn }),
   ollama: (file, optedIn) => ({ ...file, optedIn }),
+  devin: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1343,6 +1368,7 @@ const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<Provid
     zai: PROVIDER_RESOLVERS.zai(file.providers.zai, configuredProviders.has("zai")),
     agy: PROVIDER_RESOLVERS.agy(file.providers.agy, configuredProviders.has("agy")),
     ollama: PROVIDER_RESOLVERS.ollama(file.providers.ollama, configuredProviders.has("ollama")),
+    devin: PROVIDER_RESOLVERS.devin(file.providers.devin, configuredProviders.has("devin")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1364,6 +1390,8 @@ export interface LoadConfigOptions {
   readonly configPath?: string;
   /** Optional text reader. Its UTF-8 byte length must not exceed MAX_CONFIG_BYTES. */
   readonly readFile?: (path: string) => string;
+  /** Pair a custom reader with the same source check, or refuse Devin settings. */
+  readonly checkDevinSource?: typeof checkDevinConfigSource;
   /** Injectable environment variable map. Defaults to `process.env`. Used by tests. */
   readonly env?: Record<string, string | undefined>;
   readonly globalConfigPath?: string | false;
@@ -1480,6 +1508,7 @@ const PROJECT_WHOLE_BLOCK = {
   zai: true,
   agy: true,
   ollama: true,
+  devin: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [
@@ -1579,6 +1608,18 @@ function ollamaConfigAliasError(raw: unknown, path: string): LoadConfigError | u
     }
   }
   return undefined;
+}
+
+function devinSourceError(path: string, project: boolean, options: LoadConfigOptions): LoadConfigError | undefined {
+  const check = options.checkDevinSource ?? (options.readFile === undefined || project ? checkDevinConfigSource : undefined);
+  const failed = () => devinConfigSourceRefusal(path, "Subswitch could not check the config source");
+  try {
+    const result = check?.(path, project);
+    if (result?.ok && !project) return undefined;
+    return { kind: "translate", reason: "schema", message: result === undefined || result.ok ? failed() : result.error };
+  } catch {
+    return { kind: "translate", reason: "schema", message: failed() };
+  }
 }
 
 function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
@@ -1799,27 +1840,36 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     }
   }
 
-  const aliasError = ollamaConfigAliasError(raw, resolvedPath);
-  if (aliasError !== undefined) return err(aliasError);
+  if (!isProject && isPlainObject(raw) && hasOwnPath(raw, DEVIN_CONFIG_KEY)) {
+    const sourceError = devinSourceError(resolvedPath, false, options);
+    if (sourceError !== undefined) return err(sourceError);
+  }
 
-  if (isProject && isPlainObject(raw)) {
-    const project = raw;
-    const matched = PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
-    // Name only the outermost refused key: a whole-block key covers its own sub-keys.
-    const forbidden = matched.filter(path => !matched.some(outer => path.startsWith(`${outer}.`)));
-    if (forbidden.length > 0) {
-      return err({
-        kind: "translate",
-        reason: "schema",
-        message: `${forbidden.join(", ")} not allowed in project configuration at ${resolvedPath}. ` +
-          `Put these keys in the user configuration at ${globalPath ?? userConfigPath(env, options.homeDir)} ` +
-          `or select a file with SUBSWITCH_CONFIG.`,
-      });
-    }
-    if (!validProjectCodexIngress(project)) return err({
-      kind: "translate", reason: "schema", message: `invalid codexIngress block in project configuration at ${resolvedPath}`,
+  const project = isProject && isPlainObject(raw) ? raw : undefined;
+  const matched = project === undefined ? [] : PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
+  // Name only the outermost refused key: a whole-block key covers its own sub-keys.
+  const forbidden = matched.filter(path => !matched.some(outer => path.startsWith(`${outer}.`)));
+  const projectError = `${forbidden.join(", ")} not allowed in project configuration at ${resolvedPath}.`;
+  if (forbidden.includes(DEVIN_CONFIG_KEY)) {
+    const sourceError = devinSourceError(resolvedPath, true, options);
+    if (sourceError !== undefined) return err(forbidden.length === 1 ? sourceError : {
+      ...sourceError, message: `${projectError} ${sourceError.message}`,
     });
   }
+
+  const aliasError = ollamaConfigAliasError(raw, resolvedPath);
+  if (aliasError !== undefined) return err(aliasError);
+  if (forbidden.length > 0) {
+    return err({
+      kind: "translate",
+      reason: "schema",
+      message: `${projectError} Put these keys in the user configuration at ${globalPath ?? userConfigPath(env, options.homeDir)} ` +
+        `or select a file with SUBSWITCH_CONFIG.`,
+    });
+  }
+  if (project !== undefined && !validProjectCodexIngress(project)) return err({
+    kind: "translate", reason: "schema", message: `invalid codexIngress block in project configuration at ${resolvedPath}`,
+  });
 
   const sources: ConfigSource[] = fileFound ? [{ path: resolvedPath, raw }] : [];
   if (isProject && options.allowProjectPort === false && isPlainObject(raw)) {
@@ -1839,6 +1889,10 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       try { global = JSON.parse(globalFile.value); }
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
+      if (hasOwnPath(global, DEVIN_CONFIG_KEY)) {
+        const sourceError = devinSourceError(globalPath, false, options);
+        if (sourceError !== undefined) return err(sourceError);
+      }
       const userAliasError = ollamaConfigAliasError(global, globalPath);
       if (userAliasError !== undefined) return err(userAliasError);
       sources.unshift({ path: globalPath, raw: global });

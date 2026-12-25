@@ -1,4 +1,4 @@
-import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, withCredential, type Config, type LoadConfigResult, type CredentialKindTable, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, type Config, type LoadConfigResult, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -6,24 +6,23 @@ import {
 } from "./model-redirect.js";
 import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
+import { devinRouteReport } from "./devin-models.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { redactCredentials } from "./errors.js";
 import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
-const BANNER_HOST: CredentialKindTable<string> = {
-  "api-key": ({ baseUrl }) => new URL(baseUrl).hostname,
-  "plan-key": ({ baseUrl }) => new URL(baseUrl).hostname,
-  removed: () => "",
-  "oauth-file": ({ baseUrl }) => {
-    try {
-      return new URL(baseUrl).hostname;
-    } catch {
-      return baseUrl;
+const bannerHost = (credential: ProviderRuntimeConfig): string => {
+  switch (credential.kind) {
+    case "api-key": case "plan-key": return new URL(credential.baseUrl).hostname;
+    case "removed": return "";
+    case "oauth-file": {
+      try { return new URL(credential.baseUrl).hostname; }
+      catch { return credential.baseUrl; }
     }
-  },
-  "cli-signin": () => "Cursor CLI",
-  "acp-cli": () => "agy CLI",
-  local: () => "local",
+    case "cli-signin": return "Cursor CLI";
+    case "acp-cli": return credential.displayName.endsWith(" CLI") ? credential.displayName : `${credential.displayName} CLI`;
+    case "local": return "local";
+  }
 };
 
 export const formatProviderBanner = (
@@ -33,7 +32,7 @@ export const formatProviderBanner = (
   if (state === "removed") {
     suffix = "  (removed)";
   } else if (credential.active) {
-    const host = withCredential(credential, BANNER_HOST);
+    const host = bannerHost(credential);
     suffix = host !== "" ? `  → ${host}` : "";
   }
   return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
@@ -57,6 +56,7 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
   let count: number;
   switch (id) {
     case "agy": count = agyRouteReport(state.requestable).modelCount; break;
+    case "devin": count = devinRouteReport(state.requestable).modelCount; break;
     case "cursor": count = state.requestable ? cursorBannerCount(config.providers.cursor.allowPaidModels) : 0; break;
     default: count = routableModelCount(MODEL_REGISTRY, id);
   }
@@ -138,7 +138,9 @@ export const modelProviderRows = (destinations: readonly RoutingDestination[]) =
     const row = { id, displayName, routing };
     if (routing !== "registry") return row;
     if (isRemovedProvider(id)) return { ...row, state: "removed" as const };
-    return id === "agy" ? { ...row, ...agyRouteReport(destination.active) } : row;
+    if (id === "agy") return { ...row, ...agyRouteReport(destination.active) };
+    if (id === "devin") return { ...row, ...devinRouteReport(destination.active) };
+    return row;
   });
 
 export const modelRedirectRows = (config: Config) => {

@@ -80,6 +80,7 @@ Subswitch accepts these folders in `/opt/homebrew` and `/usr/local`, only for th
 | Node, for the `agy` route | `Cellar` |
 | Subswitch itself, for the `agy` route | `lib` |
 | Ollama, when Subswitch starts it | `bin` for the link, and `Cellar` for the program |
+| Devin CLI | `bin` for the link, and `Caskroom/devin-cli` for the programs |
 
 Another admin user of the same Mac can replace these programs. They run with your account.
 If you do not trust each admin user of the Mac, do not use these programs from Homebrew.
@@ -197,7 +198,7 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Kimi, Cursor, Z.ai, `agy` and `ollama:` model names.
+cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:` model names.
 An `ollama:` name keeps the conversation on this computer. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
 Text `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
@@ -282,3 +283,73 @@ from sending files that your account can read.
 The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
 under your home, outside the workspace config. SubSwitch cannot remove either.
 See [Cursor data and local access](README.md#cursor-data-and-local-access).
+
+## Devin CLI sign-in
+
+The route is off by default. **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
+Use the default user config or a user config outside a repository.
+`XDG_CONFIG_HOME` selects the user config folder. `SUBSWITCH_CONFIG` selects a file.
+A project config or a file named `subswitch.config.json` cannot set `providers.devin`.
+No environment variable sets a Devin provider key directly. See [Devin setup and terms](README.md#devin-per-conversation-route).
+
+**Local controls.** The CLI uses a private home and config, a read-only workspace, and its usual data folder for sign-in.
+The relay disables imports from other tools, including Claude Code. The start checks saw no imported hook or MCP server.
+On the ACP command, `--config` selects the private config file and `--sandbox` applies to shell commands.
+The start checks accepted each flag alone and both flags together.
+The CLI adds a numeric `version` key when it rewrites the private config. The relay refuses any other change to the config values.
+The relay checks these values before prompts and tool answers. It also refuses an MCP config with a server.
+
+The private config tells Devin to block its built-in tools before they start.
+In two live runs, the block hook ran in the test of `skill`, and no tool reported a start. The record does not name the tool.
+No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
+The relay sends no prompt until Devin shows that it ran the start hook of this config.
+This proof does not show that Devin blocks each built-in tool.
+The config sets `fail_closed` for the block hook. CLI 3000.18.2 kept this key in one live run. No live run tested a block hook that can not run.
+The config permits only `mcp_list_servers` and `mcp_list_tools` without a permission request.
+The relay accepts only empty input for the server list. If it has input, the relay ignores the call and the chat continues.
+The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
+If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
+A finished call report with no server name does not stop the turn. The session has no other MCP server.
+If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
+Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
+For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.
+If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.
+It does the same for a permission request with a file change, a file place or a tool kind. In live runs, Devin sent only the ID.
+A call through the bridge always needs the permissions of Claude Code, also after such a report.
+A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
+If Devin then calls the tool again, the action can occur twice.
+The limit of 256 tool calls for one message includes the refused calls.
+A call ID that Devin repeats counts one time.
+The relay sees only what Devin reports. The blocks in the private config are the control that keeps a tool of Devin from a start.
+
+The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.
+The relay requires `accept-edits` before the first prompt. A chat stops if its session mode changes.
+
+The watch can see a call after it runs. A stop does not prove that the tool did not run.
+Seven runs of the live check sent 40 real prompts in total, the last on 2026-12-24.
+Runs 6 and 7 used the full check (step 2). They did not pass.
+In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
+The check of one slow tool call passed in run 7.
+No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
+Six more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.
+The other five, on 2026-12-25, completed the same task with 32 to 39 tool calls, in about 6 minutes each.
+In these five runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.
+In three of them, Devin refused 15 to 33 calls, most of them from replies with two calls. The first text to Devin now asks for one call in each reply.
+Only the last two runs used this text, and Devin refused no call in them.
+No built-in tool reported a start. The check found no change to a test file.
+Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
+A new Devin CLI version can change a control before Subswitch tests it.
+Another admin user of the same Mac can replace the Devin CLI from Homebrew.
+
+**Local files.** Devin puts its session store at `sessions/cli/` in the private folder.
+The private chat folder is `<stateDir>/devin/<port>/<uuid>`.
+The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [record fields](README.md#devin-usage-records).
+See the [state folder location](README.md#cursor-data-and-local-access).
+The CLI downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
+See [start time and download size](README.md#devin-models-and-message-limits).
+
+On a normal end, the relay removes the private folder after the process group stops.
+Files outside the private folder can stay on disk. The real Devin data folder was not checked for new files.
+After a crash, the folder with the conversation text can stay until the first Devin message on the same port.
+The relay removes a stale folder only after it confirms the process group is gone.
+A folder with no started process can stay until you remove it.

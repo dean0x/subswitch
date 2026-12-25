@@ -86,7 +86,7 @@ const fakeProcess = (ctx: Parameters<AgyConversationDeps["start"]>[0], checkCont
     const turn = ctx.currentTurn();
     assert.ok(turn);
     const held = turn.hold(post);
-    return { held, answers, lose: () => { open = false; turn.lost(post); }, close: () => { open = false; }, post };
+    return { held, answers, lose: () => { open = false; turn.lost(post, false); }, close: () => { open = false; }, post };
   };
   const updateText = (text: string) => ctx.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
   const end = (reason: "end_turn" | "cancelled" = "end_turn", usage?: Record<string, unknown>) =>

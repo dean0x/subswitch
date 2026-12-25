@@ -1,22 +1,24 @@
 import type { Stats } from "node:fs";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
-import { isTrustedBinaryFile, resolveTrustedExecutable, type BinaryTrustError, type BinaryTrustFs } from "./binary-trust.js";
+import {
+  isTrustedBinaryFile, resolveTrustedExecutable, type BinaryTrustError, type BinaryTrustFs, type ExecutableTrustOptions,
+} from "./binary-trust.js";
 import { err, ok, type Result } from "./result.js";
 
 const MAX_PATH_ENTRIES = 1024;
 
-type CheckLayout = (binary: string, directory: string, fs: BinaryTrustFs, uid: number) => boolean;
+type CheckLayout = (binary: string, directory: string, fs: BinaryTrustFs, uid: number, candidate: string) => boolean;
 
 export const resolveCliBinary = (
   binaryPath: string | undefined, path: string | undefined, fs: BinaryTrustFs, names: readonly [string] | readonly [string, string],
-  checkLayout?: CheckLayout,
+  checkLayout?: CheckLayout, options?: ExecutableTrustOptions,
 ): Result<string, BinaryTrustError> => {
   const check = (candidate: string): Result<string, BinaryTrustError> => {
-    const trusted = resolveTrustedExecutable(candidate, fs);
+    const trusted = resolveTrustedExecutable(candidate, fs, options);
     if (!trusted.ok || checkLayout === undefined) return trusted;
     try {
       const real = trusted.value;
-      return fs.uid !== undefined && checkLayout(real, dirname(real), fs, fs.uid) ? trusted : err("untrusted_path");
+      return fs.uid !== undefined && checkLayout(real, dirname(real), fs, fs.uid, candidate) ? trusted : err("untrusted_path");
     } catch {
       return err("untrusted_path");
     }
@@ -32,6 +34,20 @@ export const resolveCliBinary = (
     }
   }
   return err(failure);
+};
+
+// The grammar captures the release string, then its major, minor and patch parts.
+export const supportedCliVersion = (output: Buffer, grammar: RegExp, minimum: readonly [number, number, number]):
+Result<string, "version_unsupported"> => {
+  const match = grammar.exec(output.toString("utf8"));
+  const version = match?.[1];
+  if (version === undefined || match?.[0].length !== output.length) return err("version_unsupported");
+  for (const [index, floor] of minimum.entries()) {
+    const part = Number(match[index + 2]);
+    if (part > floor) return ok(version);
+    if (part < floor) return err("version_unsupported");
+  }
+  return ok(version);
 };
 
 export type CliBinaryStat = Pick<Stats, "isFile" | "uid" | "mode" | "dev" | "ino" | "ctimeMs" | "mtimeMs" | "size">;
