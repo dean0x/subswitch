@@ -20,7 +20,7 @@ import { err, ok, type Result } from "../../src/result.js";
 import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
 import { buildDeps, createProxyServer, listenServer, liveApiKeyReaderDeps } from "../../src/server.js";
 import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
-import { TOGETHER_MODELS, type TogetherModel } from "../../src/together-models.js";
+import { OFFERED_TOGETHER_MODELS, type TogetherModel } from "../../src/together-models.js";
 import { CredentialUnavailable, probeHeaders } from "./credentials.js";
 import { isolatedNativeEnv, nativeProcess } from "./native-process.js";
 import { object } from "./probe.js";
@@ -44,10 +44,10 @@ const IMAGE_TOKENS = 4_096;
 const PHASES: Readonly<Record<Part, PhaseBound>> = {
   1: { requests: 4, maxTokens: 4_096, bodyBytes: 128 * KIB, worstInputTokens: 128 * KIB + PART1_MARGIN_BYTES, nonTextParts: 0 },
   2: { requests: 8, maxTokens: 2_048, bodyBytes: 16 * KIB, worstInputTokens: 16 * KIB, nonTextParts: 0 },
-  3: { requests: 6, maxTokens: 16, bodyBytes: 8 * KIB, worstInputTokens: 8 * KIB + IMAGE_TOKENS, nonTextParts: 1 },
+  3: { requests: 4, maxTokens: 16, bodyBytes: 8 * KIB, worstInputTokens: 8 * KIB + IMAGE_TOKENS, nonTextParts: 1 },
 };
 /** The worst case uses the highest price of these rows, so the relay forwards no other model. */
-const CATALOG_IDS: ReadonlySet<string> = new Set(TOGETHER_MODELS.map((model) => model.id));
+const CATALOG_IDS: ReadonlySet<string> = new Set(OFFERED_TOGETHER_MODELS.map((model) => model.id));
 const PARTS: readonly Part[] = [1, 2, 3];
 const PAID_REQUESTS = PARTS.reduce((sum, part) => sum + PHASES[part].requests, 0);
 const BOUNDS = {
@@ -61,7 +61,7 @@ const ACK_PATTERN = /^\d+(\.\d{1,2})?$/;
 
 /** Worst-case spend in USD: every paid request at its bounds, at the highest row price. */
 export const worstCaseUsd = (live: ReadonlyMap<string, Price> = new Map()): number => {
-  const rows = TOGETHER_MODELS.map((model) => ({
+  const rows = OFFERED_TOGETHER_MODELS.map((model) => ({
     in: Math.max(model.priceInPerMTokens, live.get(model.id)?.in ?? 0),
     out: Math.max(model.priceOutPerMTokens, live.get(model.id)?.out ?? 0),
   }));
@@ -465,7 +465,7 @@ const readLivePrices = async (relayUrl: string, key: string): Promise<Result<Map
   const parsed = text === undefined || response.status !== 200 ? undefined : jsonParse(text);
   const list = Array.isArray(parsed) ? parsed : object(parsed)?.["data"];
   if (!Array.isArray(list)) return err("model_list_unavailable");
-  const ids = new Set(TOGETHER_MODELS.map((model) => model.id));
+  const ids = new Set(OFFERED_TOGETHER_MODELS.map((model) => model.id));
   const prices = new Map<string, Price>();
   for (const entry of list) {
     const row = object(entry), pricing = object(row?.["pricing"]), id = row?.["id"];
@@ -532,9 +532,9 @@ const post = async (url: string, body: object, cancelAfterFirstChunk = false): P
   }
 };
 
-const KIMI = "moonshotai/Kimi-K3.1-Pro", GLM = "zai-org/GLM-5.3", DEEPSEEK = "deepseek-ai/DeepSeek-V4-Pro-0813";
+const KIMI = "moonshotai/Kimi-K3.1-Pro", GLM = "zai-org/GLM-5.3", DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 /** The rows of the paid parts, in catalog order: Part 3 sends to each catalog row, Parts 1 and 2 to the named rows. */
-const PLANNED_IDS: readonly string[] = [...new Set([...TOGETHER_MODELS.map((model) => model.id), KIMI, GLM, DEEPSEEK])];
+const PLANNED_IDS: readonly string[] = [...new Set([...OFFERED_TOGETHER_MODELS.map((model) => model.id), KIMI, GLM, DEEPSEEK])];
 /** The planned rows with no live price. A catalog price is not confirmed, so it cannot stand in for one. */
 const missingLivePrices = (live: ReadonlyMap<string, Price>): readonly string[] => PLANNED_IDS.filter((id) => !live.has(id));
 const PART1_AGENT = "together_probe";
@@ -648,7 +648,7 @@ const sendImage = async (relayUrl: string, proxyUrl: string, key: string, model:
 /** Part 3: one image request per row. */
 const runPart3 = async (relay: CountingRelay, proxyUrl: string, key: string) => {
   const rows: object[] = [];
-  for (const model of TOGETHER_MODELS) {
+  for (const model of OFFERED_TOGETHER_MODELS) {
     const before = relay.records.length;
     // A failed row keeps the other rows. It records a fixed code, never an error text.
     const clientError = await sendImage(relay.url, proxyUrl, key, model).then(() => null, () => "request_failed");
@@ -691,7 +691,7 @@ const runLiveParts = async (relay: CountingRelay, key: string, live: ReadonlyMap
     return {
       schemaVersion: 1, success: passed && refusals === 0 && !usageOverBound, refusals,
       plan: { ...plan, worstCaseUsdCatalog: worstCaseUsd() },
-      prices: TOGETHER_MODELS.map((model) => ({ id: model.id,
+      prices: OFFERED_TOGETHER_MODELS.map((model) => ({ id: model.id,
         catalog: { in: model.priceInPerMTokens, out: model.priceOutPerMTokens }, live: live.get(model.id) ?? null })),
       part1: { ...part1, passed, relay: part1Relay }, part2, part3, events: [...events].sort(),
     };

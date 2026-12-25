@@ -138,9 +138,9 @@ It does not change Codex agent files.
 The Together AI route is the only paid API-key destination. Together bills each request per
 token to the user's own API key. Direct requests need a `providers.together` block, even when the key is available.
 A Together model name can use the `together:<model-id>` form. It can also be one of the
-six registered ids: `Qwen/Qwen3.8-Flash`, `deepseek-ai/DeepSeek-V4-Pro-0813`,
+four registered ids that SubSwitch offers:
 `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
-`moonshotai/Kimi-K3.1-Pro`. The README lists the five family names. A registered id
+`moonshotai/Kimi-K3.1-Pro`. The README lists the family names and two older ids that Together stops. A registered id
 or family name uses the user's Together balance, the same as `together:<id>`.
 A [model redirect](README.md#model-redirect) to Together can also use the key and requires `metered: true`.
 No other destination or fallback uses the key.

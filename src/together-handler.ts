@@ -10,7 +10,7 @@ import type { ProviderAuth } from "./provider-auth.js";
 import { providerEvents } from "./provider-events.js";
 import type { ProviderHandler } from "./provider-handler.js";
 import { respondJson, respondProxyError } from "./provider-transport.js";
-import { TOGETHER_MODELS } from "./together-models.js";
+import { TOGETHER_MODELS, togetherRemovalText } from "./together-models.js";
 import { translateTogetherRequest } from "./together-request.js";
 import { createTogetherSseTranslator, mapTogetherErrorJson } from "./together-response.js";
 import { runTranslatedLeg } from "./translated-leg.js";
@@ -22,6 +22,7 @@ interface TogetherHandlerDeps {
   readonly getReasoning: (key: string) => string | undefined;
   readonly putReasoning: (key: string, text: string) => void;
   readonly fetchImpl?: typeof fetch;
+  readonly now?: () => number;
 }
 
 const parseError = (detail: string): string | undefined => {
@@ -46,7 +47,7 @@ const renderUpstreamError = (status: number, detail: string, headers: Headers) =
 };
 
 export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandler => {
-  const { provider, logger, auth, getReasoning, putReasoning, fetchImpl = fetch } = deps;
+  const { provider, logger, auth, getReasoning, putReasoning, fetchImpl = fetch, now = Date.now } = deps;
   const events = providerEvents("together");
   const url = `${provider.baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const capabilities = new Map(TOGETHER_MODELS.map((model) => [model.id, model]));
@@ -58,10 +59,15 @@ export const createTogetherHandler = (deps: TogetherHandlerDeps): ProviderHandle
         respondProxyError(res, parsed.error);
         return;
       }
+      const capability = capabilities.get(canonicalModel);
+      const removal = togetherRemovalText(capability, now());
+      if (removal !== undefined) {
+        respondProxyError(res, { kind: "translate", message: removal });
+        return;
+      }
       const request = { ...parsed.value, model: canonicalModel };
       const model = options?.logLabel ?? parsed.value.model;
       const conversationKey = deriveConversationKey(request);
-      const capability = capabilities.get(canonicalModel);
       const translated = translateTogetherRequest(request, {
         model: canonicalModel, outputCap: provider.outputCap, getReasoning,
         ...(conversationKey === undefined ? {} : { conversationKey }),

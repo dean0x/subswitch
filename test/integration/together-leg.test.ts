@@ -10,7 +10,6 @@ import type { LogFields } from "../../src/logger.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 import { ReasoningCache } from "../../src/reasoning-cache.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
-import { TOGETHER_MODELS } from "../../src/together-models.js";
 import { lateToolNames, repeatedToolIds } from "../fixtures/together/streams.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
@@ -108,6 +107,19 @@ it("returns a marked local 400 for malformed Together names without an upstream 
   }
   assert.equal(together.requests.length, 0);
   assert.equal(fallback.requests.length, 0);
+});
+
+it("answers each name of a removed Together model with one line that names the working models", async (t) => {
+  const { post, together, fallback } = await fixture(t, sseHandler(lateToolNames), null);
+  const id = "deepseek-ai/DeepSeek-V4-Pro-0813";
+  for (const model of ["deepseek-v4-pro", "together:deepseek-v4-pro", id, `together:${id}`]) {
+    const response = await post({ ...REQUEST, model });
+    assert.equal(response.status, 400, model);
+    assert.equal(response.headers.get("x-subswitch-synthesized"), "1");
+    assert.deepEqual(await response.json(), { type: "error", error: { type: "invalid_request_error",
+      message: "Together removed DeepSeek V4 Pro on 2026-12-09. Use one of these model names: deepseek-v4.1-flash, glm-5.3, glm-5.3-flash, together:moonshotai/Kimi-K3.1-Pro." } });
+  }
+  assert.equal(together.requests.length + fallback.requests.length, 0);
 });
 
 it("rejects a long Together name from the routing window without an upstream call", async (t) => {
@@ -408,7 +420,7 @@ for (const [label, key, platform, configured, keySource] of [
     const text = await (await fetch(`${proxy.url}/__subswitch/health`)).text();
     assert.ok(!text.includes(KEY));
     assert.deepEqual(JSON.parse(text).providers.find((row: { id: string }) => row.id === "together"),
-      { id: "together", configured, keySource, modelCount: TOGETHER_MODELS.length });
+      { id: "together", configured, keySource, modelCount: 4 });
     assert.equal(together.requests.length + exec.mock.callCount(), 0);
   });
 }

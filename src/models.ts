@@ -281,9 +281,10 @@ export const MODEL_REGISTRY: readonly ModelEntry[] = [
   { id: "gpt-5.6-luna", provider: "codex", family: "luna", gen: [5, 6] },
   // Retired from ChatGPT/Codex on 2026-10-14.
   { id: "gpt-5.5", provider: "codex", gen: [5, 5], retired: true },
-  ...TOGETHER_MODELS.map(({ id, family }): ModelEntry => ({
+  ...TOGETHER_MODELS.map(({ id, family, removedOn }): ModelEntry => ({
     id, gen: [1], provider: "together",
     ...(family !== undefined ? { family } : {}),
+    ...(removedOn !== undefined ? { retired: true } : {}),
   })),
   ...KIMI_MODELS.map(({ id, family, gen, reasoningEfforts, retired }): ModelEntry => ({
     id, gen: gen ?? [], provider: "kimi", reasoningEfforts,
@@ -679,6 +680,16 @@ export const buildRoutingTable = (
         byQualified.set(qualified, toResolvedModel(entry));
       }
     }
+  }
+
+  // A removed Together model keeps its short name. The Together handler then names the models that work.
+  // Without this step the name goes to Anthropic, and a redirect rule with the name refuses the config.
+  for (const entry of registry) {
+    if (entry.provider !== "together" || entry.retired !== true || entry.family === undefined) continue;
+    const model = toResolvedModel(entry);
+    if (!byFamily.has(entry.family)) byFamily.set(entry.family, { kind: "unique", model });
+    const qualified = `together:${entry.family}`;
+    if (!byQualified.has(qualified)) byQualified.set(qualified, model);
   }
 
   // --- 5. byAlias: effective alias declarations (prototype-pollution guarded) ---

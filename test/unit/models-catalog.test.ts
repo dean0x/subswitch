@@ -156,7 +156,7 @@ it("TP-52 exposes bare Cursor pool families", async () => {
   ]);
 });
 
-it("TP-54 lists all six Together models with unknown billing and no verification field", async () => {
+it("TP-54 lists all six Together models, two of them retired, with unknown billing and no verification field", async () => {
   const { families } = await catalog();
   const together = families.filter(entry => entry.provider === "together");
   assert.deepEqual(together.map(({ resolvedId, routedName, modelLine }) => [resolvedId, routedName, modelLine]), [
@@ -168,6 +168,9 @@ it("TP-54 lists all six Together models with unknown billing and no verification
     ["moonshotai/Kimi-K3.1-Pro", "together:moonshotai/Kimi-K3.1-Pro", "moonshotai/Kimi-K3.1-Pro"],
   ]);
   assert.ok(together.every(entry => entry.billing === "unknown" && !Object.hasOwn(entry, "verified")));
+  assert.deepEqual(together.filter(entry => entry.retired).map(({ resolvedId, routable, picker }) => [resolvedId, routable, picker]), [
+    ["Qwen/Qwen3.8-Flash", false, false], ["deepseek-ai/DeepSeek-V4-Pro-0813", false, false],
+  ]);
 });
 
 it("#169 reports Cursor billing from the verified record that selects picker rows", async () => {

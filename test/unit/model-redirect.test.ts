@@ -343,6 +343,13 @@ describe("buildRedirectTable", () => {
     });
   });
 
+  it("keeps the config valid when a rule names a removed Together model", () => {
+    for (const [family, id] of [["deepseek-v4-pro", "deepseek-ai/DeepSeek-V4-Pro-0813"], ["qwen3.8-flash", "Qwen/Qwen3.8-Flash"]] as const) {
+      const table = tableFor({ [source]: { target: `together:${family}`, metered: true } });
+      assert.partialDeepStrictEqual(table.match(source), { kind: "on", provider: "together", id });
+    }
+  });
+
   it("requires metered opt-in for a Codex profile with an API key", () => {
     const profile: ProviderRuntimeConfig = {
       displayName: "Codex", active: true, kind: "api-key", baseUrl: "https://codex.invalid",
