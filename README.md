@@ -1564,6 +1564,8 @@ If an `acp` record has no `countScope` field, do not add its counts to the count
 Rotation keeps eight files of up to 2 MiB each, or 16 MiB per port. Read the files before rotation removes them.
 A prompt can lose its record if the relay cannot put the record in the queue before the shutdown deadline.
 
+<a id="cursor-cli"></a>
+
 ## Cursor (Grok Build SDK)
 
 This route lets Claude Code use Grok and Composer models through your own Cursor plan.
@@ -1636,8 +1638,8 @@ For the service, use the stored sign-in in the default folder.
 
 **To end the sign-in.** There is no logout command.
 
-1. Delete the file `~/.cache/subswitch/cursor-sdk/home/.cursor/sdk/auth.json`.
-   If you set `XDG_CACHE_HOME`, the file is under `subswitch` in that folder.
+1. In the folder `~/.cache/subswitch/cursor-sdk/home`, delete the file `.cursor/sdk/auth.json`.
+   If you set `XDG_CACHE_HOME`, use the folder `subswitch/cursor-sdk/home` in it.
 2. Revoke the key in the list of API keys in your Cursor dashboard. Without this step, the key stays valid until its end date.
 
 After step 1, a tool call that waits can still get its result. Each new message gets HTTP 401.
