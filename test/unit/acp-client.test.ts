@@ -206,6 +206,17 @@ it("bounds the number of known call identities", async (t) => {
   assert.equal(f.stopped(), true);
 });
 
+it("bounds the number of known call identities in permission requests", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  for (let i = 0; i < 4_096; i++) f.permission(`ask-${i}`, [allowOnce, rejectOnce], named, `call-${i}`);
+  assert.equal(f.stopped(), false);
+  f.permission("ask-over", [allowOnce, rejectOnce], named, "overflow");
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.deepEqual([f.sources, f.replies("ask-over")], [["identity_limit"], []]);
+});
+
 it("refuses an ID-only request for another session even after a report", async (t) => {
   const f = fixture(t);
   assert.ok((await f.open()).ok);

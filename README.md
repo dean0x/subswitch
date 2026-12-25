@@ -1462,7 +1462,7 @@ The relay uses a shorter limit so it can report the cause. A larger value does n
 One message can run for at most 30 minutes and at most 256 tool calls. Then the Devin conversation ends.
 These two times are defaults. The hold timer applies to each pending call. The relay does not sum waits across successive tool results.
 The server list (`mcp_list_servers`) and the tool list (`mcp_list_tools`) do not count toward the message's tool call limit.
-The server list must have empty input.
+The server list must have empty input. If it has input, the relay ignores the call and the chat continues.
 By default, 15 minutes without a Devin update ends an active turn. This timer pauses while Claude Code runs tools.
 The route refuses images, documents, stop sequences and forced tool choices.
 A picture or document gives HTTP 400, also in a tool result or an earlier message of the same chat. Nothing goes to Devin.
@@ -1481,14 +1481,17 @@ The start checks took about 1.0 to 1.2 s to open a session, with [about 6 MB of 
 Claude Code runs its own tools with its own permissions. The bridge can return results to the same Devin prompt.
 The first text to Devin names the client tools, tells how to call them, and says that its own tools are off.
 If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
+A finished call report with no server name does not stop the turn. The session has no other MCP server.
 If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
+Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
 For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.
 If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.
-Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
 A call through the bridge always needs the permissions of Claude Code, also after such a report.
 A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
 If Devin then calls the tool again, the action can occur twice.
 The limit of 256 tool calls for one message includes the refused calls.
+A call ID that Devin repeats counts one time.
+If a turn has no text and lost its only calls, Claude Code gets an error: “Devin ended the turn with no text and no valid tool call. Send a new message.”
 A chat stops if its session mode changes. See the [controls and their limits](SECURITY.md#devin-cli-sign-in).
 Tests with a simulated CLI do not prove that the real CLI refuses a tool.
 
@@ -2456,6 +2459,7 @@ unchanged.
 
 If the relay stops an `agy` or Devin chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
 If the relay ignores or refuses one message of Devin and the chat continues, the event `devin_report_skipped` gives the reason in `skipSource`.
+The relay writes at most 256 of these events for each Devin process.
 Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
 
 Color behavior is controlled by three environment variables (all standard):

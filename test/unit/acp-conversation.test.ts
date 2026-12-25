@@ -163,6 +163,7 @@ const tolerantPolicy = {
   bridgeTool: (call) => call !== undefined && isClient(call) ? waitsForInput.bridgeTool(call) : undefined,
   partialCalls: { ...waitsForInput.partialCalls, awaitsInput: (call) => isClient(call) && waitsForInput.partialCalls.awaitsInput(call) },
   classifyReport: (update, parts) => isClient(parts) ? "client" : update.status === "failed" ? "refused" : "agent",
+  namesOwnTool: (parts) => parts.name != null && !isClient(parts),
 } satisfies Partial<typeof profile>;
 const failedReport = (p: Peer, id: string, name?: string) => p.update(id, name, "failed", "tool_call_update");
 const answerHeld = async (h: ReturnType<typeof rig>, history: readonly object[], id: string) => {
@@ -207,18 +208,75 @@ for (const name of [tool.name, "exec", undefined]) {
   });
 }
 
-for (const [label, act, skips] of [
-  ["a repeated failed update", p => failedReport(p, "refused", "exec"), ["call_refused"]],
-  ["a client tool", p => reportCall(p, "refused"), ["call_form"]],
-] as readonly (readonly [string, (p: Peer) => void, readonly string[]])[]) {
-  it(`gives no permission for a refused call ID that comes back with ${label}`, async () => {
+for (const [first, label, act, skips] of [
+  ["exec", "a repeated failed update", p => failedReport(p, "refused", "exec"), ["call_refused"]],
+  ["exec", "a failed update with no name", p => failedReport(p, "refused"), ["call_refused"]],
+  [tool.name, "a client tool", p => reportCall(p, "refused"), ["call_form"]],
+] as readonly (readonly [string, string, (p: Peer) => void, readonly string[]])[]) {
+  it(`gives no permission for a refused call ID of ${first} that comes back with ${label}`, async () => {
     const h = rig(tolerantPolicy);
     const { history, peer: p } = await begin(h);
-    failedReport(p, "refused", "exec");
+    failedReport(p, "refused", first);
     const next = await nextTurn(h, history, p);
     act(p);
     assert.equal(p.context.admitPermission(tool.name, "refused"), false);
     assert.deepEqual([next.errors, h.skips], [[], ["call_refused", ...skips]]);
+  });
+}
+
+it("stops if the ID of a refused own tool comes back with a client tool", async () => {
+  const h = rig(tolerantPolicy);
+  const { history, peer: p } = await begin(h);
+  failedReport(p, "refused", "exec");
+  const next = await nextTurn(h, history, p);
+  reportCall(p, "refused");
+  assert.deepEqual([next.errors, h.sources], [[["builtin_tool_blocked", undefined]], ["call_form"]]);
+});
+
+for (const [label, act] of [
+  ["a refusal", p => failedReport(p, "one")],
+  ["its input", p => p.context.onUpdate({ sessionUpdate: "tool_call_update", toolCallId: "one", rawInput: {} })],
+] as readonly (readonly [string, (p: Peer) => void])[]) {
+  it(`counts a call that waits for its input one time, also after ${label}`, async () => {
+    const h = rig({ ...tolerantPolicy, maxTurnCalls: 1 });
+    const { reply, peer: p } = await begin(h);
+    p.update("one", tool.name);
+    act(p);
+    assert.deepEqual(reply.errors, []);
+    failedReport(p, "two");
+    assert.deepEqual(reply.errors, [["too_many_tool_calls", undefined]]);
+  });
+}
+
+it("keeps the name of a call after a refused permission with only its ID", async () => {
+  const h = rig(tolerantPolicy);
+  const { reply, peer: p } = await begin(h);
+  p.update("one", tool.name);
+  p.context.onPermissionRejected("one");
+  p.update("one", undefined, "in_progress", "tool_call_update");
+  assert.deepEqual([reply.errors, h.skips], [[], ["permission_refused", "call_form"]]);
+});
+
+for (const error of ["late_tool_call", "tool_results_mismatch"] as const) {
+  it(`stops a strict provider and not a tolerant one if the bridge refuses a call with ${error}`, async () => {
+    for (const [policy, reports, skips] of [[{}, [error], []], [tolerantPolicy, [], ["call_late"]]] as const) {
+      const h = rig(policy);
+      const { peer: p } = await begin(h);
+      p.context.currentTurn()?.fail(error);
+      assert.deepEqual([h.reports, h.skips], [reports, skips]);
+    }
+  });
+}
+
+for (const [source, error, act] of [
+  ["text_form", "acp_protocol", p => p.context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "image" } })],
+  ["permission_refused", "builtin_tool_blocked", p => p.context.onPermissionRejected("call")],
+] as readonly (readonly [string, string, (p: Peer) => void])[]) {
+  it(`stops a strict provider and records ${source}`, async () => {
+    const h = rig();
+    const { reply, peer: p } = await begin(h);
+    act(p);
+    assert.deepEqual([reply.errors, h.sources, h.skips], [[[error, undefined]], [source], []]);
   });
 }
 

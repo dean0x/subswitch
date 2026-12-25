@@ -251,10 +251,11 @@ for (const [order, unnamed, form, call] of devinFakeOrders.flatMap(order => [["w
 /** The relay ended the turn, because a tool of Devin itself ran or can run. */
 const stops = (f: ReturnType<typeof manager>): void =>
   assert.deepEqual([f.failures, f.uses, f.stopped()], [["builtin_tool_blocked"], [], 1]);
-/** The relay ignored or refused the call. The next client call still works. */
+/** The relay ignored or refused the call. The next client call still gets its permission. */
 const goesOn = (f: ReturnType<typeof manager>): void => {
   assert.deepEqual([f.failures, f.uses, f.stopped()], [[], [], 0]);
   assert.notEqual(f.skips.length, 0);
+  assert.equal(f.contexts[0]?.admitPermission("Read", `next-${f.skips.length}`), true);
 };
 const holdRead = (f: ReturnType<typeof manager>, session: object, requestId: number) => {
   let open = true;
@@ -698,7 +699,11 @@ for (const [name, rawInput, differentInput] of acceptedCalls) {
         if (outcome === "stops on") { stops(f); return; }
         if (outcome === "ignores") goesOn(f); else assert.deepEqual([f.failures, f.skips], [[], []]);
         // An update does not replace the accepted parts.
-        client.send(update("tool_call_update", named(name, { status: "completed" })), update("tool_call_update", named(other)));
+        const before = f.skips.length;
+        client.send(update("tool_call_update", named(name, { status: "completed" })));
+        assert.equal(f.skips.length, before);
+        client.send(update("tool_call_update", named(other)));
+        assert.ok(f.skips.length > before);
         goesOn(f);
       });
     }
@@ -989,6 +994,15 @@ for (const call of [[ownCall], null, "exec"]) {
   });
 }
 
+it("refuses an ID-only permission for a client call after an own tool failed with its ID, and stops", async t => {
+  const { f, client } = await opened(t);
+  client.send(report({ ...directCall, toolCallId: "call" }), report(named("exec", { status: "failed" })));
+  goesOn(f);
+  client.permission({ toolCallId: "call" });
+  assert.deepEqual(client.answer(), selected("no"));
+  stops(f);
+});
+
 const clientName = (fields: object): boolean => {
   const name = object(object(fields)?._meta)?.[nameKey];
   return object(fields)?.name === undefined && (name === "mcp_call_tool" || String(name).startsWith(`mcp__${bridgeName}__`));
@@ -999,7 +1013,8 @@ it("stops on a list that is nested too deep for a check, and does not throw", as
   assert.ok((await f.open()).ok);
   const running = f.prompt("sample");
   const depth = 20_000;
-  f.raw(`{"jsonrpc":"2.0","method":"session/update","params":${"[".repeat(depth)}${"]".repeat(depth)}}\n`);
+  // Some Node versions throw in this check. The others find the text.
+  f.raw(`{"jsonrpc":"2.0","method":"session/update","params":${"[".repeat(depth)}"tool_call"${"]".repeat(depth)}}\n`);
   assert.equal((await running).ok, false);
   assert.equal(f.stops(), 1);
 });

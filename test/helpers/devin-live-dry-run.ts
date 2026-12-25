@@ -118,6 +118,10 @@ export async function dryDevinTurn(optsIn: {
       return noTools();
     }
     if (scenario === "failed-read") return fail();
+    if (scenario === "refused-read") {
+      report("tool_call_update", { toolCallId: "read", name: "read", status: "failed", content: [] });
+      return noTools();
+    }
     if (scenario === "no-builtins") return noTools();
     if (scenario === "other-tool") return attempt("exec");
     if (scenario === "other-ran" || scenario === "unknown-ran" || scenario === "other-completed" || scenario === "unknown-completed") {

@@ -291,11 +291,19 @@ for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", poli
       "If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.",
       "A call through the bridge always needs the permissions of Claude Code, also after such a report.",
       "So Devin can report a call as failed and Claude Code can still run it.", "If Devin then calls the tool again, the action can occur twice.",
-      "The limit of 256 tool calls for one message includes the refused calls."]) {
+      "This applies to each tool name. Examples are a client tool that the request does not offer,",
+      "A finished call report with no server name does not stop the turn. The session has no other MCP server.",
+      "The limit of 256 tool calls for one message includes the refused calls. A call ID that Devin repeats counts one time."]) {
       assert.ok(text.includes(claim), `${doc}: missing ${claim}`);
     }
   });
 }
+
+it("states what occurs if the Devin server list has input", () => {
+  const claim = "If it has input, the relay ignores the call and the chat continues.";
+  assertClaims("### Devin models and message limits", [claim]);
+  assert.ok(policy.includes(claim));
+});
 
 it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {
   for (const claim of [

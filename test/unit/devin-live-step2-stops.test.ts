@@ -58,6 +58,13 @@ describe("step 2 starts, stops and accepted reports", { concurrency: 4 }, () => 
     if (scenario === "parallel-stop") assert.deepEqual(report.parallelBatches, [[1, 1]]);
   });
 
+  it("passes a canary if Devin refused its attempt and the chat went on", async t => {
+    const { args, io, out } = await setup(t);
+    assert.equal(await runDevinGate(args, io, "refused-read"), 0);
+    const report = JSON.parse(out.at(-1) ?? "{}");
+    assert.deepEqual([report.checks.read, report.notPassed, report.success], ["pass", [], true]);
+  });
+
   it("does not pass a canary if the relay did not stop its attempt", async t => {
     const { args, io, out } = await setup(t);
     assert.equal(await runDevinGate(args, io, "not-stopped"), 1);

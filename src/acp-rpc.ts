@@ -58,7 +58,7 @@ export const isToolReportLike = (kind: unknown): boolean => typeof kind === "str
 
 /** A report in an unknown form can hide a tool of the agent. */
 export const hidesReport = (frame: unknown): boolean => {
-  // A frame that is nested too deep throws. The relay can not check it, so it counts as a report.
+  // Some Node versions throw on a frame that is nested too deep. The relay can not check it, so it counts as a report.
   try { return JSON.stringify(frame)?.includes('"tool_call') === true; } catch { return true; }
 };
 

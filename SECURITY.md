@@ -305,17 +305,19 @@ The relay sends no prompt until Devin shows that it ran the start hook of this c
 This proof does not show that Devin blocks each built-in tool.
 The config sets `fail_closed` for the block hook. CLI 3000.18.2 kept this key in one live run. No live run tested a block hook that can not run.
 The config permits only `mcp_list_servers` and `mcp_list_tools` without a permission request.
-The relay accepts only empty input for the server list.
+The relay accepts only empty input for the server list. If it has input, the relay ignores the call and the chat continues.
 The relay grants one-time permission only for a verified tool from the current request. It refuses client file and terminal requests.
 If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.
+A finished call report with no server name does not stop the turn. The session has no other MCP server.
 If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.
+Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
 For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.
 If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.
-Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
 A call through the bridge always needs the permissions of Claude Code, also after such a report.
 A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
 If Devin then calls the tool again, the action can occur twice.
 The limit of 256 tool calls for one message includes the refused calls.
+A call ID that Devin repeats counts one time.
 The relay sees only what Devin reports. The blocks in the private config are the control that keeps a tool of Devin from a start.
 
 The private config sets `permission_mode` to `normal`. CLI 3000.18.2 reported `accept-edits` in the start checks.
