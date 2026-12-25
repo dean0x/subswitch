@@ -58,12 +58,12 @@ export const OLLAMA_ERRORS = {
   too_old: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.versionUnsupported,
     text: "This Ollama version is too old for Subswitch.",
-    hint: (kind: OllamaInstallKind) => `Update Ollama to ${OLLAMA_VERSION_FLOOR} or newer. ${UPDATE_LINES[kind]}`,
+    hint: (kind: OllamaInstallKind) => `Update Ollama to ${OLLAMA_VERSION_FLOOR} or a newer 0.40 release. ${UPDATE_LINES[kind]}`,
   },
   not_ollama: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.serverUnrecognized,
     text: "The server at the Ollama address did not answer as Ollama.",
-    hint: "Check providers.ollama.address or stop the other program on that port.",
+    hint: "Check providers.ollama.address, or stop the other program on that port. If Ollama runs there, check for a Subswitch update.",
   },
   owner_refused: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.ownerRefused,
@@ -113,8 +113,8 @@ export const OLLAMA_ERRORS = {
   },
   model_unverified: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.modelUnverified,
-    text: "Subswitch cannot verify that this Ollama model runs on this machine.",
-    hint: "Update Subswitch, or pick a model that doctor lists as routable.",
+    text: "Subswitch cannot verify this model with this version of Ollama.",
+    hint: "Check for a Subswitch update, or pick a model that doctor lists as routable.",
   },
   cloud_refused: {
     status: 400, type: "invalid_request_error", event: OLLAMA_EVENTS.cloudRefused,
@@ -165,7 +165,7 @@ export const OLLAMA_ERRORS = {
   },
   bad_reply: {
     status: 502, type: "api_error", event: OLLAMA_EVENTS.replyInvalid,
-    text: "Ollama sent a reply that Subswitch cannot read.",
+    text: "Ollama sent a reply that Subswitch cannot read.", hint: "Check for a Subswitch update.",
   },
   timeout: {
     status: 504, type: "api_error", event: OLLAMA_EVENTS.timeout,

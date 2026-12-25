@@ -416,7 +416,7 @@ for (const [label, tags, show, code] of [
 }
 
 for (const [version, code] of [["0.40.22", "too_old"], [`fixture${SPECIAL}`, "not_ollama"],
-  ["0.40.27", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
+  ["0.41.0", "model_unverified"], ["1.0.0", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
   test(`refuses a version with verdict ${code}: ${JSON.stringify(version)}`, async t => {
     const rig = await start(t, { handle: (req, res) => {
       if (req.url !== VERSION) return false;
@@ -426,6 +426,41 @@ for (const [version, code] of [["0.40.22", "too_old"], [`fixture${SPECIAL}`, "no
     await expectError(await rig.send(), code);
     assert.equal(rig.chats().length, 0);
     assert.equal(rig.logs.filter(log => log.fields?.errorCode === code).length, 1);
+  });
+}
+
+const NEWER = "0.40.27";
+const NEW_KEY = { extra: "private fixture" };
+
+test("serves one chat on a newer 0.40 release that gives the known replies", async t => {
+  const rig = await start(t, { handle: (req, res) => {
+    if (req.url !== VERSION) return false;
+    json(res, { version: NEWER });
+    return true;
+  } });
+  const reply = await rig.send();
+  const text = await reply.text();
+  assert.equal(reply.status, 200, text);
+  assert.match(text, /local answer/);
+  assert.deepEqual(rig.paths(), [...PROOF, SHOW, CHAT]);
+});
+
+for (const [label, path, body, code] of [
+  ["version reply", VERSION, { version: NEWER, ...NEW_KEY }, "not_ollama"],
+  ["list envelope", TAGS, { models: [ROW], ...NEW_KEY }, "bad_reply"],
+  ["model row", TAGS, { models: [{ ...ROW, ...NEW_KEY }] }, "model_unverified"],
+  ["details of the model row", TAGS, { models: [{ ...ROW, details: { ...ROW.details, ...NEW_KEY } }] }, "model_unverified"],
+  ["model details reply", SHOW, { ...ollamaShowReply, ...NEW_KEY }, "model_unverified"],
+  ["fixed part of the model details", SHOW, { ...ollamaShowReply, details: { ...ollamaShowReply.details, ...NEW_KEY } }, "model_unverified"],
+] as const) {
+  test(`sends no chat to a newer 0.40 release with a new key in the ${label}`, async t => {
+    const rig = await start(t, { handle: (req, res) => {
+      if (req.url !== path && req.url !== VERSION) return false;
+      json(res, req.url === path ? body : { version: NEWER });
+      return true;
+    } });
+    await expectError(await rig.send(), code);
+    assert.equal(rig.chats().length, 0);
   });
 }
 
