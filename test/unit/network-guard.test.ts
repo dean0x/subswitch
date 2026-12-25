@@ -29,6 +29,19 @@ for (const [mode, refusal] of [
   });
 }
 
+for (const [host, allowed] of [
+  ["127.0.0.2", true], ["127.255.255.254", true],
+  ["127.0.0.1.evil.test", false], ["127.0.0.256", false], ["127.0.0.01", false], ["127.0.1", false],
+] as const) {
+  it(`${allowed ? "accepts" : "refuses"} a connection to ${host}`, () => {
+    const { status, error, stdout, stderr } = run("connect", host);
+    assert.equal(error, undefined);
+    assert.equal(stdout, "continued\n", stderr);
+    assert.equal(stderr, allowed ? "" : `Network call refused: connect ${host}\n`);
+    assert.equal(status, allowed ? 0 : 1);
+  });
+}
+
 it("lets a program use 127.0.0.1 and a local socket path", async (t) => {
   const folder = await mkdtemp(join(await realpath(tmpdir()), "net-"));
   t.after(() => rm(folder, { recursive: true, force: true }));

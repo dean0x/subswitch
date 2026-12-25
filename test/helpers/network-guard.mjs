@@ -25,6 +25,8 @@ if (!Object.hasOwn(globalThis, INSTALLED)) {
   const dgram = require("node:dgram");
   const dns = require("node:dns");
   const dnsPromises = require("node:dns/promises");
+  // Each IPv4 address of 127.0.0.0/8 is this machine. A name can start with the same text.
+  const isLocal = (host) => LOCAL.has(host) || (net.isIPv4(host) && host.startsWith("127."));
   let refused = false;
   process.once("exit", () => { if (refused) process.exitCode = 1; });
   const refuse = (call, host) => {
@@ -40,7 +42,7 @@ if (!Object.hasOwn(globalThis, INSTALLED)) {
   const connect = net.Socket.prototype.connect;
   net.Socket.prototype.connect = function (...args) {
     const host = targetHost(args);
-    if (host === undefined || LOCAL.has(host)) return Reflect.apply(connect, this, args);
+    if (host === undefined || isLocal(host)) return Reflect.apply(connect, this, args);
     const error = refuse("connect", host);
     // Fail as an unreachable host does: later, with an error event. Until then, writes wait.
     this.connecting = true;

@@ -29,12 +29,13 @@ const attempts: Readonly<Record<string, () => unknown>> = {
   "dns lookup": () => new Promise((done) => lookup("fixture.invalid", done)),
   "dns resolve": () => new Promise((done) => resolve4("fixture.invalid", done)),
   "dns promise": () => lookupPromise("fixture.invalid"),
+  connect: () => { connect(PORT, process.argv[3] ?? "").on("error", () => {}).destroy(); },
   dgram: () => {
     const socket = createSocket("udp4");
     try { socket.send("fixture", PORT, HOST); } finally { socket.close(); }
   },
   worker: async () => {
-    const worker = new Worker(new URL(import.meta.url), { argv: ["fetch"], stdout: true });
+    const worker = new Worker(new URL("./network-guard-worker.mjs", import.meta.url), { argv: [`http://${HOST}:${PORT}/`] });
     // In a worker thread, the guard sets the exit code of that worker only.
     process.exitCode = Number((await once(worker, "exit"))[0]);
   },
