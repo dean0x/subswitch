@@ -127,6 +127,14 @@ const nextScript = (prompt) => {
   return steps;
 };
 
+/** Each text of a prompt, in order: the text and the tool results of the history, or the one text of a later turn. */
+const promptTexts = (prompt) => {
+  if (!prompt.startsWith("The following JSON lines")) return [prompt];
+  return prompt.split("\n").slice(1).map((line) => JSON.parse(line)).flatMap(({ type, text, content }) =>
+    type === "text" ? [text] : type === "tool_result" ? resultTexts({ content }) : []);
+};
+const resultTexts = ({ content }) => typeof content === "string" ? [content] : content.map(({ text }) => text);
+
 const userTexts = (prompt) => prompt.split("\n").slice(1).map((line) => JSON.parse(line))
   .filter(({ role, type }) => role === "user" && type === "text").map(({ text }) => text);
 
@@ -168,6 +176,38 @@ class FakeRun {
         .map((match) => match[1]).find((value) => value.endsWith(`/work/${file}`));
       if (path === undefined) throw new Error("No sample path in the fixture prompt");
       this.steps.tool.call(this, modelCallId, callId, "Read", { file_path: path });
+    },
+    /** Give the counts that fit the text of the chat. The count of a step comes after its tools end. */
+    async sized(modelCallId) {
+      const results = await Promise.all(this.pending);
+      const chars = this.prompt.length + JSON.stringify(this.options.local.customTools).length + JSON.stringify(results).length;
+      const inputTokens = Math.ceil(chars / 3.6);
+      this.update({ type: "model-call-completed", modelCallId, usage: { inputTokens, outputTokens: 40,
+        cacheReadTokens: this.lastInput ?? 0, cacheWriteTokens: 0, totalTokens: inputTokens + 40 } });
+      this.lastInput = inputTokens;
+    },
+    /** Make the call that a numbered line of the user text gives with its complete input. */
+    given(modelCallId, callId, name) {
+      const line = userTexts(this.prompt).flatMap((text) => text.split("\n")).find((text) => /^\d\. /.test(text) && text.slice(3).startsWith(`${name} with {`));
+      if (line === undefined) throw new Error("No call in the fixture prompt");
+      this.steps.tool.call(this, modelCallId, callId, name, JSON.parse(line.slice(line.indexOf("{"))));
+    },
+    /** Read the file that the last text names. */
+    async follow(modelCallId, callId) {
+      const texts = [...promptTexts(this.prompt), ...(await Promise.all(this.pending)).flatMap(resultTexts)];
+      if (this.abort.signal.aborted) return;
+      const path = texts.flatMap((text) => [...text.matchAll(/"([^"\n]+\/work\/[^"\n]+)"/g)]).at(-1)?.[1];
+      if (path === undefined) throw new Error("No next path for the fixture");
+      this.steps.tool.call(this, modelCallId, callId, "Read", { file_path: path });
+    },
+    async settle() { await Promise.all(this.pending); },
+    /** Reply with the last word that each pattern finds in the prompt and in the results. */
+    async found(...patterns) {
+      const texts = [...promptTexts(this.prompt), ...(await Promise.all(this.pending)).flatMap(resultTexts)];
+      if (this.abort.signal.aborted) return;
+      const words = patterns.map((source) => texts.flatMap((text) => [...text.matchAll(new RegExp(source, "g"))]).at(-1)?.[1]);
+      if (words.includes(undefined)) throw new Error("No word for the fixture reply");
+      this.steps.text.call(this, words.join(" "));
     },
     async sampleReply() {
       const results = await Promise.all(this.pending);

@@ -21,7 +21,7 @@ for (const id of ["L1", "L2", "L3"] as const) {
       assert.match(word, /^[a-z]+-[a-f0-9]{8}$/);
       assert.notEqual(word, second.answer[i]);
     }
-    assert.ok(first.laterAsk.includes(first.answer[2] ?? "NO WORD"));
+    assert.ok(first.laterAsk?.includes(first.answer[2] ?? "NO WORD"));
     assert.ok((await readFile(join(first.work, "alpha.txt"), "utf8")).includes(first.answer[0] ?? "NO WORD"));
   });
 }

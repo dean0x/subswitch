@@ -338,6 +338,16 @@ it("records the counts that the session has if the cleanup passes its bound", as
   assert.ok(h.submit([user("new chat")]).submitted.ok);
 });
 
+for (const [label, policy] of [["input by default", {}], ["input", { callKey: "input" }], ["id", { callKey: "id" }]] as const) {
+  it(`compares a held call by its ${label} when the client changes the input in its history`, async () => {
+    const h = rig({ ...policy, lostResults: () => "refuse" }, oneSlot);
+    const { history, id } = await held(h);
+    const changed = (name: string) => [history[0] ?? user(""), assistant([{ type: "tool_use", id, name, input: { added: false } }]), user([result(id)])];
+    assert.equal(h.submit(changed("other")).submitted.ok, false);
+    assert.equal(h.submit(changed(tool.name)).submitted.ok, label === "id");
+  });
+}
+
 for (const unmatchedResults of ["keep", "end"] as const) {
   it(`handles a user message without results after a held call: ${unmatchedResults}`, async () => {
     const h = rig({ unmatchedResults }, oneSlot);

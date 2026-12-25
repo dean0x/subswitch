@@ -298,7 +298,8 @@ See the [Devin live status](../../README.md#devin-tool-controls-and-live-status)
 
 ## Cursor live check
 
-The check tests the Cursor SDK route from Claude Code on `cursor:grok-4.7` with low effort.
+The check tests the Cursor SDK route from Claude Code with low effort. It has two parts, and each part is a run of its own.
+Part 1 is the default and uses `cursor:grok-4.7`. For part 2, add `--part 2` to the command.
 It uses a private loopback relay and does not forward requests to Anthropic.
 Claude Code uses a fresh home and config for each scenario, with hooks off and no session storage.
 Its work folder contains only sample files.
@@ -311,13 +312,30 @@ It rejects private text and permission rules outside the sample list.
 | L2 | Add a sample plugin with one skill and one MCP tool. Ask Claude Code to load the tool with `ToolSearch`, then call it with `Read`. | The reply uses the file and lookup values. The extra text follows a tool result or appears in the history of the new chat. |
 | L3 | Repeat L1 with a sample list of denied commands. Leave Claude Code in `dontAsk` mode. | The reply uses both file values. The extra text follows a tool result. The check refuses rules outside the sample list. |
 
+Part 2 tests real work and long chats. All scenarios use `cursor:grok-4.7`, except L4.
+
+| Scenario | Task | Required evidence | Caps: sends, model calls |
+| --- | --- | --- | --- |
+| E1 | Read a file, change one word, write a new file and run `wc -l < lines.txt`. | The files have the exact expected bytes, and no other file changed. The reply has the new word and the number of lines. | 2, 10 |
+| E2 | Start one subagent that reads one file. | The word is only in the file of the subagent. The main chat gets it from the subagent. | 4, 14 |
+| E3 | Interrupt a long answer, then ask a new question in the same session. | The run ends in 5 seconds. No model call comes before the new question. | 2, 6 |
+| L6 | Read a chain of 7 files. A new run starts after 5 tool steps. | The reply has a word from before the change and a word from after it. | 2, 14 |
+| L5 | Read a chain of 30 files, one in each step. | The reported chat size agrees with the exact token counts. | 3, 44 |
+| L4 | Read one file with `cursor:grok-4.6`, `cursor:grok-4.5` and `cursor:composer-2.5`. | Each model gives the word of the file. | 3, 12 |
+
+The host guard compares each tool call with the exact permitted input before Claude Code gets it.
+Claude Code runs in `dontAsk` mode with one permission rule for each permitted file or command.
+In this mode, Claude Code can run some read-only commands without a rule. The host guard refuses them.
+The limit of 5 tool steps in L6 comes from the check. It is not a setting.
+Claude Code runs the subagent in the background, so the main chat gets its answer in a second turn.
+
 For each scenario, Claude Code must exit with code 0 and give a successful final result.
-The reply must include every expected sample value and the word from the extra text.
-The report must show `Read` in all scenarios and the sample lookup in L2.
+The reply must include every expected sample value and, in part 1, the word from the extra text.
+The report of part 1 must show `Read` in all scenarios and the sample lookup in L2. The report of part 2 must show each tool of the task.
 The host must record at least one model call and finish with no program starts or refused hosts.
 The SDK host permits connections only to `api2.cursor.sh` in live mode.
 The usage file must have one record per send. Its result counts must match the host token totals.
-L2 can include one estimate for the stopped tool search.
+L2, E3 and L6 can include one estimate for the run that stops before its end.
 
 ### Before a live run
 
@@ -344,6 +362,13 @@ It must contain exactly this line, with or without a final newline:
 start the Cursor live check: 8 sends, 40 model calls, cursor:grok-4.7, low effort
 ```
 
+Part 2 has its own file, `$SCRATCH/cursor-live-part2.go`, with the same rules and this line:
+
+```text
+start the Cursor live check part 2: 18 sends, 110 model calls, cursor models, low effort
+```
+
+A go file of one part never starts the other part.
 The check waits 75 seconds before it starts the scenarios.
 Before the first SDK send, it checks the file again and renames it with a `.used-<uuid>` suffix.
 One go file permits one run that reaches a send.
@@ -354,13 +379,14 @@ npm run probe:cursor -- --live --root "$ROOT" --scratch-root "$SCRATCH" --eviden
 
 ### Limits and stop rule
 
-- The check permits 8 sends and 40 model calls in total.
-  It reserves 4 to 12 model calls per send and returns unused calls only after a normal end with complete counts.
-- Each send has a limit of 16,000 output tokens. Each scenario permits 24 loopback requests.
+- Part 1 permits 8 sends and 40 model calls in total. Part 2 permits 18 sends and 110 model calls in total.
+  Part 1 reserves 4 to 12 model calls per send and returns unused calls only after a normal end with complete counts.
+- Each send has a limit of 16,000 output tokens. Each Claude Code session permits 24 loopback requests, and 60 in L5.
 - The host guard caps the prompt with history at 256 KiB, the tool list at 128 KiB, and text after a result at 16 KiB.
 - The client has 16 KiB for stdin and 2 MiB for stdout and stderr combined.
   The check reads at most 32 KiB from each usage or host record file.
-- The time limits are 4 minutes per scenario and 15 minutes for the full check, which includes the cooldown.
+- The time limits of part 1 are 4 minutes per scenario and 15 minutes for the full check, which includes the cooldown.
+  The time limits of part 2 are 5 minutes per scenario, 12 minutes for L5 and 40 minutes for the full check.
 
 A refusal, limit, failed scenario, or missing evidence stops the check. The check does not retry.
 It stops the client, relay, and SDK host and removes the per-run work folder.
@@ -369,11 +395,11 @@ Keep the failure report. Do not proceed to later live checks after a failure.
 ### Dry run and report
 
 Run the simulated rehearsal first. It uses a fake Claude Code client and the fake SDK.
-Build the checkout only for this test fixture, then run the three scenarios:
+Build the checkout only for this test fixture, then run the scenarios of both parts:
 
 ```sh
 npm run build
-node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/helpers/network-guard.mjs --import ./test/helpers/exit-guard.mjs --test --test-concurrency=2 --test-timeout=30000 test/integration/cursor-live-dry-run.test.ts
+node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/helpers/network-guard.mjs --import ./test/helpers/exit-guard.mjs --test --test-concurrency=2 --test-timeout=30000 test/integration/cursor-live-dry-run.test.ts test/integration/cursor-live-work-dry-run.test.ts
 ```
 
 For a manual dry run, set `DRY_ROOT` to a test install at `.../lib/node_modules/subswitch`.
@@ -390,6 +416,7 @@ A dry run skips the go file and cooldown. It does not prove live behavior.
 After preflight, the check writes `cursor-check-*/report.json` under the evidence folder with mode `0600`.
 The report labels the run `live` or `simulated`.
 It records pass or failure codes, tool names, budget and token counts, memory peaks, and event-loop delay.
+Part 2 also records the model alias, the end and the size of each run, the time of the cancel and the counts of each step in L5.
 It never holds credentials, local paths, or text from the client, tools, or provider.
 The script prints only success and a fixed code, even when preflight stops before it creates a report.
 

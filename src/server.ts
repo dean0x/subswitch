@@ -533,6 +533,8 @@ export interface CursorSdkDeps {
   /** The state folder of Subswitch. It also holds the folders of the host. */
   readonly stateDir: string;
   readonly clock: CursorHostClock;
+  /** For a test only: a lower limit of the model steps in one run. */
+  readonly rotateModelSteps?: number;
 }
 
 const liveCursorSdkDeps = (env: Readonly<NodeJS.ProcessEnv> = process.env, home = homedir()): CursorSdkDeps => ({
@@ -549,7 +551,7 @@ export const liveCursorCommandHost = (): CursorHost =>
   liveCursorSdkDeps().createHost({ scope: "commands", sweep: () => false, modelCatalog: CURSOR_SDK_CATALOG_JSON });
 
 const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean, logger: Logger,
-  { createHost, stateDir, clock }: CursorSdkDeps) => {
+  { createHost, stateDir, clock, ...sessionLimits }: CursorSdkDeps) => {
   let runtime: { readonly host: CursorHost; readonly usage: CursorUsageRecorder } | undefined;
   let started: { readonly settings: CursorRestartSettings; readonly leg: CursorLeg } | undefined;
   let closing: Promise<void> | undefined;
@@ -567,7 +569,7 @@ const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => 
   ]);
   const viewFor = (provider: CursorProviderConfig, limits: CursorLegLimits, pingIntervalMs: number): ProviderHandler => {
     const settings = cursorRestartSettings(provider);
-    const leg: CursorLeg = createCursorLeg({ settings, pingIntervalMs, clock, logger, host: openHost,
+    const leg: CursorLeg = createCursorLeg({ ...sessionLimits, settings, pingIntervalMs, clock, logger, host: openHost,
       onStart: () => { started ??= { settings, leg }; },
       recordUsage: (sample) => { runtime?.usage.record(sample); } });
     return createCursorView({ leg: () => started?.leg ?? leg, isClosing: () => closing !== undefined, close, logger }, limits);

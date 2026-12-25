@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { checkPrompt, checkText, createBudget, guardHost, type StopCode } from "../../e2e/gates/cursor-live-guard.js";
-import type { Scenario } from "../../e2e/gates/cursor-live-scenarios.js";
+import { GROK_4_7, type Scenario } from "../../e2e/gates/cursor-live-scenarios.js";
 import { ACP_TRAILING_TEXT_PREFACE, HISTORY_PREFACE } from "../../src/acp-history.js";
 import type { CursorHost } from "../../src/cursor-host.js";
 import type { CursorChatOptions } from "../../src/cursor-host-connection.js";
@@ -13,7 +13,7 @@ const ask = "Give the two samples.";
 const laterAsk = "Add the last word.";
 const words = ["fixture-person", "sample.name"];
 const scenario: Scenario = {
-  id: "L1", work: "/fixture", tools: new Set(["Read"]), ruleText: rules, args: [], needed: ["Read"], ask, laterAsk, answer: [],
+  id: "L1", work: "/fixture", model: GROK_4_7, flow: "later_text", allowed: ["Read"], tools: new Set(["Read"]), ruleText: rules, args: [], needed: ["Read"], ask, laterAsk, answer: [],
   results: (name, input) => name === "Read" && (input === "a" || input === "b") ? [`file ${input}`] : [],
 };
 const prompt = (...rows: object[]) => [HISTORY_PREFACE, ...rows.map((row) => JSON.stringify(row))].join("\n");

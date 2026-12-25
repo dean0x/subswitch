@@ -149,6 +149,11 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly rotation?: boolean;
   readonly usageSource?: "engine" | "session";
   readonly unmatchedResults?: "keep" | "end";
+  /**
+   * What identifies a call in the history. Claude Code changes the input of a call in its history: it adds a default
+   * value, or it removes spaces at the end of a line. With "id", the random ID and the name identify the call.
+   */
+  readonly callKey?: "input" | "id";
   readonly rememberFailure?: (error: E | AcpConversationError) => boolean;
   readonly repeat: "non_stream" | "any";
   readonly restartKeepsLimits: boolean;
@@ -226,6 +231,9 @@ const scheduleTimer = (ms: number, call: () => void): Disarm => {
 
 const keyWithAssistant = (key: AcpHistoryKey, text: string, calls: readonly AcpToolUse[] = []) =>
   extendAcpHistory(key, [{ role: "assistant", blocks: text === "" ? calls : [{ type: "text", text }, ...calls] }]);
+
+const withoutInputs = (messages: readonly AcpHistoryMessage[]): readonly AcpHistoryMessage[] => messages.map(({ role, blocks }) =>
+  ({ role, blocks: blocks.map((block) => block.type === "tool_use" ? { ...block, input: {} } : block) }));
 
 const userText = (tail: readonly AcpHistoryMessage[]): string | undefined => {
   if (!tail.some(({ role }) => role === "user")) return undefined;
@@ -375,7 +383,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
   const now = deps.now ?? (() => performance.now());
   const schedule = deps.schedule ?? scheduleTimer;
   const randomId = deps.randomToolId ?? (() => randomBytes(16).toString("hex"));
-  const { limitScope = "prompt", fullSlots = "refuse", rotation = false, usageSource = "engine", unmatchedResults = "keep" } = policy;
+  const { limitScope = "prompt", fullSlots = "refuse", rotation = false, usageSource = "engine", unmatchedResults = "keep", callKey = "input" } = policy;
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
   const recentIds = new Map<string, Failure | undefined>();
@@ -549,7 +557,13 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     turn.silence = schedule(limits.streamIdleTimeoutMs, () => { dispatch(slot, { type: "failure", error: "stream_idle" }); });
   };
   const assistantKey = (turn: Turn, calls: readonly AcpToolUse[]) => {
-    return keyWithAssistant(turn.segment.key, turn.segment.parts.join(""), calls);
+    const keyed = callKey === "id" ? calls.map((call) => ({ ...call, input: {} })) : calls;
+    return keyWithAssistant(turn.segment.key, turn.segment.parts.join(""), keyed);
+  };
+  const historyKey = (model: string, messages: readonly AcpHistoryMessage[]) => {
+    const full = hashAcpHistory(model, messages);
+    // The full key also refuses an input that is too deep.
+    return callKey === "id" && full.ok ? hashAcpHistory(model, withoutInputs(messages)) : full;
   };
   const maxOutput = (slot: Slot, turn: Turn, reply?: Reply): void => {
     const usage = segmentUsage(slot, turn);
@@ -1195,7 +1209,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
     const { prefix, suffix, resultIds, hasResults } = splitAcpRequest(envelope.value.messages, policy.toolIdPrefix);
     const lostIds = resultIds.filter((id) => !liveIds.has(id));
     const prior = readAcpHistory(prefix);
-    const priorKey = prior.ok ? hashAcpHistory(model, prior.value) : prior;
+    const priorKey = prior.ok ? historyKey(model, prior.value) : prior;
     const late = lateFailures.find(envelope.value, priorKey, suffix);
     if (late !== undefined) return { ok: false, ...late, repeat: true };
     if (priorKey.ok && [...slots].some(({ state, turn }) => (state.type === "answering" && state.key === priorKey.value)
@@ -1258,7 +1272,7 @@ export const createAcpConversations = <E extends string, H = never, C extends Ac
         const { state } = slot;
         if (state.type !== "idle" || state.cancelled === undefined || history.length <= state.cancelled.count) continue;
         const { count, assistant } = state.cancelled;
-        const resumeKey = hashAcpHistory(model, history.slice(0, count));
+        const resumeKey = historyKey(model, history.slice(0, count));
         if (!resumeKey.ok || resumeKey.value !== state.key) continue;
         let offset = count;
         const first = history[count];

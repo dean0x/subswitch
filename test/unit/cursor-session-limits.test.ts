@@ -229,6 +229,17 @@ it("asks for a new run at 200 model steps", async () => {
   assert.equal(rig.session.rotation?.due(), true);
 });
 
+for (const [given, limit] of [[5, 5], [1_000, 200]] as const) {
+  it(`asks for a new run at ${limit} model steps if the caller gives ${given}`, async () => {
+    const rig = await sessionRig({ rotateModelSteps: given });
+    await rig.run();
+    await rig.emit(count(limit - 1, 10, 1));
+    assert.equal(rig.session.rotation?.due(), false);
+    await rig.emit(count(limit, 10, 1));
+    assert.equal(rig.session.rotation?.due(), true);
+  });
+}
+
 it("asks for a new run at 200,000 output tokens", async () => {
   const rig = await sessionRig();
   await rig.run();

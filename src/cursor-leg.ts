@@ -7,7 +7,7 @@ import type { CursorHost } from "./cursor-host.js";
 import type { CursorHostClock } from "./cursor-host-connection.js";
 import { cursorModelLookups, type CursorSdkLookups } from "./cursor-models.js";
 import { CURSOR_POLICY, cursorEngineLimits, type CursorRestartSettings } from "./cursor-profile.js";
-import { startCursorSession, type CursorCarry, type CursorSessionError } from "./cursor-session.js";
+import { startCursorSession, type CursorCarry, type CursorSessionError, type CursorSessionOptions } from "./cursor-session.js";
 import { toCursorUsage, type CursorUsageSample } from "./cursor-usage.js";
 import type { Logger } from "./logger.js";
 import { object } from "./plain-object.js";
@@ -15,7 +15,7 @@ import type { ProviderHandler } from "./provider-handler.js";
 import { respondJson } from "./provider-transport.js";
 import { err, type Result } from "./result.js";
 
-interface CursorLegOptions {
+interface CursorLegOptions extends Pick<CursorSessionOptions, "rotateModelSteps"> {
   readonly settings: CursorRestartSettings;
   readonly pingIntervalMs: number;
   readonly clock: CursorHostClock;
@@ -30,7 +30,7 @@ interface CursorLegOptions {
 
 /** The chats of the route. They stay alive over a config change. */
 export const createCursorLeg = ({
-  settings, pingIntervalMs, clock, logger, host, onStart, recordUsage, catalog = cursorModelLookups,
+  settings, pingIntervalMs, clock, logger, host, onStart, recordUsage, catalog = cursorModelLookups, ...sessionLimits
 }: CursorLegOptions) => createAcpReplyLeg<CursorSessionError, never, CursorCarry>({
   errors: CURSOR_SESSION_ERRORS, messageIdPrefix: "msg_cursor_",
   createConversations: (deps) =>
@@ -42,7 +42,7 @@ export const createCursorLeg = ({
     if (model === undefined) return err("model_unavailable");
     const client = host();
     if (!client.ok) return client;
-    return startCursorSession(context, { host: client.value, clock, logger, model,
+    return startCursorSession(context, { host: client.value, clock, logger, model, ...sessionLimits,
       conversationIdleMs: settings.conversationIdleMs, maxConversationTokens: settings.maxConversationTokens });
   },
   recordUsage: (sample) => { recordUsage(toCursorUsage(sample)); },

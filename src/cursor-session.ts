@@ -40,6 +40,8 @@ export interface CursorSessionOptions {
   readonly model: CursorChatOptions["model"];
   readonly conversationIdleMs: number;
   readonly maxConversationTokens: number;
+  /** Move to a new run after fewer model steps. No setting of a user reaches this, and it never raises the limit. */
+  readonly rotateModelSteps?: number;
 }
 
 interface ActiveRun {
@@ -70,6 +72,7 @@ export const startCursorSession = async (
 ): ReturnType<StartSession> => {
   const { host, clock, logger, maxConversationTokens } = options;
   const { signal } = context;
+  const rotateModelSteps = Math.min(options.rotateModelSteps ?? Infinity, CURSOR_SESSION_LIMITS.rotateModelSteps);
   const tools = sdkTools(context.currentTurn()?.tools ?? []);
   if (!tools.every(({ name }) => isSdkToolName(name))) return err("tool_name_unsupported");
   const usage = createCursorSessionUsage(Buffer.byteLength(JSON.stringify(tools)), context.carry?.tokens ?? 0);
@@ -226,7 +229,7 @@ export const startCursorSession = async (
       await Promise.all([host.close(chat), playing?.catch(() => {})]);
     })(),
     rotation: {
-      due: () => active !== undefined && (usage.lastStep() >= CURSOR_SESSION_LIMITS.rotateModelSteps
+      due: () => active !== undefined && (usage.lastStep() >= rotateModelSteps
         || active.calls.total() >= CURSOR_SESSION_LIMITS.rotateToolCalls
         || usage.runOutput() >= CURSOR_SESSION_LIMITS.rotateOutputTokens),
       carry: () => ({ tokens: usage.spent() }),

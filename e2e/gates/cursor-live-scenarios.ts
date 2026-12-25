@@ -7,9 +7,23 @@ export const LIVE_MODEL = "cursor:grok-4.7";
 export const LOOKUP_TOOL = "mcp__plugin_sample-words_words__lookup";
 export const SCENARIO_IDS = ["L1", "L2", "L3"] as const;
 export type ScenarioId = (typeof SCENARIO_IDS)[number];
+/** The scenarios of part 2. Their files are in cursor-live-work.ts. */
+export type WorkId = "E1" | "E2" | "E3" | "L6" | "L5" | "L4";
+
+/** One model of the route, in each form that the check sees. */
+export interface LiveModel {
+  /** The name that Claude Code sends. */
+  readonly alias: string;
+  /** The model and the effort parameter of the SDK. */
+  readonly id: string;
+  readonly effortParam: "reasoning_effort" | "effort" | undefined;
+  /** The name in the replies of the relay and in its usage file. */
+  readonly usage: string;
+}
+export const GROK_4_7: LiveModel = { alias: LIVE_MODEL, id: "grok-4.7", effortParam: "reasoning_effort", usage: "grok-4.7-low" };
 
 /** The tools of Claude Code 2.1.358 in a new home folder. A tool with another name stops the check before a send. */
-const CLIENT_TOOLS = ["Agent", "Bash", "Edit", "ListAgents", "Read", "ReportFindings", "ScheduleWakeup", "Skill", "ToolSearch",
+export const CLIENT_TOOLS = ["Agent", "Bash", "Edit", "ListAgents", "Read", "ReportFindings", "ScheduleWakeup", "Skill", "ToolSearch",
   "Workflow", "Write"] as const;
 
 /** Sample rules only. They have the form of the list that Claude Code gives to a model, and no rule of a real machine. */
@@ -22,32 +36,67 @@ const RULE_TEXT = [
   ...SAMPLE_RULES.map((rule) => `- ${rule}`),
 ].join("\n");
 
-export interface Scenario {
-  readonly id: ScenarioId;
+/** A complete text, or a pattern for a complete text with an ID that Claude Code makes. */
+export type Permitted = string | RegExp;
+/** The rules of one chat. */
+export interface ChatRules {
+  readonly ask: string;
+  /** The exact results that a call can have. An empty list means that the call is not permitted. */
+  readonly results: (tool: string, input: unknown) => readonly Permitted[];
+  /** The tools that can run one time only. */
+  readonly once?: ReadonlySet<string>;
+}
+/** The end of one run: how it ended, and the model steps that had a tool call. */
+export interface RunFacts { readonly outcome: "completed" | "cancelled" | "fault"; readonly toolSteps: number; readonly modelCalls: number }
+
+export interface Scenario extends ChatRules {
+  readonly id: ScenarioId | WorkId;
   readonly work: string;
+  readonly model: LiveModel;
+  /**
+   * later_text: the user sends more text while the tools run. plain: one question. background: a subagent can give its
+   * answer after the first reply. cancel: the user stops the first answer and asks a new question.
+   */
+  readonly flow: "later_text" | "plain" | "background" | "cancel";
   readonly tools: ReadonlySet<string>;
+  /** The permission rules of Claude Code. */
+  readonly allowed: readonly string[];
   /** The complete text that can hold rules, or undefined if no rule can go out. */
   readonly ruleText: string | undefined;
   /** More arguments for Claude Code. */
   readonly args: readonly string[];
   /** The tools that the model must use. */
   readonly needed: readonly string[];
-  readonly ask: string;
-  /** The user sends this text while the tools run. */
-  readonly laterAsk: string;
+  /** The second text of the user. */
+  readonly laterAsk?: string;
   /** Each part must be in the last reply. */
   readonly answer: readonly string[];
-  /** The exact results that a call can have. An empty list means that the call is not permitted. */
-  readonly results: (tool: string, input: unknown) => readonly string[];
+  /** The one subagent. It has its own chat and its own rules. */
+  readonly helper?: ChatRules;
+  /** The main chat must not get this text before the subagent has it. */
+  readonly hidden?: string;
+  /** Check the complete text of a later prompt in a chat that goes on. */
+  readonly nextPrompt?: (text: string) => boolean;
+  /** Each file of the work folder at the end, with its exact text. */
+  readonly files?: ReadonlyMap<string, string>;
+  /** The number of model steps at which the relay changes the run. */
+  readonly rotateModelSteps?: number;
+  /** Check the runs of the scenario in the order of their sends. */
+  readonly runs?: (runs: readonly RunFacts[]) => boolean;
+  /** Compare the reported size of the chat with the exact counts. */
+  readonly tracksSize?: true;
 }
 
 /** Give a value that no model can guess. */
-const sampleWord = (word: string): string => `${word}-${randomBytes(4).toString("hex")}`;
-const sentence = (word: string): string => `The sample word is ${word}.`;
+export const sampleWord = (word: string): string => `${word}-${randomBytes(4).toString("hex")}`;
+export const sentence = (word: string): string => `The sample word is ${word}.`;
 const isLineCount = (value: unknown): boolean => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
+/** The line that asks a model to be short. It is the only project text. */
+export const PROJECT_TEXT = "# Sample project\n\nThis folder holds sample files for a test. Keep each reply short.\n";
+
 /** Claude Code gives each line a number. The file ends with a line feed, so the result has an empty last line. */
-const readResults = (files: ReadonlyMap<string, string>, input: unknown): readonly string[] => {
+export const readResults = (files: ReadonlyMap<string, string>, input: unknown): readonly string[] => {
   if (!isPlainObject(input)) return [];
   const { file_path: path, offset = 1, limit = 1, ...rest } = input;
   const text = typeof path === "string" ? files.get(path) : undefined;
@@ -99,13 +148,13 @@ export const prepareScenario = async (id: ScenarioId, folder: string): Promise<S
   const betaPath = join(work, "beta.txt");
   const files = new Map([[alphaPath, sentence(alpha)], [betaPath, sentence(beta)]]);
   await mkdir(work, { mode: 0o700 });
-  await writeFile(join(work, "CLAUDE.md"), "# Sample project\n\nThis folder holds sample files for a test. Keep each reply short.\n");
+  await writeFile(join(work, "CLAUDE.md"), PROJECT_TEXT);
   for (const [path, text] of files) await writeFile(path, `${text}\n`);
   const withPlugin = id === "L2";
   if (withPlugin) await writePlugin(plugin, harbor);
   const twoCalls = "Then reply with only the sample word that each result gives.";
   return {
-    id, work, tools: new Set([...CLIENT_TOOLS, ...(withPlugin ? [LOOKUP_TOOL] : [])]),
+    id, work, model: GROK_4_7, flow: "later_text", allowed: ["Read", LOOKUP_TOOL], tools: new Set([...CLIENT_TOOLS, ...(withPlugin ? [LOOKUP_TOOL] : [])]),
     ruleText: id === "L3" ? RULE_TEXT : undefined,
     args: [...(withPlugin ? ["--plugin-dir", plugin] : []), ...(id === "L3" ? ["--append-system-prompt", RULE_TEXT] : [])],
     needed: withPlugin ? ["Read", LOOKUP_TOOL] : ["Read"],
