@@ -1248,6 +1248,12 @@ describe("source-text guards: live checks", () => {
   }
 });
 
+it("only the three owners of the Cursor session name its lower step limit, so no setting of a user can give it", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  assert.deepEqual(files.filter((file) => /rotateModelSteps/i.test(readSrc(file))).sort(), ["cursor-leg.ts", "cursor-session.ts", "server.ts"]);
+  assert.doesNotMatch(readSrc("server.ts"), /rotateModelSteps\s*:/);
+});
+
 // G6: Public text must not hold home paths, workspace IDs or private plan paths.
 const CLI_KNOWLEDGE = ".devflow/features/cli-ux/KNOWLEDGE.md";
 const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", ...LIVE_CHECK_FILES, CLI_KNOWLEDGE];
