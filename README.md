@@ -768,7 +768,7 @@ model: together:<model-id>   # replace with a Together model ID available to you
 | Model | Full id | Family | Context (tokens) | Max output (tokens) | Images | Price in / out (USD per 1M tokens) |
 |---|---|---|---|---|---|---|
 | DeepSeek V4.1 Flash | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `deepseek-v4.1-flash` | 1,000,000 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.30 / 1.20 (UNCONFIRMED) |
-| GLM-5.3 | `zai-org/GLM-5.3` | `glm-5.3` | 1,048,575 | 16,384 (UNCONFIRMED) | no (UNCONFIRMED) | 1.40 / 4.40 (UNCONFIRMED) |
+| GLM-5.3 | `zai-org/GLM-5.3` | `glm-5.3` | 1,048,575 | 16,384 (UNCONFIRMED) | no (UNCONFIRMED) | 1.26 / 3.96 (UNCONFIRMED) |
 | GLM-5.3 Flash | `zai-org/GLM-5.3-Flash` | `glm-5.3-flash` | 1,048,575 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 0.15 / 0.50 (UNCONFIRMED) |
 | Kimi K3.1 Pro | `moonshotai/Kimi-K3.1-Pro` | — | 1,048,576 | 16,384 (UNCONFIRMED) | yes (UNCONFIRMED) | 2.00 / 10.00 (UNCONFIRMED) |
 
@@ -782,7 +782,7 @@ Together stops these two models. SubSwitch does not offer them any more:
 - The dates come from the [Together deprecations page](https://docs.together.ai/docs/deprecations). It names no replacement.
 - Before its date, a model still works with its old names. From that date (UTC), the route answers each of these names with a local 400
   that lists the names that work. Nothing goes upstream.
-- `models --json` lists both with `retired: true`, and `doctor` reports each agent that uses one of them.
+- `models --json` lists both with `retired: true`. `doctor` reports each agent that uses one of them, and lists the names that work.
 - Kimi K3.1 Pro has no Together family name so that Together and Kimi Code use distinct model names.
 - The ids, context windows and prices come from Together's public model pages. The
   live check has not run yet, so no price and no image value is confirmed. Each of

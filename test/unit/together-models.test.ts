@@ -18,7 +18,7 @@ it("holds the six Together catalog rows with their exact data", () => {
     { ...row, name: "DeepSeek V4.1 Flash", id: "deepseek-ai/DeepSeek-V4.1-Flash-1017", family: "deepseek-v4.1-flash",
       contextWindow: 1_000_000, images: true, priceInPerMTokens: 0.30, priceOutPerMTokens: 1.20 },
     { ...row, name: "GLM-5.3", id: "zai-org/GLM-5.3", family: "glm-5.3",
-      contextWindow: 1_048_575, images: false, priceInPerMTokens: 1.40, priceOutPerMTokens: 4.40 },
+      contextWindow: 1_048_575, images: false, priceInPerMTokens: 1.26, priceOutPerMTokens: 3.96 },
     { ...row, name: "GLM-5.3 Flash", id: "zai-org/GLM-5.3-Flash", family: "glm-5.3-flash",
       contextWindow: 1_048_575, images: true, priceInPerMTokens: 0.15, priceOutPerMTokens: 0.50 },
     { ...row, name: "Kimi K3.1 Pro", id: "moonshotai/Kimi-K3.1-Pro",

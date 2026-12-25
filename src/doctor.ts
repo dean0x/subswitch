@@ -31,6 +31,7 @@ import { err, ok, type Result } from "./result.js";
 import { apiKeyEnvPresence, apiKeyHintFor, createApiKeyReader, type ApiKeyReaderDeps } from "./api-key-reader.js";
 import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
 import { createTogetherKeyReader } from "./together-auth.js";
+import { retiredPinAdvice } from "./together-models.js";
 import { ZAI_KEY_HINT, ZAI_KEY_SPEC } from "./zai-auth.js";
 import { ZAI_LOGIN_COMMAND, ZAI_TERMS_NOTICE } from "./zai-constants.js";
 import { checkAgentModels } from "./agent-scan.js";
@@ -919,7 +920,7 @@ export const runDoctor = async (
 
       case "retired":
         io.write(
-          row(label, `${tag} ${where} resolves to "${finding.canonical}" which is retired — switch to an active model`),
+          row(label, `${tag} ${where} resolves to "${finding.canonical}" which is retired — ${retiredPinAdvice(finding.canonical)}`),
         );
         break;
 

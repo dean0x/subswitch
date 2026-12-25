@@ -74,7 +74,7 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
     name: "GLM-5.3", id: "zai-org/GLM-5.3", family: "glm-5.3",
     contextWindow: 1_048_575, maxOutputTokens: TOGETHER_DEFAULT_OUTPUT_CAP, images: false,
     reasoningReplay: "tool-turns", reasoningField: "reasoning_content",
-    priceInPerMTokens: 1.40, priceOutPerMTokens: 4.40, confirmed: UNCONFIRMED,
+    priceInPerMTokens: 1.26, priceOutPerMTokens: 3.96, confirmed: UNCONFIRMED,
   },
   {
     name: "GLM-5.3 Flash", id: "zai-org/GLM-5.3-Flash", family: "glm-5.3-flash",
@@ -94,12 +94,20 @@ export const TOGETHER_MODELS: readonly TogetherModel[] = [
 /** The models that Subswitch offers. */
 export const OFFERED_TOGETHER_MODELS: readonly TogetherModel[] = TOGETHER_MODELS.filter(({ removedOn }) => removedOn === undefined);
 
+/** The names that work, for the error text and the doctor line. */
+const OFFERED_TOGETHER_NAMES = OFFERED_TOGETHER_MODELS.map(({ family, id }) => `together:${family ?? id}`).join(", ");
+
 /** The error text for a model after its removal day. Before that day, Together still serves the model. */
 export const togetherRemovalText = (model: TogetherModel | undefined, now: number): string | undefined => {
   if (model?.removedOn === undefined || now < Date.parse(model.removedOn)) return undefined;
-  const names = OFFERED_TOGETHER_MODELS.map(({ family, id }) => `together:${family ?? id}`);
-  return `Together removed ${model.name} on ${model.removedOn}. Use one of these model names: ${names.join(", ")}.`;
+  return `Together removed ${model.name} on ${model.removedOn}. Use one of these model names: ${OFFERED_TOGETHER_NAMES}.`;
 };
+
+/** The advice in the doctor line for a retired pin. Only a Together model has a list of names. */
+export const retiredPinAdvice = (id: string): string =>
+  TOGETHER_MODELS.some((model) => model.id === id && model.removedOn !== undefined)
+    ? `use one of these model names: ${OFFERED_TOGETHER_NAMES}`
+    : "switch to an active model";
 
 export const TOGETHER_DEFAULT_CAPABILITIES: TogetherCapabilities = {
   contextWindow: undefined,
