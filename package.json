@@ -65,7 +65,7 @@
     "probe:named-client": "tsx e2e/gates/named-source-client-check.ts",
     "probe:explicit-messages": "tsx e2e/gates/explicit-messages-live-check.ts",
     "check": "npm run typecheck && npm run test",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "prepublishOnly": "npm run check",
     "probe:together": "tsx e2e/gates/together.ts"

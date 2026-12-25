@@ -38,6 +38,19 @@ const atLeast = (
   return true;
 };
 
+/** The text of each job in the release workflow, with no comment lines. */
+const releaseJobs = (text: string): ReadonlyMap<string, string> => {
+  const jobs = text.slice(text.search(/^jobs:$/m)).replace(/^\s*#.*\n/gm, "");
+  return new Map(jobs.split(/^(?=  [\w-]+:$)/m).slice(1).map((job) => [/^ {2}([\w-]+):/.exec(job)?.[1] ?? "", job]));
+};
+const runLines = (job: string): string[] => [...job.matchAll(/^\s*(?:- )?run: (.*)$/gm)].map(([, line = ""]) => line);
+const releaseJob = (name: string): string => {
+  const job = releaseJobs(readWorkflow("release.yml")).get(name);
+  assert.ok(job, `no ${name} job`);
+  return job;
+};
+const SMOKE = "./scripts/smoke-tarball.sh";
+
 describe("release workflow", () => {
   it("finds the workflow files", () => {
     assert.ok(workflowFiles.includes("release.yml"));
@@ -67,21 +80,40 @@ describe("release workflow", () => {
 
   it("release.yml runs no dependency install scripts", () => {
     const text = readWorkflow("release.yml");
-    assert.match(text, /^\s*run: npm ci --ignore-scripts\s*$/m);
-    assert.doesNotMatch(text, /^\s*run: npm ci\s*$/m);
+    const installs = text.match(/\bnpm (?:ci|i|install)\b.*$/gm)?.filter((line) => !line.includes("--package-lock-only"));
+    assert.deepEqual(installs, ["npm ci --ignore-scripts", "npm ci --ignore-scripts"]);
   });
 
   it("release.yml restores no npm cache", () => {
     assert.doesNotMatch(readWorkflow("release.yml"), /^\s*cache:/m);
   });
 
-  it("release.yml can request the workflow identity token", () => {
-    assert.match(readWorkflow("release.yml"), /^\s*id-token:\s*write\s*$/m);
+  it("only the publish job can request the workflow identity token", () => {
+    const text = readWorkflow("release.yml");
+    assert.deepEqual([...releaseJobs(text).keys()], ["verify", "publish"]);
+    assert.match(releaseJob("publish"), /^ {4}permissions:\n {6}contents: read\n {6}id-token: write\n/m);
+    assert.equal(text.match(/id-token/g)?.length, 1);
+    assert.match(text, /^permissions:\n {2}contents: read\n\n/m);
+    assert.doesNotMatch(releaseJob("verify"), /permissions:/);
+  });
+
+  it("the publish job waits for the tests and the smoke test of the verify job", () => {
+    assert.match(releaseJob("publish"), /^ {4}needs: verify$/m);
+    const runs = runLines(releaseJob("verify"));
+    assert.deepEqual(runs.slice(-3), ["npm run check", "npm run build", SMOKE]);
+    assert.doesNotMatch(readWorkflow("release.yml"), /continue-on-error|^ {4,6}(?:- )?if:/m);
+  });
+
+  it("the publish job only installs with no scripts, builds and publishes", () => {
+    const runs = runLines(releaseJob("publish"));
+    assert.deepEqual(runs.slice(0, 2), ["npm ci --ignore-scripts", "npm run build"]);
+    assert.equal(runs.length, 3);
+    assert.match(runs[2] ?? "", /^npx -y npm@\S+ publish --ignore-scripts /);
   });
 
   it("release.yml publishes with a pinned npm that has trusted publishing", () => {
     const match =
-      /^\s*run: npx -y npm@(\d+)\.(\d+)\.(\d+) publish --provenance --access public\s*$/m.exec(
+      /^\s*run: npx -y npm@(\d+)\.(\d+)\.(\d+) publish --ignore-scripts --provenance --access public\s*$/m.exec(
         readWorkflow("release.yml"),
       );
     assert.ok(match, "no pinned npx npm publish step");

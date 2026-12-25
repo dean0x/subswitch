@@ -4,10 +4,18 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# Set up a temp install directory with cleanup on all exit paths
-TMPDIR_INSTALL="$(mktemp -d)"
-TMPDIR_INSTALL="$(cd "${TMPDIR_INSTALL}" && pwd -P)"
+# The script installs packages from the npm registry. Only CI runs it.
+# The SDK loader accepts an install only if no other user can write to a parent
+# folder. A shared temporary folder is not such a parent, so use the home folder.
+SCRATCH="$(mktemp -d "${HOME}/.subswitch-smoke.XXXXXX")"
+SCRATCH="$(cd "${SCRATCH}" && pwd -P)"
 SERVE_PID=""
+umask 022
+
+fail() {
+  echo "Smoke: $1" >&2
+  exit 1
+}
 
 stop_serve() {
   local pid="${SERVE_PID}" attempt
@@ -25,36 +33,76 @@ stop_serve() {
 
 cleanup() {
   if [ -n "${SERVE_PID}" ]; then stop_serve || true; fi
-  rm -rf "${TMPDIR_INSTALL}"
+  rm -rf "${SCRATCH}"
 }
 trap cleanup EXIT
 
-# Keep packaging artifacts inside this run's temporary directory too.
+node - "${SCRATCH}" <<'NODE' || fail "a parent of the scratch folder is not safe for the install test"
+const { lstatSync } = require("node:fs");
+const { dirname } = require("node:path");
+for (let folder = process.argv[2], depth = 0; depth < 64; depth++, folder = dirname(folder)) {
+  const stat = lstatSync(folder);
+  if ((stat.mode & 0o022) !== 0 || (stat.uid !== 0 && stat.uid !== process.getuid())) {
+    console.error(`Smoke: other users can write to ${folder}`);
+    process.exit(1);
+  }
+  if (dirname(folder) === folder) break;
+}
+NODE
+
+# Each command of the test uses only scratch folders. No key is set.
+WORK="${SCRATCH}/work"
+mkdir -m 700 "${WORK}" "${SCRATCH}/home" "${SCRATCH}/native-codex" "${SCRATCH}/user-config" \
+  "${SCRATCH}/cache" "${SCRATCH}/state" "${SCRATCH}/data" "${SCRATCH}/npm-cache"
+export HOME="${SCRATCH}/home" CODEX_HOME="${SCRATCH}/native-codex" \
+  XDG_CONFIG_HOME="${SCRATCH}/user-config" XDG_CACHE_HOME="${SCRATCH}/cache" \
+  XDG_STATE_HOME="${SCRATCH}/state" XDG_DATA_HOME="${SCRATCH}/data" \
+  npm_config_cache="${SCRATCH}/npm-cache" NO_COLOR=1
+unset CURSOR_API_KEY
+
 cd "${REPO_ROOT}"
-TARBALL="$(npm pack --pack-destination "${TMPDIR_INSTALL}" --json 2>/dev/null | node -e "const d=require('fs').readFileSync('/dev/stdin','utf8'); console.log(JSON.parse(d)[0].filename)")"
-TARBALL_ABS="${TMPDIR_INSTALL}/${TARBALL}"
+npm pack --pack-destination "${SCRATCH}" --json > "${SCRATCH}/pack.json" 2> "${SCRATCH}/pack.log" ||
+  { cat "${SCRATCH}/pack.log" >&2; fail "npm can not pack the package"; }
+TARBALL="$(node - "${SCRATCH}/pack.json" <<'NODE'
+const assert = require("node:assert/strict");
+const [pack] = JSON.parse(require("node:fs").readFileSync(process.argv[2], "utf8"));
+const files = pack.files.map(({ path }) => path);
+assert.ok(files.includes("dist/cursor-sdk-host.js"), "the package must have the program that loads the SDK");
+assert.deepEqual(files.filter((path) => /node_modules|@cursor/.test(path)), [], "the package must have no SDK file");
+console.log(pack.filename);
+NODE
+)"
 
-echo "Smoke: installing ${TARBALL} into ${TMPDIR_INSTALL}"
-cd "${TMPDIR_INSTALL}"
-npm install --save "${TARBALL_ABS}" >/dev/null 2>&1
+# Start each installed program from this folder. The loader refuses an install below the current folder.
+cd "${WORK}"
 
-mkdir -m 700 "${TMPDIR_INSTALL}/home" "${TMPDIR_INSTALL}/native-codex" \
-  "${TMPDIR_INSTALL}/user-config" "${TMPDIR_INSTALL}/cache" \
-  "${TMPDIR_INSTALL}/state" "${TMPDIR_INSTALL}/data"
+install_package() {
+  local prefix="$1"
+  shift
+  echo "Smoke: installing ${TARBALL} into ${prefix} $*"
+  mkdir -m 755 "${prefix}"
+  npm install -g --prefix "${prefix}" --no-audit --no-fund "$@" "${SCRATCH}/${TARBALL}" > "${SCRATCH}/install.log" 2>&1 ||
+    { cat "${SCRATCH}/install.log" >&2; fail "npm can not install the package. The test needs the npm registry."; }
+}
+
+install_package "${SCRATCH}/default"
+PACKAGE_ROOT="${SCRATCH}/default/lib/node_modules/subswitch"
+SUBSWITCH="${SCRATCH}/default/bin/subswitch"
+if [ ! -d "${PACKAGE_ROOT}/node_modules/@cursor/sdk" ]; then
+  fail "the default install has no Cursor SDK. npm skips an optional package that it can not get from the npm registry."
+fi
 
 # Verify that the packaged binary resolves and prints its version.
-VERSION_OUT="$(HOME="${TMPDIR_INSTALL}/home" CODEX_HOME="${TMPDIR_INSTALL}/native-codex" node_modules/.bin/subswitch --version)"
+VERSION_OUT="$("${SUBSWITCH}" --version)"
 echo "  subswitch version: ${VERSION_OUT}"
 
 # Check route discovery with the example from the installed package.
-HOME="${TMPDIR_INSTALL}/home" CODEX_HOME="${TMPDIR_INSTALL}/native-codex" \
-  XDG_CONFIG_HOME="${TMPDIR_INSTALL}/user-config" XDG_CACHE_HOME="${TMPDIR_INSTALL}/cache" \
-  XDG_STATE_HOME="${TMPDIR_INSTALL}/state" XDG_DATA_HOME="${TMPDIR_INSTALL}/data" node <<'NODE'
+node - "${PACKAGE_ROOT}" <<'NODE'
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
-const { dirname, join } = require("node:path");
-const packageRoot = dirname(require.resolve("subswitch/package.json"));
+const { join } = require("node:path");
+const packageRoot = process.argv[2];
 const examplePath = join(packageRoot, "subswitch.wave1.example.json");
 const example = JSON.parse(readFileSync(examplePath, "utf8"));
 assert.equal(example.configVersion, 2);
@@ -78,15 +126,34 @@ NODE
 
 # Ask the OS for an available port; never assume a developer port is unused.
 SMOKE_PORT="$(node -e 'const net=require("node:net"); const s=net.createServer(); s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
-node -e 'const fs=require("node:fs");fs.writeFileSync("subswitch.config.json",JSON.stringify({port:Number(process.argv[1]),providers:{codex:{authFile:process.cwd()+"/unused-auth.json"}}}),{mode:0o600});' "${SMOKE_PORT}"
+# Each address of a provider is a closed port on this machine.
+export SUBSWITCH_CONFIG="${WORK}/subswitch.config.json"
+node - "${SMOKE_PORT}" "${SUBSWITCH_CONFIG}" <<'NODE'
+const [, , port, file] = process.argv;
+const closed = "http://127.0.0.1:9";
+require("node:fs").writeFileSync(file, JSON.stringify({
+  port: Number(port), anthropic: { baseUrl: closed },
+  providers: {
+    codex: { authFile: `${process.cwd()}/unused-auth.json`, baseUrl: `${closed}/backend-api/codex` },
+    ollama: { enabled: false }, cursor: {},
+  },
+}), { mode: 0o600 });
+NODE
+
+# The doctor ends with a failure, because no sign-in is stored. Only the SDK rows count here.
+"${SUBSWITCH}" doctor > "${SCRATCH}/doctor.txt" 2>&1 || true
+if ! grep -Eq '^ *cursor SDK: +1\.6\.1$' "${SCRATCH}/doctor.txt" ||
+   ! grep -Eq '^ *cursor sign-in: .*Subswitch has no valid Cursor sign-in' "${SCRATCH}/doctor.txt"; then
+  grep -i cursor "${SCRATCH}/doctor.txt" >&2 || true
+  fail "the default install does not accept the Cursor SDK"
+fi
+echo "  default install: the Cursor SDK is accepted"
+
 (
   umask 077
-  printf '%s\n' "openai_base_url = \"http://127.0.0.1:${SMOKE_PORT}/codex/v1\"" 'model = "gpt-5"' > "${TMPDIR_INSTALL}/native-codex/config.toml"
+  printf '%s\n' "openai_base_url = \"http://127.0.0.1:${SMOKE_PORT}/codex/v1\"" 'model = "gpt-5"' > "${CODEX_HOME}/config.toml"
 )
-HOME="${TMPDIR_INSTALL}/home" CODEX_HOME="${TMPDIR_INSTALL}/native-codex" \
-  XDG_CONFIG_HOME="${TMPDIR_INSTALL}/user-config" XDG_CACHE_HOME="${TMPDIR_INSTALL}/cache" \
-  XDG_STATE_HOME="${TMPDIR_INSTALL}/state" XDG_DATA_HOME="${TMPDIR_INSTALL}/data" \
-  SUBSWITCH_CONFIG="${TMPDIR_INSTALL}/subswitch.config.json" node_modules/.bin/subswitch serve &
+"${SUBSWITCH}" serve &
 SERVE_PID="$!"
 
 wait_for_health() {
@@ -95,26 +162,22 @@ wait_for_health() {
   MAX=50
   until BODY="$(curl --noproxy '*' --max-time 1 -sf "http://127.0.0.1:${SMOKE_PORT}/__subswitch/health" 2>/dev/null)"; do
     if ! kill -0 "${SERVE_PID}" 2>/dev/null; then
-      echo "Smoke: the isolated server exited before becoming healthy" >&2
-      exit 1
+      fail "the isolated server exited before becoming healthy"
     fi
     ATTEMPTS=$((ATTEMPTS + 1))
     if [ "${ATTEMPTS}" -ge "${MAX}" ]; then
-      echo "Smoke: health endpoint did not respond after ${MAX} attempts" >&2
-      exit 1
+      fail "health endpoint did not respond after ${MAX} attempts"
     fi
     sleep 0.2
   done
 
   if ! kill -0 "${SERVE_PID}" 2>/dev/null; then
-    echo "Smoke: the health response was not from the running test server" >&2
-    exit 1
+    fail "the health response was not from the running test server"
   fi
 
   if ! printf '%s\n' "${BODY}" | grep -q '"name":"subswitch"' ||
      ! printf '%s\n' "${BODY}" | grep -Eq '"pid":'"${SERVE_PID}"'[,}]'; then
-    echo "Smoke: unexpected health response: ${BODY}" >&2
-    exit 1
+    fail "unexpected health response: ${BODY}"
   fi
 
   echo "Smoke: OK — ${BODY}"
@@ -123,7 +186,7 @@ wait_for_health() {
 wait_for_health
 
 # Check the repair and the local reply from the installed relay.
-node --input-type=module - "${SMOKE_PORT}" "${TMPDIR_INSTALL}/native-codex/config.toml" <<'NODE'
+node --input-type=module - "${SMOKE_PORT}" "${CODEX_HOME}/config.toml" <<'NODE'
 import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 const [, , port, file] = process.argv;
@@ -142,9 +205,35 @@ NODE
 
 stop_serve
 
-HOME="${TMPDIR_INSTALL}/home" CODEX_HOME="${TMPDIR_INSTALL}/native-codex" \
-  XDG_CONFIG_HOME="${TMPDIR_INSTALL}/user-config" XDG_CACHE_HOME="${TMPDIR_INSTALL}/cache" \
-  XDG_STATE_HOME="${TMPDIR_INSTALL}/state" XDG_DATA_HOME="${TMPDIR_INSTALL}/data" \
-  SUBSWITCH_CONFIG="${TMPDIR_INSTALL}/subswitch.config.json" node_modules/.bin/subswitch serve &
+"${SUBSWITCH}" serve &
 SERVE_PID="$!"
 wait_for_health
+stop_serve
+
+# An install with no optional package keeps each other route. A Cursor request gets one fixed reply.
+install_package "${SCRATCH}/no-optional" --omit=optional
+if [ -e "${SCRATCH}/no-optional/lib/node_modules/subswitch/node_modules/@cursor" ]; then
+  fail "the install with no optional package has a Cursor SDK"
+fi
+SUBSWITCH="${SCRATCH}/no-optional/bin/subswitch"
+"${SUBSWITCH}" doctor --json > "${SCRATCH}/doctor.json"
+"${SUBSWITCH}" serve &
+SERVE_PID="$!"
+wait_for_health
+node --input-type=module - "${SMOKE_PORT}" "${SCRATCH}/doctor.json" <<'NODE'
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const [, , port, file] = process.argv;
+const { providers } = JSON.parse(readFileSync(file, "utf8"));
+assert.equal(providers.find(({ id }) => id === "cursor").sdk, "absent");
+const reply = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+  method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5_000),
+  body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Hello" }] }),
+});
+assert.equal(reply.status, 503);
+assert.deepEqual((await reply.json()).error, {
+  type: "api_error", message: "The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.",
+});
+console.log("  install with no optional package: a Cursor request gets the fixed reply");
+NODE
+stop_serve
