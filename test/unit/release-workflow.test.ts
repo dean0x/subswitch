@@ -75,6 +75,18 @@ describe("release workflow", () => {
     assert.doesNotMatch(readWorkflow("release.yml"), /^\s*cache:/m);
   });
 
+  it("release.yml has a job time limit", () => {
+    // Without it, GitHub stops a hung release only after 6 hours.
+    assert.match(readWorkflow("release.yml"), /^\s*timeout-minutes: \d+\s*$/m);
+  });
+
+  it("release.yml uses a Node version with the test runner fix", () => {
+    // Node 24.18.0 has the fix: https://github.com/nodejs/node/issues/62693
+    const match = /^\s*node-version: "\^(\d+)\.(\d+)\.(\d+)"\s*$/m.exec(readWorkflow("release.yml"));
+    assert.ok(match, "no caret range for node-version");
+    assert.ok(atLeast(match.slice(1, 4).map(Number), [24, 18, 0]));
+  });
+
   it("release.yml can request the workflow identity token", () => {
     assert.match(readWorkflow("release.yml"), /^\s*id-token:\s*write\s*$/m);
   });
