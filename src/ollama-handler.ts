@@ -164,8 +164,9 @@ function runChat(res: ServerResponse, context: {
   let observed: OllamaStreamFailure | undefined;
   function recordStreamFault(failure: OllamaStreamFailure): void {
     observed = failure;
-    if (failure.code === "cloud_refused") binding.generation.dropEvidence(evidence.key);
-    if (failure.code === "bad_reply" && failure.unknownKey) binding.generation.markUnverified(evidence);
+    if (failure.code === "cloud_refused" || (failure.code === "bad_reply" && failure.unknownKey)) {
+      binding.generation.markUnverified(evidence);
+    }
   }
   const translated = createOllamaNdjsonTranslator({
     model: canonicalName, seed: randomUUID(), serverVersion, priorToolIds: prepared.priorToolIds, mode: prepared.mode,
@@ -270,6 +271,8 @@ export function createOllamaHandler(deps: OllamaHandlerDeps): ProviderHandler {
                 { ...connectionBudget, deadline: checkDeadline });
               if (!checked.ok) return checked;
               if (checksExpired()) return fault("unreachable");
+              // Another chat can block this model while these checks run.
+              if (runtime.readEvidence(checked.value.evidence.key)?.hasUnverifiedKeys) return fault("model_unverified");
               checking = false;
               stopChecks?.();
               const chat = buildOllamaChat(prepared.value, checked.value.evidence, checked.value.capabilities, cache);

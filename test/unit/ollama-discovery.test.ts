@@ -308,7 +308,7 @@ it("records the chat chunk shape in the same selected rule set", () => {
 });
 
 it("does not use a nearby rule set for a newer release or a gap version", () => {
-  for (const serverVersion of ["0.40.27", "0.40.26-rc1"]) {
+  for (const serverVersion of ["0.41.0", "0.40.26-rc1"]) {
     assert.equal(valueOf(parseOllamaVersionReply(json({ version: serverVersion }))), serverVersion);
     const [candidate] = valueOf(tags([row], serverVersion)).rows;
     assert.equal(candidate?.kind, "checked");

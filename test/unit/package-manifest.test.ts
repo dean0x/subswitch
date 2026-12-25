@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { posix } from "node:path";
+import { execFile } from "node:child_process";
+import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { it } from "node:test";
 import { z } from "zod";
 
@@ -25,6 +29,28 @@ it("declares the reviewed SDK as an exact optional dependency only", () => {
   assert.equal(pkg.peerDependencies[SDK], undefined);
   assert.equal(pkg.bundledDependencies, undefined);
   assert.equal(pkg.bundleDependencies, undefined);
+});
+
+it("packs only the modules of the source, also with an old file in dist, and no SDK file", { timeout: 60_000 }, async (t) => {
+  const repo = fileURLToPath(new URL("../../", import.meta.url));
+  const base = mkdtempSync(join(realpathSync(tmpdir()), "package-contents-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const copy = join(base, "package");
+  mkdirSync(join(copy, "dist/nested"), { recursive: true });
+  for (const name of ["package.json", "tsconfig.json", "tsconfig.build.json", "src"]) cpSync(join(repo, name), join(copy, name), { recursive: true });
+  symlinkSync(join(repo, "node_modules"), join(copy, "node_modules"));
+  for (const name of ["old-module.js", "nested/old-module.js"]) writeFileSync(join(copy, "dist", name), "export {};\n");
+  // The dry run writes no package. It installs nothing and does not contact the registry.
+  const { stdout } = await promisify(execFile)("npm", ["pack", "--dry-run", "--json", "--offline"], {
+    cwd: copy, timeout: 50_000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
+    env: { PATH: process.env["PATH"], HOME: base, npm_config_cache: join(base, "npm-cache"), npm_config_update_notifier: "false" },
+  });
+  const [pack] = z.array(z.object({ files: z.array(z.object({ path: z.string() })) })).parse(JSON.parse(stdout));
+  const files = pack?.files.map(({ path }) => path) ?? [];
+  const modules = globSync("**/*.ts", { cwd: join(repo, "src") }).map((name) => `dist/${name.replace(/\.ts$/, ".js")}`);
+  assert.deepEqual(files.filter((path) => path.startsWith("dist/")).sort(), modules.sort());
+  assert.ok(files.includes("dist/cursor-sdk-host.js"));
+  assert.deepEqual(files.filter((path) => /node_modules|@cursor/.test(path)), []);
 });
 
 it("locks the SDK tree to registry tarballs with integrity and no install scripts", () => {

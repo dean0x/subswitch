@@ -2,7 +2,7 @@
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
 import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, isCursorModelId, resolveCursorModelId, splitCursorModelName } from "./cursor-models.js";
-import { CURSOR_ERRORS } from "./cursor-errors.js";
+import { CURSOR_BAD_MODEL_ID } from "./cursor-errors.js";
 import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import { DEVIN_ERRORS } from "./devin-errors.js";
@@ -781,7 +781,7 @@ export const buildRoutingTable = (
 const INVALID_QUALIFIED_MODEL_ERRORS = {
   agy: AGY_ERRORS.bad_id,
   devin: DEVIN_ERRORS.bad_id,
-  cursor: CURSOR_ERRORS.bad_id,
+  cursor: CURSOR_BAD_MODEL_ID,
   ollama: { ...OLLAMA_ERRORS.invalid_id, headers: {} },
   together: {
     status: 400, type: "invalid_request_error", headers: {},

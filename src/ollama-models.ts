@@ -93,7 +93,7 @@ const chatChunk = z.strictObject({
   eval_duration: optionalInt,
 });
 
-// The source record verifies identical shapes for v0.40.23, v0.40.24, v0.40.25 and v0.40.26.
+// A source record exists for v0.40.23 to v0.40.26, with identical shapes. A newer 0.40 release has no source record.
 const VERIFIED_REPLIES = {
   version: ollamaVersionReplySchema, tags: ollamaTagsReplySchema, tagsRow, tagsRunner, show: showReply, chat: chatChunk,
   // S0-D D6.3: compact JSON with one key. The forwarded error envelope is not a local error.
@@ -109,7 +109,6 @@ export interface OllamaRunnerRules {
 }
 
 export interface OllamaRuleSet {
-  readonly version: string;
   readonly runners: ReadonlyMap<OllamaRunnerKind, OllamaRunnerRules>;
   readonly replies: typeof VERIFIED_REPLIES;
 }
@@ -146,7 +145,7 @@ const LLAMA_LOAD_PREFIXES = [
 ] as const;
 const SIZE = String.raw`[0-9]+(?:\.[0-9]+)? (?:B|[KMGTPE]iB)`;
 
-// S0 proves these reply forms for all four tags. Each tag still has its own entry.
+// S0 records these reply forms for v0.40.23 to v0.40.26. A newer 0.40 release uses them with no source record.
 const VERIFIED_RUNNERS: OllamaRuleSet["runners"] = new Map<OllamaRunnerKind, OllamaRunnerRules>([
   ["llama-shift", {
     numCtxBoundsPrompt: true,
@@ -180,11 +179,11 @@ const VERIFIED_RUNNERS: OllamaRuleSet["runners"] = new Map<OllamaRunnerKind, Oll
   }],
 ]);
 
-const RULE_SETS: ReadonlyMap<string, OllamaRuleSet> = new Map(
-  [OLLAMA_VERSION_FLOOR, "0.40.24", "0.40.25", "0.40.26"].map((version) => [version, {
-    version, runners: VERIFIED_RUNNERS, replies: VERIFIED_REPLIES,
-  }]),
-);
+const RULE_SET: OllamaRuleSet = { runners: VERIFIED_RUNNERS, replies: VERIFIED_REPLIES };
+// The first patch of each known line. Compare the Ollama source text before you add a line.
+const KNOWN_LINES: ReadonlyMap<string, number> = new Map([[`${FLOOR_MAJOR}.${FLOOR_MINOR}`, FLOOR_PATCH]]);
+// The map checks the line. The patch has no leading zero and no release candidate.
+const RELEASE = /^([0-9]+\.[0-9]+)\.(0|[1-9][0-9]{0,3})$/;
 
 export const OLLAMA_MODEL_QUALIFIER = "ollama:";
 
@@ -229,7 +228,9 @@ export function parseOllamaVersion(input: unknown): Result<string, "invalid_vers
 }
 
 export function selectOllamaRuleSet(version: string): OllamaRuleSet | undefined {
-  return RULE_SETS.get(version);
+  const [, line = "", patch] = RELEASE.exec(version) ?? [];
+  const first = KNOWN_LINES.get(line);
+  return first !== undefined && Number(patch) >= first ? RULE_SET : undefined;
 }
 
 export function fixedOllamaContext(trained: number | undefined): Result<number, ContextFailure> {

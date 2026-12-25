@@ -16,6 +16,7 @@ import { actionControlPath, publishActionControl, readActionControlOwner, stageA
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
+import { cursorFolderDeps, sweptCursorFolders } from "../helpers/cursor-fake-host.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { loadConfig } from "../../src/config.js";
 import { bounded, cli, deferred, freePort, get, handoverFixture, launch, scratchHome } from "../helpers/relay-handover-process.js";
@@ -437,20 +438,17 @@ it("restores only a child-owned or absent action control file", async (t) => {
 });
 
 for (const pending of [false, true]) {
-  it(`TP-140: handover protects overlapping workspaces from ${pending ? "a pending" : "the first"} Cursor start`, async (t) => {
-    const stateDir = await scratch(t);
+  it(`TP-140: handover protects the Cursor folders of the old relay from ${pending ? "a pending" : "the first"} Cursor start`, async (t) => {
+    const cache = await scratch(t);
     const prepared = new Server();
-    const configPath = join(stateDir, "fixture.json");
+    const configPath = join(cache, "fixture.json");
     const config = loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => JSON.stringify({ ...offline, providers: { cursor: {} } }) });
     assert.ok(config.ok);
-    const deps = value(buildTestDeps(config.value.config, noopLogger, { providerDeps: { cursor: {
-      async prepare() {
-        const resume = pending ? once(prepared, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
-        prepared.emit("ready");
-        await resume;
-        return ok({ stateDir, runnerFor: () => ({ start: () => err("binary_missing") }) });
-      },
-    } } }));
+    const deps = value(buildTestDeps(config.value.config, noopLogger, { providerDeps: { cursor: cursorFolderDeps(cache, async () => {
+      const resume = pending ? once(prepared, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
+      prepared.emit("ready");
+      await resume;
+    }) } }));
     const server = createProxyServer(deps);
     t.after(async () => { await deps.shutdownProviders(); server.close(); server.closeAllConnections(); });
     value(await listenServer(server, 0, "127.0.0.1"));
@@ -466,14 +464,13 @@ for (const pending of [false, true]) {
     await ready;
     const rig = fixture({ disableSweep: deps.disableCursorSweep });
     rig.parent.start();
-    const workspace = join(stateDir, "cursor", String(address.port), "11111111-1111-4111-8111-111111111111");
-    const configDir = join(stateDir, "cursor-config", String(address.port), "11111111-1111-4111-8111-111111111111");
-    for (const path of [workspace, configDir]) await mkdir(path, { mode: 0o700, recursive: true });
+    const old = sweptCursorFolders(cache, address.port);
+    for (const path of old) await mkdir(path, { mode: 0o700, recursive: true });
     prepared.emit("resume");
     const response = await (reply ?? send());
     assert.equal(response.status, 503);
     await response.text();
-    for (const path of [workspace, configDir]) assert.ok((await lstat(path)).isDirectory());
+    for (const path of old) assert.ok((await lstat(path)).isDirectory());
     rig.childExit();
   });
 }

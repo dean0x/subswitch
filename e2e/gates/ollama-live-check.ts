@@ -39,7 +39,7 @@ export const LIVE_PHRASE = "start the Ollama live check: 6 requests, chats and t
 interface LiveInputs { readonly modelStore: string; readonly binary: PinnedBinary }
 type Args = LiveArguments & { readonly live?: LiveInputs };
 interface Ports { readonly port: number; readonly relayPort: number }
-type FakeFault = "anthropic" | "unknown_key" | "tool_cap";
+type FakeFault = "anthropic" | "unknown_key" | "tool_cap" | "cut_prompt";
 /** Only a dry run can use a simulated client. Its requests go through the same caps as the requests of the real client. */
 type FakeClient = (start: { readonly argv: readonly string[]; readonly tokens: number; readonly timeoutMs: number;
   send(body: object): Promise<{ readonly status: number }> }) => Promise<NativeProcessResult>;
@@ -65,6 +65,12 @@ const verdict = (pass: boolean): Facts["result"] => pass ? "passed" : "failed";
 const elapsed = (start: number) => Math.round(performance.now() - start);
 const user = (content: string) => ({ role: "user", content });
 const ASK = "Reply with one short word.";
+const SMALL_CONTEXT = 512;
+/**
+ * Ollama never drops the only message. So each turn is short, and only the total is larger than the context.
+ * Ollama raises the context of a vision model to at least 2048. So the total is about 4000 words.
+ */
+const LONG_HISTORY = Array.from({ length: 81 }, (_, turn) => ({ role: turn % 2 === 0 ? "user" : "assistant", content: " word".repeat(50) }));
 const message = (content = ASK, model = QUALIFIED) => ({ model, max_tokens: 64, messages: [user(content)] });
 const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const object = (value: unknown) => isPlainObject(value) ? value : {};
@@ -205,10 +211,14 @@ function fakeOllama(fixtureName: string, fault?: FakeFault) {
         case "/api/ps": return reply({ models: loaded ? [{ ...loaded, size_vram: 1024, digest: doctorTag().digest, details: { runner: "llamacpp" } }] : [] });
         case "/api/chat": {
           const context = Number(object(body?.["options"])["num_ctx"] ?? 4096);
-          if (context === 512) return reply({ error: "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length" }, 400);
+          const history = asList(body?.["messages"]).map(object);
+          // The simulated server counts words as tokens. It refuses only a history that is too long in total.
+          const sizes = history.map(row => String(row["content"]).split(/\s+/).filter(Boolean).length);
+          const tooLong = sizes.every(size => size < context) && sizes.reduce((sum, size) => sum + size, 0) > context;
+          // With the fault, the server cuts the history and replies with status 200.
+          if (context === SMALL_CONTEXT && tooLong && fault !== "cut_prompt") return reply({ error: "the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length" }, 400);
           if (loaded?.name === model && loaded.context_length !== context) reloads++;
           loaded = body?.["keep_alive"] === 0 ? undefined : { name: model, context_length: context };
-          const history = asList(body?.["messages"]).map(object);
           const result = history.some(row => row["role"] === "tool");
           const spec = object(object(asList(body?.["tools"])[0])["function"]);
           const name = spec["name"];
@@ -485,7 +495,7 @@ async function exercise(args: Args, scratch: string, report: Report, ledger: Led
         next.firstMs !== undefined && next.firstMs <= 30_000 && cancelLog), cancelMs: next.firstMs, cancelLog };
     });
     const overflow = async (b: OllamaHttpBudget, row: typeof primary, fixed: number, compact: boolean): Promise<Facts> => {
-      const native = await direct(b, row, { options: { num_predict: 16, num_ctx: 512 }, messages: [user(" word".repeat(2000))] });
+      const native = await direct(b, row, { options: { num_predict: 16, num_ctx: SMALL_CONTEXT }, messages: LONG_HISTORY });
       if (native.result === "not_covered") return { result: "not_covered", direct: "not_covered" };
       const tooLong = "word".repeat(fixed + 4);
       const incoming = await through(b, message(tooLong, `ollama:${row.key.canonicalName}`));

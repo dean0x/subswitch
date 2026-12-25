@@ -476,6 +476,37 @@ for (const [label, fields, blocked] of [
   });
 }
 
+for (const saved of [true, false]) {
+  // The refresh saves a block, up to about 60 s later. This test records that limit.
+  it(saved ? "keeps a saved block after a restart" : "loses a block if the relay restarts before the save", async (t) => {
+    const f = fixture();
+    const directory = await mkdtemp(join(tmpdir(), "subswitch-ollama-block-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const { key } = work(f);
+    const relay = async () => {
+      const runtime = value(createOllamaRuntime(ADDRESS, { ...f.deps, snapshotDirectory: directory,
+        readSnapshot: readOllamaSnapshot, stageSnapshot: stageOllamaSnapshot }));
+      const owner = value(runtime.apply(true));
+      value(runtime.activate());
+      value(await owner.refresh());
+      return { runtime, owner };
+    };
+    const { runtime, owner } = await relay();
+    const evidence = runtime.readEvidence(key);
+    assert.equal(evidence?.locality, "local");
+    owner.markUnverified(evidence);
+    assert.equal(runtime.readEvidence(key)?.hasUnverifiedKeys, true);
+    if (saved) {
+      await f.advance(60_000);
+      value(await owner.refresh());
+    }
+    runtime.close();
+    const next = await relay();
+    assert.equal(next.runtime.readEvidence(key)?.hasUnverifiedKeys, saved);
+    next.runtime.close();
+  });
+}
+
 it("TP-79 aborts a start poll without a second spawn or a later read", async () => {
   const f = fixture();
   f.state.stopped = true;
