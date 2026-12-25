@@ -1,8 +1,9 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveTrustedTreePath } from "../../src/binary-trust.js";
 import { CLI_ENTRY } from "./cli-child.js";
 
 const REPO = fileURLToPath(new URL("../../", import.meta.url));
@@ -46,10 +47,27 @@ export const writeFakeSdk = (modules: string): void => {
   copyFileSync(join(REPO, "test/fixtures/cursor-sdk.mjs"), join(sdk, "dist/esm/index.js"));
 };
 
+/**
+ * The loader refuses a parent folder that other users can write to, such as /tmp on Linux. The host refuses state in a
+ * repository, and the loader refuses an install below the working folder. The home folder is the other safe place.
+ */
+const installParent = (): string => {
+  const temporary = resolveTrustedTreePath(realpathSync(tmpdir()), "directory", {
+    lstat: lstatSync, realpath: realpathSync, uid: process.getuid?.(), platform: process.platform,
+  });
+  return temporary.ok ? temporary.value : realpathSync(homedir());
+};
+
 const install = (programs: readonly string[]) => {
-  // The loader refuses a shared parent folder such as /tmp on Linux.
-  const parent = process.platform === "darwin" ? realpathSync(tmpdir()) : join(REPO, "node_modules");
-  const base = mkdtempSync(join(parent, "cursor-sdk-host-"));
+  const base = mkdtempSync(join(installParent(), "cursor-sdk-host-"));
+  try { return fillInstall(base, programs); }
+  catch (error) {
+    rmSync(base, { recursive: true, force: true });
+    throw error;
+  }
+};
+
+const fillInstall = (base: string, programs: readonly string[]) => {
   const root = join(base, "lib/node_modules/subswitch");
   const modules = join(root, "node_modules");
   writeFakeSdk(modules);
