@@ -111,7 +111,8 @@ it("shows the install page or explains how the relay fills an empty list", async
   assert.doesNotMatch(empty.stdout, /not installed|Subswitch found no Ollama/);
   await save(directory, address, []);
   const blocked = await run(["models"]);
-  assert.match(blocked.stdout, /No checked Ollama models\./);
+  assert.match(blocked.stdout, /No usable saved Ollama models\. Run subswitch doctor\./);
+  assert.doesNotMatch(blocked.stdout, /The relay fills this list/);
   assert.doesNotMatch(blocked.stdout, /Subswitch found no Ollama/);
 });
 

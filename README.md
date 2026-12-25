@@ -1159,7 +1159,8 @@ Do not use `subswitch restart` for this step, because the old relay can still se
 For the login service, use the [service restart command](#macos-login-service).
 
 **Requirements.** Install [Ollama](https://ollama.com/download) yourself on macOS or Linux.
-Subswitch supports Ollama versions `0.40.23`, `0.40.24`, `0.40.25`, and `0.40.26`.
+Subswitch supports Ollama `0.40.23` or a newer 0.40 release. It does not support release candidates.
+A new line such as 0.41 needs an update of Subswitch.
 To let Subswitch start Ollama, use a trusted `/Applications/Ollama.app` on macOS,
 a trusted `ollama` executable at `/usr/local/bin/ollama`, or the Homebrew formula `ollama` on macOS.
 Homebrew must use its standard location, `/opt/homebrew` or `/usr/local`, with its standard folder permissions.
@@ -1208,7 +1209,7 @@ The server must run as your user and listen only on this computer.
 The relay reads the version, model list, and model details again before it sends a chat.
 These checks add time to each chat. Together they have a limit of 10 s, with a new limit after a start.
 If they do not finish in that time, the chat gets a local error and the relay does not retry.
-The relay refuses a model that runs off this computer and a tag that contains `cloud` or equals `local`.
+The relay refuses a model that Ollama marks as remote and a tag that contains `cloud` or equals `local`.
 The tag check ignores case.
 
 **Names and paths.** Write the name as `ollama:<name>`, with a lower-case prefix and no leading space.
@@ -1232,10 +1233,13 @@ Other bodies with an unread model keep normal passthrough.
 | Ollama is still starting | Retry in a few seconds. |
 | Ollama did not start | Open Ollama once, then retry. |
 | Subswitch could not reach the server | Run `subswitch doctor`. |
-| The server did not answer as Ollama | Check `providers.ollama.address`, or stop the other program on that port. |
+| The server did not answer as Ollama | Check `providers.ollama.address`, or stop the other program on that port. If Ollama runs there, check for a Subswitch update. |
+| Subswitch cannot verify this model with this version of Ollama | Check for a Subswitch update, or pick a model that `subswitch doctor` lists as routable. |
+| Ollama sent a reply that Subswitch cannot read | Check for a Subswitch update. |
+| No usable saved Ollama models | Run `subswitch doctor`. |
 | Subswitch could not save its relay record | The route stays off. Correct the state folder, then restart Subswitch. |
 | Ollama is not turned on | Turn the route on. If the error names a rule, you can change that rule instead. |
-| Ollama is too old | Update to a supported version. |
+| Ollama is too old | Update Ollama to `0.40.23` or a newer 0.40 release. |
 | Ollama runs as another user | Run Ollama as your own user. |
 | Ollama listens beyond this computer | Set Ollama to listen on this computer only. |
 | The relay cannot check the owner | Retry. If the error repeats, run `subswitch doctor`. |
@@ -1258,8 +1262,13 @@ All timeout values are whole milliseconds.
 
 - A model can change between the last check and the chat. The two operations are separate.
   The relay ends the reply if it detects remote use, but it cannot take back a prompt.
+  It then refuses later chats with that model. The next refresh saves this block, usually within about 60 s.
+  A restart before the save removes the block. If the save fails, a restart also removes it.
+  The block also ends when the model leaves the Ollama list, or when the model, the Ollama version, or the Subswitch version changes.
+- We compared the source text of Ollama 0.40.23 to 0.40.26. A newer 0.40 release can act differently.
+  For example, it can cut a long prompt with no error. Subswitch does not find such a cut.
 - An unverified request field or reply field can stop the request or reply.
-  Models on a newer Ollama version can stay unavailable until you update Subswitch.
+  Models on a new Ollama line, or on a release with a new reply form, can stay unavailable until you update Subswitch.
   After an update of Subswitch, the relay checks a blocked model again.
 - A difference in effective options between Subswitch and another client can cause a model reload.
   Subswitch sets a fixed context. Ollama can also reuse a loaded model.

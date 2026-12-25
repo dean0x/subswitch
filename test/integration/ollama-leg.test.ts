@@ -416,7 +416,7 @@ for (const [label, tags, show, code] of [
 }
 
 for (const [version, code] of [["0.40.22", "too_old"], [`fixture${SPECIAL}`, "not_ollama"],
-  ["0.40.27", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
+  ["0.41.0", "model_unverified"], ["1.0.0", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
   test(`refuses a version with verdict ${code}: ${JSON.stringify(version)}`, async t => {
     const rig = await start(t, { handle: (req, res) => {
       if (req.url !== VERSION) return false;
@@ -426,6 +426,41 @@ for (const [version, code] of [["0.40.22", "too_old"], [`fixture${SPECIAL}`, "no
     await expectError(await rig.send(), code);
     assert.equal(rig.chats().length, 0);
     assert.equal(rig.logs.filter(log => log.fields?.errorCode === code).length, 1);
+  });
+}
+
+const NEWER = "0.40.27";
+const NEW_KEY = { extra: "private fixture" };
+
+test("serves one chat on a newer 0.40 release that gives the known replies", async t => {
+  const rig = await start(t, { handle: (req, res) => {
+    if (req.url !== VERSION) return false;
+    json(res, { version: NEWER });
+    return true;
+  } });
+  const reply = await rig.send();
+  const text = await reply.text();
+  assert.equal(reply.status, 200, text);
+  assert.match(text, /local answer/);
+  assert.deepEqual(rig.paths(), [...PROOF, SHOW, CHAT]);
+});
+
+for (const [label, path, body, code] of [
+  ["version reply", VERSION, { version: NEWER, ...NEW_KEY }, "not_ollama"],
+  ["list envelope", TAGS, { models: [ROW], ...NEW_KEY }, "bad_reply"],
+  ["model row", TAGS, { models: [{ ...ROW, ...NEW_KEY }] }, "model_unverified"],
+  ["details of the model row", TAGS, { models: [{ ...ROW, details: { ...ROW.details, ...NEW_KEY } }] }, "model_unverified"],
+  ["model details reply", SHOW, { ...ollamaShowReply, ...NEW_KEY }, "model_unverified"],
+  ["fixed part of the model details", SHOW, { ...ollamaShowReply, details: { ...ollamaShowReply.details, ...NEW_KEY } }, "model_unverified"],
+] as const) {
+  test(`sends no chat to a newer 0.40 release with a new key in the ${label}`, async t => {
+    const rig = await start(t, { handle: (req, res) => {
+      if (req.url !== path && req.url !== VERSION) return false;
+      json(res, req.url === path ? body : { version: NEWER });
+      return true;
+    } });
+    await expectError(await rig.send(), code);
+    assert.equal(rig.chats().length, 0);
   });
 }
 
@@ -535,14 +570,9 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
       await waitFor(closed.promise);
       assert.equal(rig.chats().length, 1);
       assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: code }]);
-      if (code === "cloud_refused") {
-        assert.equal(evidence(rig), undefined);
-        rig.setChat(ndjson(DONE));
-        const next = await rig.send();
-        assert.equal(next.status, 200, await next.text());
-        assert.deepEqual(rig.paths().slice(-5), [...PROOF, SHOW, CHAT]);
-      } else if (code === "bad_reply") {
+      if (code !== "stream_error") {
         assert.equal(evidence(rig)?.hasUnverifiedKeys, true);
+        rig.setChat(ndjson(DONE));
         await expectError(await rig.send(), "model_unverified");
         assert.equal(rig.chats().length, 1);
       }
@@ -582,10 +612,41 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
     assert.equal(rig.chats().length, 1);
     assert.equal(rig.fake.connectionCount, 1);
     assert.deepEqual(rig.startCalls, []);
-    assert.equal(evidence(rig), undefined);
+    assert.equal(evidence(rig)?.hasUnverifiedKeys, true);
     assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: "cloud_refused" }]);
   });
 }
+
+test("sends no chat from a request that is in its checks when another chat gets the remote marker", async t => {
+  const firstChat = event();
+  const secondChecks = event();
+  let sendMarker = () => {};
+  let finishChecks = () => {};
+  let shows = 0;
+  const rig = await start(t, { handle: (req, res) => {
+    // The first request reads two shows. The third show belongs to the checks of the second request.
+    if (req.url !== SHOW || ++shows !== 3) return false;
+    finishChecks = () => { json(res, ollamaShowReply); };
+    secondChecks.resolve();
+    return true;
+  } });
+  rig.setChat((_req, res) => {
+    sendMarker = () => { res.writeHead(200, { "content-type": "application/x-ndjson" }).end(line({ ...DONE, remote_host: "" })); };
+    firstChat.resolve();
+  });
+  const first = rig.send();
+  await waitFor(firstChat.promise);
+  rig.setChat(ndjson(DONE));
+  const second = rig.send();
+  await waitFor(secondChecks.promise);
+  assert.equal(evidence(rig)?.locality, "local");
+  sendMarker();
+  await expectError(await first, "cloud_refused");
+  assert.equal(evidence(rig)?.hasUnverifiedKeys, true);
+  finishChecks();
+  await expectError(await second, "model_unverified");
+  assert.deepEqual(rig.paths(), [...PROOF, SHOW, CHAT, ...PROOF]);
+});
 
 async function startWithFallbacks(t: TestContext, options: Pick<RigOptions, "proveOwner"> = {}) {
   const codex = await startFakeUpstream((_req, res) => res.writeHead(500).end());

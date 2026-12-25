@@ -364,6 +364,20 @@ describe("overflow with a simulated client", () => {
   });
 });
 
+for (const [name, fault, direct, failure] of [
+  ["passes the overflow cases when the server refuses a long history", undefined, "passed", undefined],
+  ["fails the overflow cases when the server cuts a long history and replies with status 200", "cut_prompt", "failed", "case_failed"],
+] as const) it(name, async (t) => {
+  const { runCheck } = await import(mainPath);
+  const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeFault: fault });
+  for (const id of ["overflow", "second_model"]) {
+    const row = report?.cases.find((item: { name: string }) => item.name === id);
+    assert.deepEqual({ result: row?.result, direct: row?.direct, relayOverflow: row?.relayOverflow, chats: row?.chats },
+      { result: direct, direct, relayOverflow: "passed", chats: 1 }, id);
+  }
+  assert.equal(report?.failure, failure);
+});
+
 it("refuses an extra native path before it reaches the fake server", async (t) => {
   const { createLedger, gateSocket } = await import(safetyPath);
   const ledger = createLedger(budget().signal);
