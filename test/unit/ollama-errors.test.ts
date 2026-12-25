@@ -20,7 +20,7 @@ it("classifies each recorded overflow and load failure at each proven version", 
 it("does not apply a recorded error pattern to another runner, version or status", () => {
   for (const { kind, status, body, code } of replies) {
     const fallback = status === 400 ? "request_refused" : "server_error";
-    for (const tag of ["0.22.1", "0.40.22", "0.40.26-rc1", "0.40.27"]) {
+    for (const tag of ["0.22.1", "0.40.22", "0.40.26-rc1", "0.41.0"]) {
       assert.equal(classifyOllamaUpstreamError(status, body, tag, kind), fallback, `${tag} ${body}`);
     }
     for (const other of [undefined, "go", "llama-shift", "llama-no-shift", "mlx"] as const) {
@@ -91,8 +91,8 @@ const expected = {
   request_invalid: [400, INVALID, "The request has a malformed body or history for the Ollama route.", "", REJECTED],
   content_unsupported: [400, INVALID, "This Ollama model cannot take some content of this request without loss.", "Pick a model that supports this content, or remove it.", REJECTED],
   not_installed: [400, INVALID, "Subswitch found no Ollama that it can start.", "To install Ollama, go to https://ollama.com/download.", "ollama_not_installed"],
-  too_old: [400, INVALID, "This Ollama version is too old for Subswitch.", "Update Ollama to 0.40.23 or newer. Download it from https://ollama.com/download.", "ollama_version_unsupported"],
-  not_ollama: [400, INVALID, "The server at the Ollama address did not answer as Ollama.", "Check providers.ollama.address or stop the other program on that port.", "ollama_server_unrecognized"],
+  too_old: [400, INVALID, "This Ollama version is too old for Subswitch.", "Update Ollama to 0.40.23 or a newer 0.40 release. Download it from https://ollama.com/download.", "ollama_version_unsupported"],
+  not_ollama: [400, INVALID, "The server at the Ollama address did not answer as Ollama.", "Check providers.ollama.address, or stop the other program on that port. If Ollama runs there, check for a Subswitch update.", "ollama_server_unrecognized"],
   owner_refused: [400, INVALID, "The Ollama server is not run by your user.", "Run Ollama as your own user.", "ollama_owner_refused"],
   listener_exposed: [400, INVALID, "The Ollama server listens on every network interface, so Subswitch does not send prompts to it.", "Set Ollama to listen on this computer only.", "ollama_listener_exposed"],
   owner_unverified: [503, API, "Subswitch could not check who runs the Ollama server.", "Retry; if it repeats, run subswitch doctor.", "ollama_owner_unverified"],
@@ -104,7 +104,7 @@ const expected = {
   model_pending: [503, API, "Subswitch has not finished its check of this Ollama model.", "Retry in a few seconds.", "ollama_model_pending", "2"],
   model_changed: [503, API, "This Ollama model changed after Subswitch checked it.", "Retry; Subswitch checks it again.", "ollama_model_changed", "2"],
   model_unsupported: [400, INVALID, "This Ollama model cannot serve Claude Code: it lacks tool support or enough context.", "Pick a model that doctor lists as routable.", "ollama_model_unsupported"],
-  model_unverified: [400, INVALID, "Subswitch cannot verify that this Ollama model runs on this machine.", "Update Subswitch, or pick a model that doctor lists as routable.", "ollama_model_unverified"],
+  model_unverified: [400, INVALID, "Subswitch cannot verify this model with this version of Ollama.", "Check for a Subswitch update, or pick a model that doctor lists as routable.", "ollama_model_unverified"],
   cloud_refused: [400, INVALID, "This Ollama model runs off this machine, so Subswitch does not route to it.", "Pick a local model.", "ollama_cloud_refused"],
   prompt_too_long: [400, INVALID, "prompt is too long: the request does not fit the context of this local model.", "", "ollama_prompt_too_long"],
   forced_tool_choice: [400, INVALID, "The Ollama route does not accept a forced tool choice.", "", REJECTED],
@@ -116,7 +116,7 @@ const expected = {
   busy: [503, API, "Ollama is busy. Retry later.", "", "ollama_busy", "123456"],
   server_error: [502, API, "Ollama returned an error.", "Run subswitch doctor.", "ollama_upstream_error"],
   stream_error: [502, API, "Ollama stopped with an error during the reply.", "", "ollama_stream_interrupted"],
-  bad_reply: [502, API, "Ollama sent a reply that Subswitch cannot read.", "", "ollama_reply_invalid"],
+  bad_reply: [502, API, "Ollama sent a reply that Subswitch cannot read.", "Check for a Subswitch update.", "ollama_reply_invalid"],
   timeout: [504, API, "Ollama request timed out.", "Raise providers.ollama.requestTimeoutMs or streamIdleTimeoutMs.", "ollama_timeout"],
 } as const satisfies Readonly<Record<OllamaErrorCode, readonly [number, string, string, string, string | undefined, string?]>>;
 
@@ -143,7 +143,7 @@ it("chooses the fixed update line for the known install kind", () => {
     ["other", "Download it from https://ollama.com/download."],
   ] as const) {
     const error = renderOllamaError("too_old", "before_headers", { installKind });
-    assert.equal(error.message, `This Ollama version is too old for Subswitch. Update Ollama to 0.40.23 or newer. ${line}`);
+    assert.equal(error.message, `This Ollama version is too old for Subswitch. Update Ollama to 0.40.23 or a newer 0.40 release. ${line}`);
   }
 });
 

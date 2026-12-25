@@ -71,11 +71,15 @@ it("checks the version syntax and the 0.40.23 floor", () => {
   }
 });
 
-it("uses the exact rule set for each approved tag and none for other versions", () => {
-  for (const version of ["0.40.23", "0.40.24", "0.40.25", "0.40.26"]) {
-    assert.equal(selectOllamaRuleSet(version)?.version, version);
+it("selects the rule set for each finished 0.40 release from 0.40.23 and for no other version", () => {
+  const rules = selectOllamaRuleSet("0.40.23");
+  assert.ok(rules);
+  for (const version of ["0.40.24", "0.40.25", "0.40.26", "0.40.27", "0.40.100", "0.40.9999"]) {
+    assert.equal(selectOllamaRuleSet(version), rules, version);
   }
-  for (const version of ["0.22.1", "0.40.22", "0.40.25-rc1", "0.40.26-rc1", "0.40.27", "0.40.025", "__proto__"]) {
+  for (const version of ["0.22.1", "0.40.0", "0.40.9", "0.40.22", "0.40.25-rc1", "0.40.26-rc1", "0.40.27-rc1", "0.40.025", "0.40.027",
+    "00.40.27", "0.040.27", "0.4.27", "0.4.0.27", "0.400.27", "0.39.27", "0.41.0", "0.41.27", "1.0.0", "1.40.27", "0.40", "0.40.", "0.40.10000",
+    "v0.40.27", " 0.40.27", "0.40.27\n", "0.40.27+local", "0.40.2e3", "", "__proto__", "constructor", "__proto__.27"]) {
     assert.equal(selectOllamaRuleSet(version), undefined, version);
   }
 });
@@ -190,7 +194,7 @@ it("refuses otherwise identical evidence from a gap or a newer version", () => {
       key: { ...evidence.key, serverVersion: "0.40.25" },
     };
     assert.ok(ollamaModelRoutability(candidate).ok, `${kind} ${candidate.key.serverVersion}`);
-    for (const serverVersion of ["0.40.26-rc1", "0.40.27"]) {
+    for (const serverVersion of ["0.40.26-rc1", "0.41.0"]) {
       assert.deepEqual(
         ollamaModelRoutability({ ...candidate, key: { ...candidate.key, serverVersion } }),
         { ok: false, error: "runner_unproven" },

@@ -28,6 +28,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - If the model provider refuses a Cursor request, you get a fixed message with HTTP 409. The relay does not send the request again and does not use another model.
 - In `subswitch models --json`, the `displayName` of the `cursor` provider is now `Grok Build SDK`.
 - `subswitch run-action` no longer passes the Cursor and Grok Build key names, such as `CURSOR_API_KEY`, to the program that it starts.
+- The `ollama:` route accepts Ollama 0.40.23 and each newer 0.40 release. Release candidates stay refused, and a new line such as 0.41 needs an update of Subswitch.
+  We compared the source text of 0.40.23 to 0.40.26. A newer 0.40 release can act differently, for example cut a long prompt with no error.
+  If Ollama marks a chat reply as remote, the relay now also refuses later chats with that model.
+  The error texts and `subswitch doctor` now tell you when to check for a Subswitch update.
+  No live run with a real Ollama server has been done yet.
 
 ### Added
 

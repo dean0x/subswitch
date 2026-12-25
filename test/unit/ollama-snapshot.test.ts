@@ -451,7 +451,7 @@ function errVerdict(reason: string) {
 
 it("does not route a model under a server version without S3 rules", async (t) => {
   const { file, read } = await fixture(t);
-  const serverVersion = "0.40.27";
+  const serverVersion = "0.41.0";
   const row = evidence();
   await writeFile(file, JSON.stringify(wire({ serverVersion, evidence: [{ ...row, key: { ...row.key, serverVersion } }] })), { mode: 0o600 });
   assert.deepEqual(value(read()).rows[0]?.verdict, errVerdict("runner_unproven"));

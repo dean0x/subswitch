@@ -48,7 +48,7 @@ function decode(frame: string): Record<string, unknown> {
   return JSON.parse(data.slice(6));
 }
 
-const badReply = { type: "error", error: { type: "api_error", message: "Ollama sent a reply that Subswitch cannot read." } };
+const badReply = { type: "error", error: { type: "api_error", message: "Ollama sent a reply that Subswitch cannot read. Check for a Subswitch update." } };
 const cloudReply = { type: "error", error: { type: "invalid_request_error",
   message: "This Ollama model runs off this machine, so Subswitch does not route to it. Pick a local model." } };
 const streamError = { type: "error", error: { type: "api_error", message: "Ollama stopped with an error during the reply." } };
@@ -306,7 +306,7 @@ it("checks the 64 MiB total cap with valid lines", async () => {
 it("accepts the verified key set for all supported tags and rejects unverified tags", () => {
   const valid = line(ollamaChatChunkWithOptionalKeys);
   for (const tag of ["0.40.23", "0.40.24", "0.40.25", "0.40.26"]) assert.equal(validateOllamaChunk(valid, tag).ok, true);
-  assert.deepEqual(validateOllamaChunk(valid, "0.40.27"), { ok: false, error: { code: "bad_reply" } });
+  assert.deepEqual(validateOllamaChunk(valid, "0.41.0"), { ok: false, error: { code: "bad_reply" } });
 });
 
 it("rejects an argument number that cannot round-trip in JSON", async () => {

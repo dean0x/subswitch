@@ -776,19 +776,19 @@ it("reports Ollama off without file or socket calls", async () => {
   assert.deepEqual(calls, []);
 });
 
-it("cannot verify the same runner at an unchecked server version", async (t) => {
-  for (const version of ["0.40.27", "0.41.0"]) {
+it("shows a model as pending on a newer 0.40 release and cannot verify it on a new line", async (t) => {
+  for (const [version, verdict] of [["0.40.27", /llama3:latest \(pending\)/], ["0.41.0", /llama3:latest \(cannot verify\)/]] as const) {
     const fake = await doctorEndpoint(t, (req, res) => res.end(req.url === "/api/version" ? JSON.stringify({ version }) :
       JSON.stringify({ models: [doctorTag()] })));
     const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner,
       readSnapshot: () => err("absent") }, fake.address);
-    assert.match(out, /llama3:latest \(cannot verify\)/);
+    assert.match(out, verdict);
     assert.match(out, /ollama status:\s+unknown/);
   }
 });
 
-for (const [reply, message] of [[{ version: "0.40.22" }, /Update Ollama to 0\.40\.23 or newer/],
-  [{ version: "0.40.23\u0001\u200b\u202e" }, /did not answer as Ollama/],
+for (const [reply, message] of [[{ version: "0.40.22" }, /Update Ollama to 0\.40\.23 or a newer 0\.40 release\./],
+  [{ version: "0.40.23\u0001\u200b\u202e" }, /did not answer as Ollama\. .*If Ollama runs there, check for a Subswitch update\./],
   [{ error: "secret fixture\u0001\u200b\u202e" }, /did not answer as Ollama/]] as const) {
   it(`rejects an unsupported version reply (${String(message)})`, async (t) => {
     const fake = await doctorEndpoint(t, (_req, res) => res.end(JSON.stringify(reply)));
