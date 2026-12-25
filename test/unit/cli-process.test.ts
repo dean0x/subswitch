@@ -67,6 +67,63 @@ it("handles a late EMFILE when the spawn has no pipes", async () => {
   assert.doesNotThrow(() => child.emit("error", Object.assign(new Error("Sample spawn error"), { code: "EMFILE" })));
 });
 
+it("stops the group and drops the open pipe on EMFILE", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stdout = new PassThrough(), signals: unknown[] = [];
+  const child = Object.assign(new EventEmitter(), { pid: process.pid + 1, stdin: undefined, stdout, stderr: undefined });
+  assert.deepEqual(trackCliProcess(child, {
+    signalGroup: (pid, signal) => { signals.push([pid - process.pid, signal]); return signal === "SIGTERM"; },
+    maxStderrBytes: 4, stderrError: "stderr_limit", closeError: "pipe_timeout", spawnError: () => "spawn_failed",
+  }), err("spawn_failed"));
+  // The test runner fails on an uncaught exception or unhandled rejection during this turn.
+  setImmediate(() => child.emit("error", Object.assign(new Error("Sample spawn error"), { code: "EMFILE" })));
+  await nextTurn();
+  t.mock.timers.tick(2_000);
+  assert.deepEqual(signals, [[1, "SIGTERM"], [1, "SIGKILL"]]);
+  assert.equal(stdout.destroyed, true);
+});
+
+it("bounds the pipe wait when the process group has already gone", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const process = new SampleChild();
+  const { child } = track(process, false);
+  child.killGroup();
+  t.mock.timers.tick(499);
+  assert.equal(process.stderr.destroyed, false);
+  t.mock.timers.tick(1);
+  assert.equal(process.stdout.destroyed, true);
+  assert.equal(process.stderr.destroyed, true);
+  assert.deepEqual(await child.exited, err("pipe_timeout"));
+});
+
+for (const event of ["close", "error"] as const) {
+  it(`cancels the pipe deadline on child ${event}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const process = new SampleChild();
+    const { child } = track(process, false);
+    child.killGroup();
+    if (event === "close") process.finish("");
+    else process.emit("error", new Error("Sample spawn error"));
+    assert.deepEqual(await child.exited, event === "close" ? ok({ code: 0, signal: null }) : err("spawn_failed"));
+    t.mock.timers.tick(500);
+    assert.equal(process.stdout.destroyed, false);
+  });
+}
+
+it("stops a command at its time limit and not before", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const process = new SampleChild();
+  const { child, signals } = track(process, false);
+  const output = readCliCommandOutput(child, command);
+  t.mock.timers.tick(99);
+  assert.deepEqual(signals, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await output, err("command_timeout"));
+  assert.deepEqual(signals, ["SIGTERM"]);
+  process.finish("");
+  await child.exited;
+});
+
 it("gives one TERM and one KILL with a two-second grace and a 500 ms pipe wait", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const process = new SampleChild();
