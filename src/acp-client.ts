@@ -1,6 +1,6 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import type { AcpAgentBudget, AcpClientError, AcpPeerError, AcpPermissionDecision, AcpProfile, AcpRequestKind, AcpSkipSource, AcpStopSource } from "./acp-profile.js";
-import { hidesReport, isBridgeName, isRpcId, isToolReport, isToolReportLike, looksLikeRpc, parseRpc, rpcError, rpcResult, updateHidesReport,
+import { hasUpdateReport, hidesReport, isBridgeName, isRpcId, isToolReport, isToolReportLike, looksLikeRpc, parseRpc, rpcError, rpcResult, updateHidesReport,
   type McpHttpServer, type RpcId } from "./acp-rpc.js";
 import type { CliProcess } from "./cli-process.js";
 import { object, type ObjectValue } from "./plain-object.js";
@@ -213,7 +213,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
   const acceptsPermission = (id: unknown): boolean => pending.get(nextId)?.kind === "session/prompt"
     && !cancelSent && sessionId !== undefined && id === sessionId;
   const answerPermission = (id: RpcId, options: unknown, callId: string | undefined, tool: string | undefined, session: unknown, ownTool: boolean): void => {
-    const admission = acceptsPermission(session) && tool !== undefined
+    const admission = !ownTool && acceptsPermission(session) && tool !== undefined
       && (deps.admitPermission === undefined ? profile.admitPermission(tool, callId, deps.tools) : deps.admitPermission(tool, callId));
     const option = permissionOption(options, admission === true, profile);
     if (option === undefined) { refusePermission(id); return; }
@@ -292,8 +292,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     return true;
   };
   /** The relay can not answer this message. It can still show that a tool of the agent asks for something. */
-  const asksForOwnTool = (frame: ObjectValue, method: string): boolean => profile.classifyReport !== undefined
-    && (method === "session/request_permission" || profile.clientMethod(method) === "stop" || hidesReport(frame));
+  const asksForOwnTool = (frame: ObjectValue, method: string, hides = hidesReport): boolean => profile.classifyReport !== undefined
+    && (method === "session/request_permission" || profile.clientMethod(method) === "stop" || hides(frame));
   const receive = (frame: ObjectValue | undefined): void => {
     if (!frame) { skipOrFail("line_form"); return; }
     if (typeof frame.method === "string") {
@@ -303,7 +303,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
         else skipOrFail("client_method_id");
       }
       else if (frame.method === "session/update") receiveUpdate(frame.params);
-      else if (asksForOwnTool(frame, frame.method)) failAt("client_method", "builtin_tool_blocked");
+      // Devin sends notifications of its own. Only a full report in one of them counts.
+      else if (asksForOwnTool(frame, frame.method, hasUpdateReport)) failAt("client_method", "builtin_tool_blocked");
       return;
     }
     const call = typeof frame.id === "number" ? pending.get(frame.id) : undefined;

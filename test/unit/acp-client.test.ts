@@ -335,6 +335,7 @@ for (const [source, act] of [
   ["update_form", f => f.send({ method: "session/update", params: { sessionId: "sample-session", update: { toolCallId: "call", ...own } } })],
   ["update_session", f => f.send(update("tool_call_update", { toolCallId: "call", ...own }, "other"))],
   ["line_form", f => f.stdout.write('{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call"\n')],
+  ["line_form", f => f.stdout.write('[{"jsonrpc":"2.0","id":1,"method":"terminal/create"}]\n')],
 ] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[]) {
   it(`a tolerant profile stops at ${source} if a tool of the agent can run`, async (t) => {
     const f = fixture(t, { profile: tolerant });

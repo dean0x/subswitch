@@ -922,6 +922,7 @@ for (const [label, frame] of [
 }
 
 const asks = "session/request_permission";
+const diff = { type: "diff", path: "fixture.txt", newText: "text" };
 for (const [label, frame, source] of [
   ...[null, 1.5, "x".repeat(257), {}].flatMap(id => ["terminal/create", "fs/write_text_file", asks].map(method =>
     [`${method} with the ID ${JSON.stringify(id).slice(0, 12)}`, { id, method, params: {} }, "client_method_id"] as const)),
@@ -951,6 +952,8 @@ for (const [label, act] of [
   ["a log line", client => client.raw("Devin started\n")], ["a log line that is JSON", client => client.raw('{"level":"info","text":"sample"}\n')],
   ["a second reply with an old ID", client => client.send({ id: 1, result: {} })],
   ["an unknown notification", client => client.send({ method: "session/other", params: {} })],
+  ["a notification with a key for tool calls", client => client.send({ method: "_cognition.ai/output", params: { tool_calls: 1 } })],
+  ["a notification with a quoted report", client => client.send({ method: "_cognition.ai/output", params: { text: '{"sessionUpdate":"tool_call"}' } })],
   ["an unknown method with a null ID", client => client.send({ id: null, method: "session/other" })],
   ["a report of an unknown kind for a client call", client => client.send(update("tool_call_progress", directCall))],
   ["an update of an unknown kind with only an ID", client => client.send(update("tool_call_progress", { toolCallId: "call" }))],
@@ -977,13 +980,35 @@ for (const [label, call] of [["a kind", { kind: "execute" }], ["content", { cont
     assert.deepEqual(client.answer(), selected("no"));
     stops(f);
   });
-  it(`gives a permission for a reported client call with ${label}`, async t => {
+  for (const [form, reported] of [["wrapped", tool], ["direct", { ...directCall, toolCallId: "call" }]] as const) {
+    it(`refuses a permission request with the ID of a ${form} client call and only ${label}, and stops`, async t => {
+      const { f, client } = await opened(t);
+      client.send(report(reported));
+      client.permission({ toolCallId: "call", ...call });
+      assert.deepEqual(client.answer(), selected("no"));
+      stops(f);
+    });
+  }
+}
+
+for (const [form, call] of [["wrapped", tool], ["direct", { ...directCall, toolCallId: "call" }]] as const) for (const withName of [false, true]) {
+  it(`gives no permission for an edit with the ID of a reported ${form} client call (its name in the request: ${withName}), and stops`, async t => {
     const { f, client } = await opened(t);
-    client.send(report());
-    client.permission({ toolCallId: "call", ...call });
-    assert.deepEqual([client.answer(), f.failures], [selected("yes"), []]);
+    client.send(report(call));
+    client.permission({ ...(withName ? call : { toolCallId: "call" }), kind: "edit", content: [diff], locations: [{ path: "fixture.txt" }] });
+    assert.deepEqual(client.answer(), selected("no"));
+    client.send(update("tool_call_update", { toolCallId: "call", status: "completed", content: [diff] }));
+    stops(f);
   });
 }
+
+it("refuses a permission request with the ID of a direct client call and an input with no name, and stops", async t => {
+  const { f, client } = await opened(t);
+  client.send(report({ ...directCall, toolCallId: "call" }));
+  client.permission({ toolCallId: "call", rawInput: { command: "sample" } });
+  assert.deepEqual(client.answer(), selected("no"));
+  stops(f);
+});
 
 for (const call of [[ownCall], null, "exec"]) {
   it(`refuses a permission request for ${JSON.stringify(call).slice(0, 8)} and stops`, async t => {
@@ -1019,7 +1044,6 @@ it("stops on a list that is nested too deep for a check, and does not throw", as
   assert.equal(f.stops(), 1);
 });
 
-const diff = { type: "diff", path: "fixture.txt", newText: "text" };
 for (const [label, fields, blocked] of [
   ["no name", {}, false], ["a built-in name", named("exec"), false], ["a built-in name and input", named("exec", { rawInput: {} }), false],
   ["a built-in name, an error text and a file name", named("read", { kind: "read", content: [textPart()], locations: [{ path: "fixture.txt" }] }), true],

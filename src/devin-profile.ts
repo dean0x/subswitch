@@ -99,11 +99,14 @@ const isClientCall = (parts: ObjectValue, bridge: string): boolean => {
   return names.length > 0 && names.every(name => isClientName(name, bridge))
     && (server === undefined || server === bridge || !names.some(name => acceptedNames.has(name)));
 };
-// Devin asks for its MCP calls with only the ID. A request with one of these facts and no name is for a different tool.
-const describesWork = (request: ObjectValue): boolean =>
-  request.kind != null || request.rawOutput != null || !isEmpty(request.content) || !isEmpty(request.locations);
+// Devin asks for its MCP calls with only the ID. A request with one of these facts can be for a different tool, also if it has the ID or the name of a client call.
+// The relay can compare the input of the wrapper with the report, but not the input of a direct call.
+const describesOwnWork = (request: ObjectValue, parts: ObjectValue, bridge: string): boolean =>
+  request.kind != null || request.rawOutput != null || !isEmpty(request.content) || !isEmpty(request.locations)
+  || (namesOf(request).length === 0 && !isEmpty(request.rawInput) && directTool(inferenceName(parts), bridge) !== undefined);
 const namesOwnTool: NonNullable<Policy["namesOwnTool"]> = (parts, bridge, request) =>
-  (namesOf(parts).length > 0 || !isEmpty(parts.rawInput) || (request !== undefined && describesWork(request))) && !isClientCall(parts, bridge);
+  (request !== undefined && describesOwnWork(request, parts, bridge))
+  || ((namesOf(parts).length > 0 || !isEmpty(parts.rawInput)) && !isClientCall(parts, bridge));
 const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string): AcpReportClass => {
   if (isClientCall(parts, bridge)) return "client";
   // A cancelled tool did start. A failed one can also be a wrong name.

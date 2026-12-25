@@ -314,6 +314,7 @@ If a call is refused, or failed before it started, only that call is lost and th
 Examples are a client tool that the request does not offer, a call that comes too late, and a report in an unexpected form.
 For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.
 If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.
+It does the same for a permission request with a file change, a file place or a tool kind. In live runs, Devin sent only the ID.
 A call through the bridge always needs the permissions of Claude Code, also after such a report.
 A report has no ID in common with the call on the bridge. So Devin can report a call as failed and Claude Code can still run it.
 If Devin then calls the tool again, the action can occur twice.

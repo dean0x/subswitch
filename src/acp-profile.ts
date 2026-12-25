@@ -55,7 +55,7 @@ export interface AcpProfile<E extends string = never> {
   readonly classifyReport?: (update: ObjectValue, parts: ObjectValue, bridge: string) => AcpReportClass;
   /**
    * True if only the agent can run the tool of these parts. A call with an input and no name also counts.
-   * The request is the call of a permission request. It can describe the work of a tool and give no name.
+   * The request is the call of a permission request. If it describes different work than a client call, the answer is also true.
    */
   readonly namesOwnTool?: (parts: ObjectValue, bridge: string, request?: ObjectValue) => boolean;
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
