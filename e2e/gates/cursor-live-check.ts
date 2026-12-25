@@ -261,6 +261,12 @@ function clientStream(scenario: Scenario, stop: (code: CheckCode) => void) {
   };
 }
 
+const clientEndpoint = (url: string | undefined): "/v1/messages" | "/v1/messages/count_tokens" | undefined => {
+  if (url === "/v1/messages" || url === "/v1/messages?beta=true") return "/v1/messages";
+  if (url === "/v1/messages/count_tokens" || url === "/v1/messages/count_tokens?beta=true") return "/v1/messages/count_tokens";
+  return undefined;
+};
+
 function admitClient(relay: ReturnType<ServerModule["createProxyServer"]>, key: string, signal: AbortSignal,
   stop: (code: CheckCode) => void): boolean {
   const [dispatch] = relay.listeners("request");
@@ -275,7 +281,7 @@ function admitClient(relay: ReturnType<ServerModule["createProxyServer"]>, key: 
     if (signal.aborted) { fail("request_refused"); return; }
     if (req.headers.authorization !== `Bearer ${key}`) { fail("auth"); return; }
     if (++requests > MAX_REQUESTS) { fail("request_cap"); return; }
-    if (req.method !== "POST" || (req.url !== "/v1/messages" && req.url !== "/v1/messages/count_tokens")) { fail("endpoint"); return; }
+    if (req.method !== "POST" || clientEndpoint(req.url) === undefined) { fail("endpoint"); return; }
     res.once("finish", () => { if (res.statusCode >= 400) stop("request_refused"); });
     dispatch.call(relay, req, res);
   });
@@ -360,7 +366,7 @@ async function exercise(run: Exercise, id: ScenarioId, folder: string): Promise<
       resolve: (model) => model === LIVE_MODEL ? deps.value.resolve(model) : { kind: "invalid_qualified" },
       forwardAnthropic: (req, res) => {
         req.resume();
-        if (req.url === "/v1/messages/count_tokens") res.writeHead(200, { "content-type": "application/json" }).end('{"input_tokens":1}');
+        if (clientEndpoint(req.url) === "/v1/messages/count_tokens") res.writeHead(200, { "content-type": "application/json" }).end('{"input_tokens":1}');
         else res.writeHead(400, { "x-should-retry": "false" }).end();
       },
     });

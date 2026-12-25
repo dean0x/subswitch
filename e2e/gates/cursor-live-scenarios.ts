@@ -95,7 +95,9 @@ export const prepareScenario = async (id: ScenarioId, folder: string): Promise<S
   const work = join(folder, "work");
   const plugin = join(folder, "plugin");
   const [alpha, beta, harbor, finish] = [sampleWord("marble"), sampleWord("lantern"), sampleWord("harbor"), sampleWord("finish")];
-  const files = new Map([[join(work, "alpha.txt"), sentence(alpha)], [join(work, "beta.txt"), sentence(beta)]]);
+  const alphaPath = join(work, "alpha.txt");
+  const betaPath = join(work, "beta.txt");
+  const files = new Map([[alphaPath, sentence(alpha)], [betaPath, sentence(beta)]]);
   await mkdir(work, { mode: 0o700 });
   await writeFile(join(work, "CLAUDE.md"), "# Sample project\n\nThis folder holds sample files for a test. Keep each reply short.\n");
   for (const [path, text] of files) await writeFile(path, `${text}\n`);
@@ -108,9 +110,9 @@ export const prepareScenario = async (id: ScenarioId, folder: string): Promise<S
     args: [...(withPlugin ? ["--plugin-dir", plugin] : []), ...(id === "L3" ? ["--append-system-prompt", RULE_TEXT] : [])],
     needed: withPlugin ? ["Read", LOOKUP_TOOL] : ["Read"],
     ask: withPlugin
-      ? `First load one tool: call ToolSearch with the query "select:${LOOKUP_TOOL}". Then make two calls in one step: Read for alpha.txt, `
-        + `with only the file_path argument, and ${LOOKUP_TOOL} with the number 1. ${twoCalls}`
-      : `Read alpha.txt and beta.txt with two Read calls in one step. Use only the file_path argument. ${twoCalls}`,
+      ? `First load one tool: call ToolSearch with the query "select:${LOOKUP_TOOL}". Then make two calls in one step: `
+        + `Read for ${JSON.stringify(alphaPath)}, with only the file_path argument, and ${LOOKUP_TOOL} with the number 1. ${twoCalls}`
+      : `Read ${JSON.stringify(alphaPath)} and ${JSON.stringify(betaPath)} with two Read calls in one step. Use only the file_path argument. ${twoCalls}`,
     laterAsk: `Also put the word ${finish} at the end of your reply.`,
     answer: [alpha, withPlugin ? harbor : beta, finish],
     results: (tool, input) => {

@@ -12,6 +12,12 @@ const LOCAL_IMPORT = /\b(?:from|import)\s*\(?\s*"(\.{1,2}\/[^"]+)\.js"/g;
 const PACKAGE_IMPORT = /\b(?:from\s*|import\()"((?:@[a-z-]+\/)?[a-z][a-z-]*)"/g;
 const MAX_FILES = 300;
 
+/** Select the steps of each send in one host by text in its first prompt. Put the default last. */
+export interface FakeSdkSendScript {
+  readonly firstPromptIncludes?: string;
+  readonly sends: readonly (readonly (readonly [step: string, ...args: readonly unknown[]])[])[];
+}
+
 export interface FakeSdkInstall {
   /** Loads the network guard and then the host, in an install tree of npm, next to a fake SDK that the real loader accepts. */
   readonly entry: string;

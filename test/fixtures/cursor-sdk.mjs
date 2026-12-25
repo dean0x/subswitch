@@ -1,5 +1,5 @@
 // A fake Cursor SDK. The helper cursor-fake-sdk.ts installs it as the entry of a package that the loader accepts.
-// It uses the network only in the steps "connect" and "lookup", and it reads no key. The prompt of a run is a JSON list of steps, see "steps" below.
+// Only the "connect" and "lookup" steps use the network. The prompt gives the steps unless settings.sendScripts gives them.
 // It writes what it got to files in the working folder, because the host must not send that to the relay.
 import * as cp from "node:child_process";
 import { execFile, spawn, spawnSync } from "node:child_process";
@@ -114,27 +114,72 @@ export class FileCredentialStore {
 }
 
 const COUNTS = { inputTokens: 100, outputTokens: 10, cacheReadTokens: 40, cacheWriteTokens: 5, totalTokens: 110 };
+const ZERO_COUNTS = Object.fromEntries(Object.keys(COUNTS).map((key) => [key, 0]));
+let sendScript;
+let sendNumber = 0;
+
+const nextScript = (prompt) => {
+  if (settings.sendScripts === undefined) return stepsOf(prompt);
+  sendScript ??= settings.sendScripts.find(({ firstPromptIncludes }) =>
+    firstPromptIncludes === undefined || prompt.includes(firstPromptIncludes))?.sends;
+  const steps = sendScript?.[sendNumber++];
+  if (!Array.isArray(steps) || steps.length > 256) throw new Error("No bounded fake SDK script for this send");
+  return steps;
+};
+
+const userTexts = (prompt) => prompt.split("\n").slice(1).map((line) => JSON.parse(line))
+  .filter(({ role, type }) => role === "user" && type === "text").map(({ text }) => text);
 
 class FakeRun {
   id = `run-${SECRET}`;
-  constructor(agent, prompt, options) {
-    Object.assign(this, { agent, options, status: "running", messages: [], wake: () => {}, pending: [], abort: new AbortController() });
+  constructor(agent, prompt, options, script) {
+    Object.assign(this, { agent, prompt, options, status: "running", messages: [], wake: () => {}, pending: [], abort: new AbortController() });
+    this.usage = settings.sendScripts === undefined ? undefined : { ...ZERO_COUNTS };
     this.cancelled = new Promise((resolve) => { this.abort.signal.addEventListener("abort", resolve, { once: true }); });
-    this.finished = Promise.race([this.play(stepsOf(prompt)), this.cancelled.then(() => ({ status: "cancelled", usage: COUNTS }))])
+    this.finished = Promise.race([this.play(script), this.cancelled.then(() => ({ status: "cancelled", usage: this.usage ?? COUNTS }))])
       .finally(() => { this.ended = true; this.wake(); });
     this.finished.catch(() => {});
   }
   async play(script) {
-    let result = { status: "finished", usage: COUNTS };
+    let result = { status: "finished", usage: this.usage ?? COUNTS };
     for (const [step, ...args] of script) {
       if (this.abort.signal.aborted) break;
       result = await this.steps[step].apply(this, args) ?? result;
     }
     return result;
   }
-  update(update) { this.options.onDelta({ update }); }
+  update(update) {
+    if (this.usage !== undefined && update.type === "model-call-completed") {
+      for (const key of Object.keys(this.usage)) this.usage[key] += update.usage[key] ?? 0;
+    }
+    this.options.onDelta({ update });
+  }
   steps = {
     update(update) { this.update(update); },
+    counted(modelCallId) { this.update({ type: "model-call-completed", modelCallId, usage: COUNTS }); },
+    text(text) { this.update({ type: "text-delta", text }); },
+    tool(modelCallId, callId, name, input) {
+      this.update({ type: "tool-call-started", modelCallId, callId,
+        toolCall: { type: "mcp", args: { providerIdentifier: "custom-user-tools", toolName: name } } });
+      this.steps.call.call(this, name, input, { toolCallId: callId });
+    },
+    read(modelCallId, callId, file) {
+      const path = userTexts(this.prompt).flatMap((text) => [...text.matchAll(/"([^"\n]+)"/g)])
+        .map((match) => match[1]).find((value) => value.endsWith(`/work/${file}`));
+      if (path === undefined) throw new Error("No sample path in the fixture prompt");
+      this.steps.tool.call(this, modelCallId, callId, "Read", { file_path: path });
+    },
+    async sampleReply() {
+      const results = await Promise.all(this.pending);
+      if (this.abort.signal.aborted) return;
+      if (results.length !== 2 || results.some(({ isError }) => isError)) throw new Error("No sample results");
+      const texts = results.flatMap(({ content }) => typeof content === "string" ? [content] : content.map(({ text }) => text));
+      const words = texts.flatMap((text) => [...text.matchAll(/The sample word is ([a-z]+-[a-f0-9]{8})\./g)]).map(([, word]) => word);
+      const finish = [...texts, ...userTexts(this.prompt)].map((text) => /Also put the word (finish-[a-f0-9]{8}) at the end of your reply\./.exec(text)?.[1])
+        .find((word) => word !== undefined);
+      if (words.length !== 2 || finish === undefined) throw new Error("No sample words or later text");
+      this.steps.text.call(this, [...words, finish].join(" "));
+    },
     message(message) { this.messages.push(message); this.wake(); },
     /** Call a tool as the SDK does. Do not wait for its result. */
     call(name, input, context) {
@@ -204,14 +249,14 @@ export class Agent {
       async send(prompt, sendOptions) {
         const { signal, ...rest } = sendOptions;
         record("send", { ...rest, promptBytes: Buffer.byteLength(prompt), signal: signal instanceof AbortSignal });
-        const script = stepsOf(prompt);
+        const script = nextScript(prompt);
         const [first, value] = script[0] ?? [];
         // A step for the time before the run exists.
         if (first === "rejectSend") throw sdkError(value);
         if (first === "slowSend") {
           await new Promise((_resolve, reject) => { signal.addEventListener("abort", () => reject(signal.reason), { once: true }); });
         }
-        return new FakeRun(this, prompt, sendOptions);
+        return new FakeRun(this, prompt, sendOptions, script);
       },
       close() { record("close", options.local.store.folder); },
     };
