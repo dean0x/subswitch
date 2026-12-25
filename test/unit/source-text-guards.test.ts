@@ -1188,7 +1188,9 @@ it("the package smoke script isolates each serve and checks repair and normal ex
   const script = readRepo("scripts/smoke-tarball.sh");
   const lines = script.replaceAll("\\\n", "").split("\n");
   const starts = lines.flatMap((line, index) => /"\$\{SUBSWITCH\}" /.test(line) ? [index] : []);
-  assert.equal(starts.filter((index) => lines[index] === '"${SUBSWITCH}" serve &').length, 3);
+  assert.deepEqual(starts.map((index) => lines[index]).filter((line) => line?.includes(" serve")), [
+    '"${SUBSWITCH}" serve &', '"${SUBSWITCH}" serve &', 'CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}" "${SUBSWITCH}" serve &',
+  ]);
   assert.doesNotMatch(script, /\bbin\/subswitch"? (?:serve|doctor|models)\b/);
   for (const name of ["HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "npm_config_cache"]) {
     // One export before the first program gives each program the scratch folder.

@@ -50,7 +50,7 @@ for (let folder = process.argv[2], depth = 0; depth < 64; depth++, folder = dirn
 }
 NODE
 
-# Each command of the test uses only scratch folders. No key is set.
+# Each command uses scratch folders. Only the two SDK checks use a fixture key.
 WORK="${SCRATCH}/work"
 mkdir -m 700 "${WORK}" "${SCRATCH}/home" "${SCRATCH}/native-codex" "${SCRATCH}/user-config" \
   "${SCRATCH}/cache" "${SCRATCH}/state" "${SCRATCH}/data" "${SCRATCH}/npm-cache"
@@ -59,6 +59,8 @@ export HOME="${SCRATCH}/home" CODEX_HOME="${SCRATCH}/native-codex" \
   XDG_STATE_HOME="${SCRATCH}/state" XDG_DATA_HOME="${SCRATCH}/data" \
   npm_config_cache="${SCRATCH}/npm-cache" NO_COLOR=1
 unset CURSOR_API_KEY
+unset FORCE_COLOR
+CURSOR_FIXTURE_KEY="fixture-not-a-real-key"
 
 cd "${REPO_ROOT}"
 npm pack --pack-destination "${SCRATCH}" --json > "${SCRATCH}/pack.json" 2> "${SCRATCH}/pack.log" ||
@@ -147,7 +149,14 @@ if ! grep -Eq '^ *cursor SDK: +1\.6\.1$' "${SCRATCH}/doctor.txt" ||
   grep -i cursor "${SCRATCH}/doctor.txt" >&2 || true
   fail "the default install does not accept the Cursor SDK"
 fi
-echo "  default install: the Cursor SDK is accepted"
+
+# The host must load the SDK before it can report the key source.
+CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}" "${SUBSWITCH}" doctor > "${SCRATCH}/doctor-key.txt" 2>&1 || true
+if ! grep -Eq '^ *cursor sign-in: +CURSOR_API_KEY \(from this shell; Cursor did not check it\)$' "${SCRATCH}/doctor-key.txt"; then
+  grep -i cursor "${SCRATCH}/doctor-key.txt" >&2 || true
+  fail "the default install does not load the Cursor SDK"
+fi
+echo "  default install: the Cursor host loaded the SDK"
 
 (
   umask 077
@@ -212,12 +221,16 @@ stop_serve
 
 # An install with no optional package keeps each other route. A Cursor request gets one fixed reply.
 install_package "${SCRATCH}/no-optional" --omit=optional
-if [ -e "${SCRATCH}/no-optional/lib/node_modules/subswitch/node_modules/@cursor" ]; then
-  fail "the install with no optional package has a Cursor SDK"
+CURSOR_SCOPE="${SCRATCH}/no-optional/lib/node_modules/subswitch/node_modules/@cursor"
+if [ -d "${CURSOR_SCOPE}" ]; then
+  FIRST_CURSOR_ENTRY="$(find "${CURSOR_SCOPE}" -mindepth 1 -maxdepth 1 -print -quit)"
+  if [ -n "${FIRST_CURSOR_ENTRY}" ]; then
+    fail "the install with no optional package has a Cursor entry: ${FIRST_CURSOR_ENTRY}"
+  fi
 fi
 SUBSWITCH="${SCRATCH}/no-optional/bin/subswitch"
 "${SUBSWITCH}" doctor --json > "${SCRATCH}/doctor.json"
-"${SUBSWITCH}" serve &
+CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}" "${SUBSWITCH}" serve &
 SERVE_PID="$!"
 wait_for_health
 node --input-type=module - "${SMOKE_PORT}" "${SCRATCH}/doctor.json" <<'NODE'

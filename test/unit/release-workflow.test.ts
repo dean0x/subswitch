@@ -129,6 +129,16 @@ describe("release workflow", () => {
     assert.ok(script.includes("Subswitch has no valid Cursor sign-in") && CURSOR_COMMAND_ERRORS.signed_out.startsWith("Subswitch has no valid Cursor sign-in"));
   });
 
+  it("the smoke test uses a fixture key only for the SDK load check and the relay without the SDK", () => {
+    const script = readFileSync(new URL("scripts/smoke-tarball.sh", repoRoot), "utf8");
+    assert.deepEqual(script.match(/^.*\bCURSOR_API_KEY=.*$/gm)?.map((line) => line.split(" ").slice(0, 3)), [
+      ['CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}"', '"${SUBSWITCH}"', "doctor"],
+      ['CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}"', '"${SUBSWITCH}"', "serve"],
+    ]);
+    assert.ok(script.includes(String.raw`^ *cursor sign-in: +CURSOR_API_KEY \(from this shell; Cursor did not check it\)$`));
+    assert.match(script, /^SUBSWITCH="\$\{SCRATCH\}\/no-optional\/bin\/subswitch"\n"\$\{SUBSWITCH\}" doctor --json [^\n]+\nCURSOR_API_KEY=/m);
+  });
+
   it("release.yml publishes with a pinned npm that has trusted publishing", () => {
     const match =
       /^\s*run: npx -y npm@(\d+)\.(\d+)\.(\d+) publish --ignore-scripts --provenance --access public\s*$/m.exec(
