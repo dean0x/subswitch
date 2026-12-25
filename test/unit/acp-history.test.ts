@@ -169,6 +169,16 @@ it("uses the supplied ID prefix in the suffix after the last assistant message",
   assert.deepEqual(splitAcpRequest(messages, "toolu_other_").resultIds, []);
 });
 
+it("refuses an unknown assistant history block", () => {
+  const message = { role: "assistant", content: [{ type: "server_tool_use", id: "a", name: "lookup", input: {} }] };
+  assert.deepEqual(readAcpHistory([message]), err("invalid_request"));
+});
+
+it("refuses an unknown block in a tool result", () => {
+  const message = { role: "user", content: [answer("a", [{ type: "other_block" }])] };
+  assert.deepEqual(readAcpHistory([message]), err("invalid_request"));
+});
+
 it("refuses unsupported history roles and at-cap tool results", () => {
   const result = { type: "tool_result", tool_use_id: "toolu_sample_1", is_error: false, content: "" };
   assert.deepEqual(readAcpHistory([{ role: "system", content: [result] }]), err("invalid_request"));
