@@ -112,9 +112,10 @@ async function runFake(name: string, args: string[]) {
     || args[acp + 3] !== undefined && args[acp + 3] !== "--model") { process.exitCode = 2; return; }
   if (has("rejectBoth") && args.includes("--sandbox") && args.includes("--config")) { diag(); process.exitCode = 2; return; }
   let frames = 0, prompts = 0;
-  // These two write more error output than the relay keeps.
+  // These two write more error output than the relay keeps. A pipe can still hold a part when the write ends.
+  // So they write twice the size that a test expects, and wait before they read a request.
   const longLog = { "leg:long-log": "cycles", "leg:long-log-stop": "builtin" }[name];
-  if (longLog !== undefined) process.stderr.write("x".repeat(300_000));
+  if (longLog !== undefined) await new Promise(resolve => process.stderr.write("x".repeat(600_000), resolve));
   const leg = longLog ?? (name.startsWith("leg:") ? name.slice(4) : undefined);
   const step2 = name.startsWith("step2:") ? await import(new URL("./devin-live-dry-run.mjs", import.meta.url).href) as typeof import("./devin-live-dry-run.js") : undefined;
   let pendingPrompt: unknown, bridgeName: string | undefined, mcpSession: string | undefined;
