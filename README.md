@@ -1870,7 +1870,7 @@ Without the block, Cursor uses auto mode and does not permit paid models.
 
 ### Cursor live status
 
-One live check passed on 2026-12-25 with Claude Code 2.1.358 and `cursor:grok-4.7` at low effort, on macOS.
+One live check passed on 2026-12-25 with Claude Code 2.1.358 and `cursor:grok-4.7` at low effort.
 It covered file reads, a plugin tool through tool search, text during the work, and a list of denied commands.
 
 **Not tested live:** file edits, Bash, subagents, auto mode, cancel, a usage limit, an expired key, long sessions, other models and other effort levels.
