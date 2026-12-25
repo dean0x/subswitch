@@ -10,7 +10,7 @@ import { object, ownValue, type ObjectValue } from "./plain-object.js";
 import { DEVIN_EVENTS } from "./provider-events.js";
 import { err, ok } from "./result.js";
 
-export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "hold_timeout" | "refusal";
+export type DevinProfileError = ReturnType<typeof devinPeerError>["code"] | "hold_timeout" | "no_valid_call" | "refusal";
 type Policy = AcpConversationPolicy<undefined, keyof typeof DEVIN_ERRORS>;
 const wrapperName = "mcp_call_tool", listServers = "mcp_list_servers", listTools = "mcp_list_tools";
 const MAX_ERROR_PARTS = 8;
@@ -209,9 +209,9 @@ const client = {
 } satisfies AcpProfile<DevinProfileError>;
 
 const finalStatus: Policy["finalStatus"] = () => false;
-const classifyEnd: AcpConversationPolicy<undefined, DevinProfileError>["classifyEnd"] = (end, { textBytes, calls }) => {
+const classifyEnd: AcpConversationPolicy<undefined, DevinProfileError>["classifyEnd"] = (end, { textBytes, calls, lostCall }) => {
   if (end.stopReason === "refusal") return err("refusal");
-  if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err("empty_reply");
+  if (end.stopReason === "end_turn" && textBytes === 0 && calls === 0) return err(lostCall ? "no_valid_call" : "empty_reply");
   return ok(end);
 };
 
@@ -231,7 +231,8 @@ const conversation = {
   reuseAfterCancel: false,
   repeat: "any",
   restartKeepsLimits: true,
-  keepStartFault: error => error !== "model_unavailable" && error !== "relay_shutting_down",
+  // These faults belong to one request. They do not stop the start of a different chat.
+  keepStartFault: error => error !== "model_unavailable" && error !== "relay_shutting_down" && error !== "prompt_too_large",
   classifyEnd,
   lostResults,
   expiredHoldError: "hold_timeout",

@@ -131,7 +131,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly repeat: "non_stream" | "any";
   readonly restartKeepsLimits: boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
-  readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number }) => Outcome<E, PromptEnd>;
+  /** `lostCall`: the relay refused or ignored a call of this prompt. */
+  readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number; readonly lostCall: boolean }) => Outcome<E, PromptEnd>;
   readonly lostResults: (context: LostResultsContext) => "refuse" | "restart";
   readonly expiredHoldError?: E;
   readonly admitPermission: (context: PermissionContext) => AcpPermissionDecision;
@@ -275,6 +276,7 @@ export const createAcpConversations = <E extends string, H = never>(
     latest?: AcpCounts;
     started: boolean;
     recorded: boolean;
+    lostCall: boolean;
     mcpSession?: object;
     silence?: Disarm;
     deadline?: Disarm;
@@ -543,18 +545,20 @@ export const createAcpConversations = <E extends string, H = never>(
     if (skipped.size >= SKIPPED_CALLS) { stop(slot, "too_many_tool_calls"); return; }
     skipped.set(id, { parts });
   };
-  /** The turn ends or the client cancelled. A call with no input did not start. */
+  /** The turn ends or the client cancelled. No report gave the input of these calls, but the bridge can have run them. */
   const dropPending = (slot: Slot, turn: Turn): void => {
     for (const [id, { disarm, parts }] of turn.pendingReports ?? []) {
+      turn.lostCall = true;
       disarm();
       noteSkip(slot, "call_input_missing");
       keepSkipped(slot, id, parts);
     }
     delete turn.pendingReports;
   };
-  /** Ignore one call that did not run, and count it against the limit for one message. Each later report of it is checked again. */
+  /** Ignore the report of one call, and count the call against the limit for one message. The relay checks each later report of it again. */
   const skipCall = (slot: Slot, turn: Turn | undefined, source: AcpSkipSource, id: string | undefined, parts: ObjectValue): void => {
     noteSkip(slot, source);
+    if (turn !== undefined) turn.lostCall = true;
     if (id !== undefined && (slot.skippedCalls?.has(id) || slot.finishedCalls?.has(id) || turn?.reportedCalls.has(id))) return;
     if (turn !== undefined && (id === undefined || turn.pendingReports?.has(id) !== true)) {
       if (turn.budget.reportedCalls >= policy.maxTurnCalls) { stop(slot, "too_many_tool_calls"); return; }
@@ -780,7 +784,7 @@ export const createAcpConversations = <E extends string, H = never>(
     if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
     const reply = replyOf(state);
     if (reply === undefined) return;
-    const classified = policy.classifyEnd(result.value, { textBytes: promptOutputBytes(turn), calls: turn.requests.size });
+    const classified = policy.classifyEnd(result.value, { textBytes: promptOutputBytes(turn), calls: turn.requests.size, lostCall: turn.lostCall });
     if (!classified.ok) { stop(slot, classified.error); return; }
     const usage = segmentUsage(turn);
     // Final counters can not cut a complete reply.
@@ -817,7 +821,7 @@ export const createAcpConversations = <E extends string, H = never>(
     keys: new Set([key]), budget, priorOutputBytes: budget.outputBytes, permissionRound: 0,
     segment: { key, count: body.messages.length, parts: [], bytes: 0, inputBytes: 0, baseline: ZERO_COUNTS,
       maxBytes: Math.min(body.maxOutputTokens * ACP_TOKEN_BYTES, maxBytes) },
-    buffer: [], bufferedBytes: 0, inputBytes: 0, maxBytes, started: false, recorded: false };
+    buffer: [], bufferedBytes: 0, inputBytes: 0, maxBytes, started: false, recorded: false, lostCall: false };
     slot.turn = turn;
     return turn;
   };

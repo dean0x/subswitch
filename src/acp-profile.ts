@@ -10,14 +10,14 @@ export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls
 
 /** The place in the relay that stopped a chat. Each value is fixed here. No value comes from the peer. */
 export type AcpStopSource =
-  | "call_changed" | "call_form" | "call_id" | "call_input_missing" | "call_input_timeout" | "call_not_offered" | "call_outside_turn"
+  | "call_changed" | "call_form" | "call_id" | "call_not_offered" | "call_outside_turn"
   | "client_method" | "client_method_id" | "controls_check" | "error_output"
   | "finished_call_changed" | "history_key" | "identity_changed" | "identity_limit" | "initialize_reply"
   | "input_closed" | "input_queue" | "line_form" | "line_size" | "output_cut" | "output_error" | "permission_refused"
   | "prompt_failed" | "prompt_reply" | "prompt_state" | "reply_form" | "reply_id" | "request_id" | "session_options" | "session_reply"
   | "text_buffer" | "text_form" | "turn_size" | "update_before_prompt" | "update_form" | "update_session";
 /** The reason why the relay refused or ignored one message of the peer, and the chat went on. */
-export type AcpSkipSource = AcpStopSource | "call_late" | "call_refused";
+export type AcpSkipSource = AcpStopSource | "call_input_missing" | "call_input_timeout" | "call_late" | "call_refused";
 /**
  * Who can run the reported call.
  * `client`: only the client, through the bridge and its own permissions.

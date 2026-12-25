@@ -1526,7 +1526,7 @@ A limit before the first prompt also adds a line, with zero counts.
 | `source` | `acp`: Devin sent the counts. `estimate`: Subswitch divided the bytes of the text by four and rounded up |
 | `countScope` | Optional, only with `source` `acp`. `prompt`: the counts cover all model requests of this prompt, and no other prompt. Subswitch does not write this field yet |
 | `outcome` | `end_turn`, `max_tokens`, `refusal`, `cancelled`, `error` or `quota` |
-| `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call. This does not prove a limit |
+| `limitBasis` | Only with `quota`. `reported`: Devin reported a limit. `empty_reply`: the prompt ended with no text and no tool call, also no refused one. This does not prove a limit |
 | `retryAfterSeconds` | Optional, only with `quota`. The wait time that Devin sent |
 
 An `acp` record has the last counts that Devin sent in the prompt. In live runs, `inputTokens` and `outputTokens` were too small for the sum of all model requests of a prompt with tool calls.

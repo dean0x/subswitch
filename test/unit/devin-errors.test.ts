@@ -7,7 +7,7 @@ const statusByCode = {
   bad_id: 400, invalid_request: 400, stop_sequences_unsupported: 400, forced_tool_choice: 400,
   image_unsupported: 400, document_unsupported: 400, devin_not_signed_in: 401, permission_denied: 403,
   tool_list_changed: 409, system_text_changed: 409, tool_results_mismatch: 409, result_not_used: 409, hold_timeout: 409,
-  builtin_tool_blocked: 409, model_unavailable: 409, request_already_failed: 409, refusal: 409,
+  builtin_tool_blocked: 409, model_unavailable: 409, request_already_failed: 409, refusal: 409, no_valid_call: 409,
   prompt_too_large: 413, tool_result_too_large: 413,
   quota: 429, empty_reply: 429, busy: 429, process_cap: 429, conversation_cap: 429, conversation_busy: 429, eviction_pending: 429,
   acp_protocol: 502, devin_error: 502, session_not_found: 502, late_tool_call: 502, too_many_tool_calls: 502,
@@ -33,7 +33,8 @@ it("TP-189: only local request form errors use 400; no row uses 422", () => {
   assert.match(errors.DEVIN_ERRORS.too_many_tool_calls.text, /limit of 256 tool calls/);
   assert.equal(errors.DEVIN_ERRORS.result_not_used.text, "The Devin conversation can not use this tool result. Send a new message.");
   assert.equal(errors.DEVIN_ERRORS.builtin_tool_blocked.text,
-    "Devin started a tool of its own, outside the permissions of Claude Code. Subswitch stopped the turn. Send a new message to continue.");
+    "Devin reported a tool call that Subswitch could not match to a tool of Claude Code. Such a call can run outside the permissions of Claude Code, so Subswitch stopped the turn. Send a new message to continue.");
+  assert.equal(errors.DEVIN_ERRORS.no_valid_call.text, "Devin ended the turn with no text and no valid tool call. Send a new message.");
   assert.equal(errors.DEVIN_ERRORS.state_in_repository.text,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it.");
 });

@@ -175,7 +175,7 @@ const limits = { maxConversations: 4, maxLiveProcesses: 4, maxActivePrompts: 4, 
 const manager = (t: TestContext, script: Script = {}) => {
   const started: ReturnType<typeof wire>[] = [];
   const contexts: Parameters<AcpConversationDeps<DevinProfileError>["start"]>[0][] = [];
-  const failures: string[] = [], ends: string[] = [], prompts: string[] = [], uses: { id: string; name: string }[][] = [], skips: string[] = [], sources: unknown[] = [];
+  const failures: string[] = [], ends: string[] = [], prompts: string[] = [], uses: { id: string; name: string }[][] = [], skips: string[] = [], sources: unknown[] = [], usage: unknown[] = [];
   let stopped = 0, window: (() => void) | undefined;
   const reportWaits = new Set<() => void>();
   const c = createAcpConversations(limits, {
@@ -184,6 +184,7 @@ const manager = (t: TestContext, script: Script = {}) => {
       if (ms === 2_000) reportWaits.add(call);
       return () => { if (window === call) window = undefined; reportWaits.delete(call); };
     }, report: (_error, stop) => { sources.push(stop?.stopSource); }, reportSkip: source => { skips.push(source); },
+    recordUsage: ({ outcome, limitBasis }) => { usage.push([outcome, limitBasis]); },
     start: async context => {
       contexts.push(context);
       const f = wire(t, script, context);
@@ -198,7 +199,7 @@ const manager = (t: TestContext, script: Script = {}) => {
   const submit = (body: unknown = request) => c.submit(model, body, { signal: new AbortController().signal,
     text: () => {}, tools: calls => { uses.push([...calls]); }, end: result => { ends.push(result.stopReason); },
     fail: error => { failures.push(error); } });
-  return { submit, contexts, failures, ends, prompts, uses, skips, sources, stopped: () => stopped, closeWindow: () => window?.(),
+  return { submit, contexts, failures, ends, prompts, uses, skips, sources, usage, stopped: () => stopped, closeWindow: () => window?.(),
     expireReports: () => { for (const call of [...reportWaits]) call(); },
     client: () => { const f = started.at(-1); assert.ok(f); return f; }, close: c.close };
 };
@@ -419,11 +420,49 @@ it("pins the limits, prefixes, and reply policy of the Devin route", () => {
   assert.deepEqual([p.maxTurnCalls, p.finishedCalls, p.usageScope, p.reuseAfterCancel, p.repeat, p.restartKeepsLimits],
     [256, "conversation", "record_only", false, "any", true]);
   assert.deepEqual([p.conversationIdPrefix, devinProfile.messageIdPrefix, devinProfile.usageStem], ["devin-", "msg_devin_", "devin-usage"]);
-  assert.deepEqual([p.keepStartFault("model_unavailable"), p.keepStartFault("relay_shutting_down"), p.keepStartFault("acp_protocol")],
-    [false, false, true]);
+  assert.deepEqual([p.keepStartFault("model_unavailable"), p.keepStartFault("relay_shutting_down"), p.keepStartFault("prompt_too_large"),
+    p.keepStartFault("acp_protocol")], [false, false, false, true]);
   assert.equal(p.finalStatus({ status: "failed" }, 0, 1), false);
-  assert.deepEqual(p.classifyEnd({ stopReason: "end_turn" }, { textBytes: 0, calls: 0 }), err("empty_reply"));
-  assert.deepEqual(p.classifyEnd({ stopReason: "refusal" }, { textBytes: 1, calls: 0 }), err("refusal"));
+  assert.deepEqual(p.classifyEnd({ stopReason: "end_turn" }, { textBytes: 0, calls: 0, lostCall: false }), err("empty_reply"));
+  for (const [textBytes, calls] of [[1, 0], [0, 1]] as const) {
+    assert.deepEqual(p.classifyEnd({ stopReason: "end_turn" }, { textBytes, calls, lostCall: true }), ok({ stopReason: "end_turn" }));
+  }
+  assert.deepEqual(p.classifyEnd({ stopReason: "refusal" }, { textBytes: 1, calls: 0, lostCall: false }), err("refusal"));
+});
+
+for (const [label, lose] of [
+  ["a refused own tool", client => client.send(failedUpdate("exec"))], ["a call with no input", client => client.send(report(named("mcp_call_tool")))],
+  ["a refused permission", client => client.permission({ toolCallId: "call" })],
+] as const satisfies readonly (readonly [string, (client: ReturnType<typeof wire>) => void])[]) {
+  it(`reports no usage limit if the turn has no text and only ${label}`, async t => {
+    const { f, client } = await opened(t);
+    lose(client);
+    client.finish();
+    await tick();
+    assert.deepEqual([f.failures, f.usage], [["no_valid_call"], [["error", undefined]]]);
+  });
+}
+
+it("reports a possible usage limit if a later message gets no text and no call", async t => {
+  const { f, client, next } = await opened(t);
+  client.send(failedUpdate("exec"), update("agent_message_chunk", { content: { type: "text", text: "Reply" } }));
+  client.finish();
+  await tick();
+  assert.ok(next().ok);
+  await tick();
+  client.finish();
+  await tick();
+  assert.deepEqual([f.ends, f.failures, f.usage], [["end_turn"], ["empty_reply"], [["end_turn", undefined], ["quota", "empty_reply"]]]);
+});
+
+it("starts the next chat after a prompt that was too large with the tool guide", async t => {
+  const f = manager(t);
+  assert.ok(f.submit({ ...request, messages: [{ role: "user", content: "x".repeat(limits.maxPromptBytes - 200) }] }).ok);
+  await tick();
+  assert.deepEqual(f.failures, ["prompt_too_large"]);
+  assert.ok(f.submit().ok);
+  await tick();
+  assert.equal(f.prompts.length, 1);
 });
 
 const listCall = (name: string, rawInput: object) => ({
