@@ -570,14 +570,9 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
       await waitFor(closed.promise);
       assert.equal(rig.chats().length, 1);
       assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: code }]);
-      if (code === "cloud_refused") {
-        assert.equal(evidence(rig), undefined);
-        rig.setChat(ndjson(DONE));
-        const next = await rig.send();
-        assert.equal(next.status, 200, await next.text());
-        assert.deepEqual(rig.paths().slice(-5), [...PROOF, SHOW, CHAT]);
-      } else if (code === "bad_reply") {
+      if (code !== "stream_error") {
         assert.equal(evidence(rig)?.hasUnverifiedKeys, true);
+        rig.setChat(ndjson(DONE));
         await expectError(await rig.send(), "model_unverified");
         assert.equal(rig.chats().length, 1);
       }
@@ -617,10 +612,41 @@ for (const mode of ["first", "stream", "aggregate"] as const) {
     assert.equal(rig.chats().length, 1);
     assert.equal(rig.fake.connectionCount, 1);
     assert.deepEqual(rig.startCalls, []);
-    assert.equal(evidence(rig), undefined);
+    assert.equal(evidence(rig)?.hasUnverifiedKeys, true);
     assert.deepEqual(rig.logs.filter(log => log.event !== "request_complete").map(log => log.fields), [{ errorCode: "cloud_refused" }]);
   });
 }
+
+test("sends no chat from a request that is in its checks when another chat gets the remote marker", async t => {
+  const firstChat = event();
+  const secondChecks = event();
+  let sendMarker = () => {};
+  let finishChecks = () => {};
+  let shows = 0;
+  const rig = await start(t, { handle: (req, res) => {
+    // The first request reads two shows. The third show belongs to the checks of the second request.
+    if (req.url !== SHOW || ++shows !== 3) return false;
+    finishChecks = () => { json(res, ollamaShowReply); };
+    secondChecks.resolve();
+    return true;
+  } });
+  rig.setChat((_req, res) => {
+    sendMarker = () => { res.writeHead(200, { "content-type": "application/x-ndjson" }).end(line({ ...DONE, remote_host: "" })); };
+    firstChat.resolve();
+  });
+  const first = rig.send();
+  await waitFor(firstChat.promise);
+  rig.setChat(ndjson(DONE));
+  const second = rig.send();
+  await waitFor(secondChecks.promise);
+  assert.equal(evidence(rig)?.locality, "local");
+  sendMarker();
+  await expectError(await first, "cloud_refused");
+  assert.equal(evidence(rig)?.hasUnverifiedKeys, true);
+  finishChecks();
+  await expectError(await second, "model_unverified");
+  assert.deepEqual(rig.paths(), [...PROOF, SHOW, CHAT, ...PROOF]);
+});
 
 async function startWithFallbacks(t: TestContext, options: Pick<RigOptions, "proveOwner"> = {}) {
   const codex = await startFakeUpstream((_req, res) => res.writeHead(500).end());
