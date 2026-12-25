@@ -4,20 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.17.1] - 2026-12-25
 
 ### Changed
 
-- The `ollama:` route accepts Ollama 0.40.23 and each newer 0.40 release. Release candidates stay refused, and a new line such as 0.41 needs an update of Subswitch.
-  We compared the source text of 0.40.23 to 0.40.26. A newer 0.40 release can act differently, for example cut a long prompt with no error.
-  If Ollama marks a chat reply as remote, the relay now also refuses later chats with that model.
-  The error texts and `subswitch doctor` now tell you when to check for a Subswitch update.
+- A small Ollama update no longer needs a Subswitch update each time. The `ollama:` route now accepts Ollama 0.40.23 and each newer 0.40 release.
+  Release candidates stay refused, and a new line such as 0.41 needs an update of Subswitch.
+  If a newer 0.40 release changes its replies, its models can stay unavailable until you update Subswitch.
+  We compared the source text of 0.40.23 to 0.40.26. A newer release can also act differently, for example cut a long prompt with no error.
   No live run with a real Ollama server has been done yet.
-- The Together list no longer offers `deepseek-v4-pro` and `qwen3.8-flash`. Together stopped DeepSeek V4 Pro on 2026-12-09 and stops Qwen3.8 Flash on 2027-01-04.
-  Together names no replacement. From these dates, the old names get one local error that lists the names that work:
-  `together:deepseek-v4.1-flash`, `together:glm-5.3`, `together:glm-5.3-flash` and `together:moonshotai/Kimi-K3.1-Pro`. Until 2027-01-04, `qwen3.8-flash` still works.
-  `subswitch doctor` lists the same names for each agent that uses an old name.
-- The Together list shows the current price of GLM-5.3: 1.26 USD in and 3.96 USD out for each 1M tokens.
+- If Ollama marks a chat reply as remote, the relay now also refuses later chats with that model.
+  The block ends if the model, the Ollama version or the Subswitch version changes. A restart soon after the reply can also remove it.
+- Some Ollama error texts now tell you to check for a Subswitch update.
+  If no saved Ollama model is usable, `subswitch models` tells you to run `subswitch doctor`.
+- DeepSeek V4 Pro is gone at Together since 2026-12-09, and Qwen3.8 Flash goes on 2027-01-04. `subswitch models` no longer offers them.
+  `subswitch models --json` still lists them, with `retired: true`. Together names no replacement for the two models.
+  `qwen3.8-flash` still works until 2027-01-04. From its date (UTC), an old name gets a local error that lists the names that work:
+  `together:deepseek-v4.1-flash`, `together:glm-5.3`, `together:glm-5.3-flash` and `together:moonshotai/Kimi-K3.1-Pro`.
+  `subswitch doctor` shows each agent that uses an old name, with the same list.
+- The README shows the Together list price of GLM-5.3 from 2026-12-25: 1.26 USD in and 3.96 USD out for each 1M tokens.
 
 ## [0.17.0] - 2026-12-25
 
