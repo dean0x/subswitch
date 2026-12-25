@@ -4,22 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.17.0] - 2026-12-25
 
 ### Added
 
-- Experimental opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
-  After the update, stop the old relay and start it again before you turn on Devin.
-  An old relay can refuse the new config or send a `devin:` request to Anthropic.
-  After a failed start, wait 30 s before you retry, even if you install the CLI or sign in.
-  For 60 s after a stream error, a repeat gets the first error without a new start.
-  The route refuses images, documents, stop sequences and forced tool choices. See [size limits](README.md#devin-config-keys-and-limits).
-  See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status).
-  If a tool search adds a tool, the route starts a new chat with the full conversation. This uses Devin quota again.
-  A Devin chat stops if its session mode changes.
-- Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
-- The `ollama:` route accepts Ollama 0.40.26.
-  The evidence is a comparison of the Ollama source text of 0.40.25 and 0.40.26. No live run with 0.40.26 has been done yet.
+- Use the models of your Devin subscription in Claude Code with `devin:` names, for example `devin:swe`.
+  This route is experimental and off by default. Subswitch runs your own Devin CLI, and Claude Code runs its own tools with its own permissions.
+  To turn it on:
+  1. Stop the old relay and start it again. An old relay can refuse the new config or send a `devin:` request to Anthropic.
+  2. Install the Devin CLI, version 3000.17.27 or later, and sign in with `devin auth login`.
+  3. Run `subswitch login devin`, read the terms notice and accept it. The notice names a risk for your Devin account. The full request text goes to Cognition through Devin.
+
+  All tool results of one reply must come back in about 90 s by default, with each permission prompt.
+  One message can run for at most 30 minutes and at most 256 tool calls.
+  The route refuses pictures, documents, stop sequences and forced tool choices.
+  See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status). The live check is not complete.
+- The text output of `subswitch doctor` warns if an alias of your own, or its target, starts with `devin:`. Such an alias now selects the Devin route.
+- The `ollama:` route accepts Ollama 0.40.26. No live run with this version has been done yet.
 
 ## [0.16.0] - 2026-12-25
 
