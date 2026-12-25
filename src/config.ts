@@ -926,7 +926,7 @@ export const PROVIDER_ADMISSION = {
   cursor: "auto",
   zai: "opt-in",
   agy: "opt-in",
-  ollama: "auto",
+  ollama: "opt-in",
   devin: "explicit",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "explicit" | "removed">;
 
@@ -1049,7 +1049,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     kind: "acp-cli",
     ...(agy.binaryPath === undefined ? {} : { binaryPath: agy.binaryPath }),
   }),
-  ollama: ({ providers: { ollama } }) => ({ displayName: "Ollama", active: ollama.enabled !== false, kind: "local" }),
+  ollama: (config) => ({ displayName: "Ollama", active: directRequestable(config, "ollama"), kind: "local" }),
   devin: ({ providers: { devin } }) => ({
     displayName: "Devin CLI",
     active: providerState("devin", devin).requestable,

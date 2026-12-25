@@ -139,7 +139,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "not_checked"),
     expected("agy", false, "not_checked"),
-    expected("ollama", true, "signed_out"), expected("devin", false, "not_checked"),
+    expected("ollama", false, "not_checked"), expected("devin", false, "not_checked"),
   ] });
 });
 
@@ -289,12 +289,12 @@ test("Cursor combines presence, absence and faults without following a file link
   }
 });
 
-test("does not check Ollama when off", async () => {
+for (const [label, providers] of [["off", { ollama: { enabled: false } }], ["not configured", {}]] as const) test(`does not check Ollama when ${label}`, async () => {
   const calls: string[] = [];
   const ollama = { ...noOllama, binaryFs: doctorInstall(true, calls),
     readSnapshot: () => { calls.push("snapshot"); return err("absent" as const); },
     connect: () => { calls.push("connect"); return new net.Socket(); } };
-  assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: { enabled: false } })),
+  assert.deepEqual(await row("ollama", defaults({ ollama }), config(providers)),
     expected("ollama", false, "not_checked"));
   assert.deepEqual(calls, []);
 });
@@ -302,16 +302,16 @@ test("does not check Ollama when off", async () => {
 test("does not start an Ollama check after cancel", async () => {
   const calls: string[] = [];
   const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
-  const result = await runDoctorJson(config(), defaults({ ollama }), AbortSignal.abort());
+  const result = await runDoctorJson(config({ ollama: {} }), defaults({ ollama }), AbortSignal.abort());
   assert.ok(result.ok);
   assert.deepEqual((JSON.parse(result.value).providers as ReturnType<typeof expected>[]).find(({ id }) => id === "ollama"), expected("ollama", true, "unknown"));
   assert.deepEqual(calls, []);
 });
 
-test("reports no trusted Ollama binary under auto", async () => {
+test("reports no trusted Ollama binary with an empty Ollama block", async () => {
   const calls: string[] = [];
   const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
-  assert.deepEqual(await row("ollama", defaults({ ollama })), expected("ollama", true, "signed_out"));
+  assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: {} })), expected("ollama", true, "signed_out"));
   assert.ok(calls.length > 0);
 });
 
@@ -331,7 +331,7 @@ test("uses live tags and stored facts with one proof and no show or chat", async
   const calls: string[] = [];
   const ollama = { binaryFs: doctorInstall(false, calls), snapshotDirectory: directory,
     proveOwner: async () => { proofs++; return doctorOwner(); } };
-  const loaded = config();
+  const loaded = config({ ollama: {} });
   const address = parseOllamaAddress(fake.address);
   assert.ok(address.ok);
   const providers = { ...loaded.config.providers, ollama: { ...loaded.config.providers.ollama, address: address.value } };
@@ -453,7 +453,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked"),
-    expected("agy", false, "not_checked"), expected("ollama", true, "signed_out"), expected("devin", false, "not_checked")]);
+    expected("agy", false, "not_checked"), expected("ollama", false, "not_checked"), expected("devin", false, "not_checked")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

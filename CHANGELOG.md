@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Experimental opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
+  After the update, stop the old relay and start it again before you turn on Devin.
+  An old relay can refuse the new config or send a `devin:` request to Anthropic.
+  After a failed start, wait 30 s before you retry, even if you install the CLI or sign in.
+  For 60 s after a stream error, a repeat gets the first error without a new start.
+  The route refuses images, documents, stop sequences and forced tool choices. See [size limits](README.md#devin-config-keys-and-limits).
+  See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status).
+  If a tool search adds a tool, the route starts a new chat with the full conversation. This uses Devin quota again.
+  A Devin chat stops if its session mode changes.
+- Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
+
+## [0.16.0] - 2026-12-25
+
+### Added
+
 - Add an opt-in Z.ai GLM Coding Plan route for Claude Code. `subswitch login zai` shows the plan terms and turns on the route.
   Use `zai:` model names for Z.ai. Bare `glm-5.3` and `glm-5.3-flash` still select Together.
   The live protocol check is still pending. The `probe:zai` dry run uses simulated replies.
@@ -25,19 +40,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Subswitch accepts Node, Subswitch and Ollama from the standard Homebrew folders for these new routes.
   Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
 - Add local Ollama models for Claude Code. Use an `ollama:` model name to select the route.
-  The route is on by default. Set `providers.ollama.enabled: false` to turn it off.
-  The relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
+  The route is off by default. To turn it on, add `"ollama": {}` to `providers` in your user config.
+  When the route is on, the relay can start an installed Ollama for a chat, or to read its models if no saved list exists. It never installs Ollama or pulls a model.
   On macOS, this includes the Homebrew formula `ollama` in its standard location.
   After the update, stop the old relay and start it again before you use an `ollama:` name. An old relay sends the request to Anthropic.
   The route accepts the system messages and the tools on demand that Claude Code 2.1.355 sends.
   No live check has run yet. The `probe:ollama` dry run uses simulated replies.
-- Experimental opt-in `devin:` routes for Claude Code. Run `subswitch login devin` to read the terms notice and turn on the route.
-  After the update, stop the old relay and start it again before you turn on Devin.
-  An old relay can refuse the new config or send a `devin:` request to Anthropic.
-  After a failed start, wait 30 s before you retry, even if you install the CLI or sign in.
-  For 60 s after a stream error, a repeat gets the first error without a new start.
-  The route refuses images, documents, stop sequences and forced tool choices. See [size limits](README.md#devin-config-keys-and-limits).
-  See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status).
+- Add Claude Opus 5.6 and Claude Sonnet 5.6 to the Claude model list. The README examples use these names.
+  A `modelRedirects` rule matches one exact name. If you have a rule for `claude-opus-5-5`, add a rule for `claude-opus-5-6` too.
+  In `authFallbacks`, the families `opus` and `sonnet` now select these models. To keep an older model, use its exact ID.
 
 ### Removed
 
@@ -48,11 +59,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   An old config still loads. In `codexIngress`, `claude.aliases` still works for routes with a Claude target.
   The repair reads `subscriptionBaseUrl`, `apiBaseUrl` and `allowInsecureBaseUrl` to put an earlier address back. All other `codexIngress` settings have no effect: `enabled`, `connectTimeoutMs`, `maxUpstreamSockets` and the other `claude` settings.
   To go back to 0.15.1, run `subswitch init --client codex` again there.
-- The Gemini sign-in route and the Gemini live check.
-- Requests for `gemini:` names, registered bare Gemini IDs, `hydrogen`, `neon` or `carbon` get a fixed removal reply.
+- **BREAKING:** The Gemini sign-in route and the Gemini live check. Subswitch no longer uses your `agy` sign-in to call Google.
+  Requests for `gemini:` names, registered bare Gemini IDs, `hydrogen`, `neon` or `carbon` get HTTP 400 with a fixed removal reply.
+  If you used this route:
+  1. Run `subswitch doctor`. It lists each agent that names a removed Gemini model.
+  2. Change these names in your agent files. To continue with Gemini models, run `subswitch login agy` and use `agy:` names, such as `agy:hydrogen`.
+     This is a different route and it is experimental. See [agy](README.md#agy-per-turn-route).
+  3. Before you start the new relay, remove each `gemini:` fallback from your enabled `primary` rules. The relay does not start with such a rule.
+  4. Remove `gemini:` targets from `modelRedirects`, and remove the `providers.gemini` block. They have no effect.
 
 ### Changed
 
+- **Pictures now go to OpenAI on the Codex route.** This applies to inline pictures in user messages and tool results. Before, the relay removed them.
+  There is no setting for this. To keep pictures from OpenAI, turn off each redirect and fallback rule with a Codex target, and do not use a Codex model in a conversation that has pictures.
+  This includes pictures from earlier Claude turns, also after a redirect to Codex or a fallback to Codex.
+  A redirect or fallback rule from before the update also sends them.
+  It gives a short reason for each picture or document it cannot send. Its token estimate excludes base64 data and adds a fixed cost per picture.
+  The default request body limit is 32 MiB. Each picture data URL can have at most 20,971,520 characters.
+  The public API limit is 1,500 pictures per request. The relay does not count pictures against that limit.
+  The limits of the Codex plan are not confirmed. More than 1,500 replaced blocks in one request cause HTTP 400.
+  A damaged picture or an animated GIF can fail on each turn. Go back to a turn before the picture or use `/clear`.
+  See [Pictures on the Codex route](README.md#pictures-on-the-codex-route) for the recovery in a subagent or after a fallback.
+  On 2026-12-23, a live check with two requests passed for pictures in a user message and in an error tool result.
 - If the relay reads an `ollama:` model on a `POST` path that starts with `/v1/messages`, the request stays on this computer.
   This rule also applies when the route is off.
   The relay does not check a name on another path or inside a batch body. An alias cannot target an `ollama:` model.
@@ -66,13 +94,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `subswitch service install` works for a new user. If `~/.config/subswitch/config.json` is absent, the command makes it with the default settings and prints its path.
+  Before, the command stopped. A file that you select with `--config` must still exist.
 - A session continues after a tool search of Claude Code 2.1.355 on the Cursor, `agy`, Together, Codex, Ollama, Kimi and Z.ai routes, and on a configured routing group.
   The model gets the name of each found tool as text. The route offers a tool on demand only after a search found it.
   If the tool list grows by a found tool, the Cursor and `agy` routes start a new chat with the full conversation. This uses input tokens again.
-  The Devin route also starts a new chat with the full conversation and uses Devin quota again.
   Any other change of the tool list gives the same error as before.
-- A Devin chat stops if its session mode changes.
-- Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
 - The Kimi and Z.ai routes send a system message inside the conversation as a reminder in the user message before it.
   They do not send the `display` value for thinking.
 - A configured routing group with a Claude target does not send `context_management` or the thinking display values `updates` and `titles`.
@@ -81,20 +108,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The Ollama route accepts the `summarized` display value for thinking.
 - A turn with parallel tools on the Cursor route continues when the tool results come in a different order than the calls.
   Before, the relay stopped the turn with HTTP 400. Cursor gets the results in the order of its calls.
-- The Codex route sends inline pictures from user messages and tool results to OpenAI.
-  This includes pictures from earlier Claude turns, also after a redirect to Codex or a fallback to Codex.
-  A redirect or fallback rule from before the update also sends them.
-  It gives a short reason for each picture or document it cannot send. Its token estimate excludes base64 data and adds a fixed cost per picture.
-  The default request body limit is 32 MiB. Each picture data URL can have at most 20,971,520 characters.
-  The public API limit is 1,500 pictures per request. The relay does not count pictures against that limit.
-  The limits of the Codex plan are not confirmed. More than 1,500 replaced blocks in one request cause HTTP 400.
-  A damaged picture or an animated GIF can fail on each turn. Go back to a turn before the picture or use `/clear`.
-  See [Pictures on the Codex route](README.md#pictures-on-the-codex-route) for the recovery in a subagent or after a fallback.
 - The Together route uses a short text for a picture in a tool result or a user picture with an invalid source.
   More than 1,500 replaced pictures in one request cause HTTP 400.
   If the model does not support pictures, a user picture still causes HTTP 400.
 - If an OpenAI target of a configured routing group reports a failure in the middle of a reply, Claude Code gets all text that came before the report.
   Before, some of that text could get lost. The group could then send the request to the next target. If the connection breaks instead, some text can still get lost.
+- On the Codex route, the text of a failed tool result now starts with `[Tool error]`. Before, the model saw a failed tool result as a success.
+  A routing group with an OpenAI target sends this one marker in place of two.
 - The Codex route no longer follows a redirect answer.
 - The Codex sign-in renewal goes only to the sign-in address.
 

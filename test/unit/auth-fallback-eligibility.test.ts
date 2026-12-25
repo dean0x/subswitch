@@ -21,7 +21,7 @@ const check = (text: string, source = model, row = entry, headers: readonly stri
 test("changes only the model literal and content length", () => {
   const literal = `"terr${slash}u0061"`;
   const text = String.raw` { "model" : ${literal}, "n":9007199254740993123, "messages":[{"content":"héllo\n"}] } `;
-  const expected = Buffer.from(text.replace(literal, '"claude-opus-5-5"'));
+  const expected = Buffer.from(text.replace(literal, '"claude-opus-5-6"'));
   const headers = ["Anthropic-Beta", "example", "Content-Length", String(Buffer.byteLength(text))];
   assert.deepEqual(check(text, model, entry, headers), {
     ok: true, value: { body: { kind: "complete", bytes: expected }, rawHeaders: ["Anthropic-Beta", "example", "content-length", String(expected.length)] },
@@ -72,7 +72,7 @@ test("allows tool values with thinking data and duplicate keys", () => {
   const text = '{"model":"terra","messages":[{"content":[{"type":"tool_use","input":{"type":"thinking","x":1,"x":2}}]},{"content":[{"type":"tool_result","content":[{"type":"thinking","type":"redacted_thinking"}]}]}]}';
   const result = check(text);
   assert.equal(result.ok, true);
-  if (result.ok) assert.equal(result.value.body.bytes.toString(), text.replace('"terra"', '"claude-opus-5-5"'));
+  if (result.ok) assert.equal(result.value.body.bytes.toString(), text.replace('"terra"', '"claude-opus-5-6"'));
 });
 
 test("declines without a reason when the Claude target does not resolve", () => {

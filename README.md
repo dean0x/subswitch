@@ -28,9 +28,9 @@ Claude Code keeps its agents, tools, permissions and execution loop.
 - **Claude Code → Z.ai:** Select a qualified `zai:` model after you opt in.
   Read the [Z.ai terms and setup](#zai-glm-coding-plan) first. The live protocol check is still pending.
 - **Claude Code → agy:** Opt in with `subswitch login agy` and use a listed `agy:` name.
-  See [agy (per-turn route)](#agy-per-turn-route).
+  This route is experimental. See [agy (per-turn route)](#agy-per-turn-route).
 - **Claude Code → Ollama:** Use an `ollama:` model name for [local models](#ollama-local-models).
-  This route is on by default. A live check is still pending.
+  This route is off by default. Add a `providers.ollama` block to turn it on. A live check is still pending.
 - **Claude Code → Devin CLI:** See the experimental [opt-in Devin route](#devin-per-conversation-route) for `devin:` names.
 
 Default routing does not switch models or billing modes after a failure.
@@ -44,7 +44,7 @@ Claude Code ──► SubSwitch ──► OpenAI for selected OpenAI models
                          ├─► Cursor CLI for cursor: models
                          ├─► Z.ai for zai: models (opt-in)
                          ├─► agy for agy: models (opt-in)
-                         ├─► Ollama for ollama: models (local)
+                         ├─► Ollama for ollama: models (local, opt-in)
                          ├─► Devin CLI for devin: models (opt-in, experimental)
                          └─► Anthropic for other requests
 ```
@@ -69,12 +69,12 @@ To keep pictures from these providers, turn the rule off. See [Pictures on the C
 
 1. Add a rule to your [user config](#configuration) or to a file selected with `SUBSWITCH_CONFIG`.
    A project config cannot set `modelRedirects`, even to an empty object.
-   This example sends requests for `claude-opus-5-5` to the Codex backend:
+   This example sends requests for `claude-opus-5-6` to the Codex backend:
 
    ```json
    {
      "modelRedirects": {
-       "claude-opus-5-5": { "target": "codex:gpt-6.2-sol" }
+       "claude-opus-5-6": { "target": "codex:gpt-6.2-sol" }
      }
    }
    ```
@@ -92,12 +92,13 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
 
 ### Rule and request behavior
 
-- Use the exact source name that Claude Code sends. A rule for `opus` does not match `claude-opus-5-5`.
+- Use the exact source name that Claude Code sends. A rule for `opus` does not match `claude-opus-5-6`.
+  A rule does not follow a model family or a pattern. When Claude Code changes to a new model, add a rule with the exact new name.
   A `target` rule requires a reserved Claude name. A `primary` rule can also use a [named source](#use-a-named-source-for-a-subagent).
   A source cannot also be a `routes` key.
 - Use `provider:model` for the target. Use a registered ID or a built-in family such as `codex:sol`.
   Redirects ignore config aliases. An explicit route name or another Claude model cannot be a target.
-  An `ollama:` target does not need a provider block. Its model must pass the local checks at request time.
+  An `ollama:` target needs a `providers.ollama` block. Its model must pass the local checks at request time.
   If Ollama is off, the relay keeps the rule and `doctor` shows a `redirect warning:` row.
   A request that the rule sends to Ollama then gets a local 400 that names the rule.
   A `cursor:` model cannot be a target.
@@ -126,7 +127,7 @@ Use the same config and reload steps as for a `target` rule.
 ```json
 {
   "modelRedirects": {
-    "claude-opus-5-5": {
+    "claude-opus-5-6": {
       "primary": "anthropic",
       "fallbacks": [
         { "target": "codex:gpt-6.2-sol" },
@@ -141,7 +142,7 @@ List one to three distinct `provider:model` entries in order. Use exact model ID
 For an enabled rule, the relay resolves each entry at startup and on reload. Two entries cannot resolve to the same target.
 Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
-Kimi requires `providers.kimi`. An `ollama:` fallback must pass the same local checks as a direct Ollama request.
+Kimi requires `providers.kimi`. An `ollama:` fallback requires `providers.ollama` and must pass the same local checks as a direct Ollama request.
 If Ollama is off, a hop to that fallback gets a local 400 and the relay tries no later target.
 The relay refuses Anthropic and Cursor as fallback targets.
 An enabled rule with a removed Gemini fallback stops load with `target route was removed`.
@@ -227,7 +228,7 @@ The relay logs kept the named source. The limit hop, pin and return to Anthropic
   "modelRedirects": {
     "review-with-fallback": {
       "primary": "anthropic",
-      "claudeModel": "claude-opus-5-5",
+      "claudeModel": "claude-opus-5-6",
       "fallbacks": [{ "target": "codex:gpt-6.2-sol" }]
     }
   }
@@ -520,7 +521,7 @@ The Z.ai row reports `not_checked` unless the route is on. It checks only the en
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex and `false` for Gemini. For Ollama, `true` unless explicitly off. For Devin, `true` only with `enabled: true`. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi and Cursor can serve direct requests in auto mode even when this field is `false`. |
+| `enabled` | Always `true` for Codex and `false` for Gemini. For Devin, `true` only with `enabled: true`. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi and Cursor can serve direct requests in auto mode even when this field is `false`. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -635,8 +636,8 @@ The service starts at login and restarts after an unsuccessful exit.
 Use a regular config file that you own. The file must have one link and no group or other write bits.
 Use parent folders that you or root own. These folders must have no symbolic links or group or other write bits.
 The service checks the file and its parent folders on each start.
-The default file is `~/.config/subswitch/config.json`. An empty JSON object uses defaults.
-Use `--config <path>` to select a different absolute path.
+The default file is `~/.config/subswitch/config.json`. If it is absent, install makes it with an empty JSON object, which uses the defaults.
+Use `--config <path>` to select a different absolute path. That file must exist.
 Install ignores the project config and does not use `SUBSWITCH_CONFIG` to select the file.
 Use `--port <n>` to override the config port.
 Install can stop a verified foreground or detached relay on that port.
@@ -1141,9 +1142,15 @@ The check uses its own config and client folder. It tests the Messages protocol,
 
 ## Ollama (local models)
 
-> The route is on by default. No config block is necessary.
+> The route is off by default. A `providers.ollama` block in the user config turns it on.
 > Direct requests select it only with an `ollama:` model name.
-> If no saved model list exists, the relay can start your installed Ollama to read its models.
+> If the route is on and no saved model list exists, the relay can start your installed Ollama to read its models.
+
+**Turn it on.** Put this block in the user config or in the file that `SUBSWITCH_CONFIG` names:
+
+```json
+{ "providers": { "ollama": {} } }
+```
 
 **After an update.** Stop the old relay and start it again before you first use an `ollama:` name.
 A relay of version 0.15.1 or earlier does not know these names and sends the request to Anthropic.
@@ -1183,8 +1190,7 @@ The relay does this one time after it starts, and again after you turn the route
 Later refreshes run every 60 s and do not start Ollama.
 The relay updates the list when the server answers. Neither `models` nor `doctor` starts Ollama.
 
-**Turn it off.** Set `providers.ollama.enabled: false` to turn it off.
-Put this block in the user config or in the file that `SUBSWITCH_CONFIG` names:
+**Turn it off.** Remove the `providers.ollama` block, or set `providers.ollama.enabled: false` in it:
 
 ```json
 { "providers": { "ollama": { "enabled": false } } }
@@ -1228,7 +1234,7 @@ Other bodies with an unread model keep normal passthrough.
 | Subswitch could not reach the server | Run `subswitch doctor`. |
 | The server did not answer as Ollama | Check `providers.ollama.address`, or stop the other program on that port. |
 | Subswitch could not save its relay record | The route stays off. Correct the state folder, then restart Subswitch. |
-| Ollama is not turned on, and the error names a rule | Turn the route on, or change that rule. |
+| Ollama is not turned on | Turn the route on. If the error names a rule, you can change that rule instead. |
 | Ollama is too old | Update to a supported version. |
 | Ollama runs as another user | Run Ollama as your own user. |
 | Ollama listens beyond this computer | Set Ollama to listen on this computer only. |
@@ -1241,7 +1247,7 @@ All timeout values are whole milliseconds.
 
 | Key | Default | Limits and effect |
 | --- | --- | --- |
-| `providers.ollama.enabled` | on | Boolean. Set to `false` for a local off reply. |
+| `providers.ollama.enabled` | on with the block | Boolean. Set to `false` for a local off reply. |
 | `providers.ollama.address` | `127.0.0.1:11434` | A literal `127.x.x.x` or `[::1]` with a port from `1` to `65535`. |
 | `providers.ollama.requestTimeoutMs` | `1800000` (30 min) | `1` to `2147483647`. Total request time. |
 | `providers.ollama.streamIdleTimeoutMs` | `600000` (10 min) | `1` to `2147483647`. The idle limit applies after the first complete reply line. |
@@ -1782,7 +1788,7 @@ examples and defaults. Some keys load only from the user config or an explicit f
 The Devin block in the example needs an [accepted user config](SECURITY.md#devin-cli-sign-in).
 Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
-Ollama is also on without a provider block. See [Ollama configuration](#ollama-local-models).
+Ollama is off without a `providers.ollama` block. See [Ollama configuration](#ollama-local-models).
 See [Removed Gemini route](#removed-gemini-route) for old `providers.gemini` blocks.
 Set `enabled: false` in the provider's block to turn it off. Older relays reject these new keys and `providers.cursor.aliases`.
 
@@ -2072,8 +2078,8 @@ All keys and their defaults:
 | `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
 | `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
 | `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
-| `providers.ollama` | not set | On without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Ollama](#ollama-local-models). |
-| `providers.ollama.enabled` | on | Boolean. Set to `false` to turn the route off. |
+| `providers.ollama` | not set | Off without the block. An empty block turns the route on. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Ollama](#ollama-local-models). |
+| `providers.ollama.enabled` | on with the block | Boolean. Set to `false` to turn the route off. |
 | `providers.ollama.address` | `127.0.0.1:11434` | Loopback IP literal and port from `1` to `65535`. An address change needs a relay restart. |
 | `providers.ollama.requestTimeoutMs` | `1800000` (30 min) | Total request time. Integer from `1` to `2147483647`. |
 | `providers.ollama.streamIdleTimeoutMs` | `600000` (10 min) | Stream idle limit after the first complete reply line. Integer from `1` to `2147483647`. |
@@ -2276,7 +2282,7 @@ subswitch models --json | jq .models[].id
   ],
   "modelRedirects": [
     {
-      "source": "claude-opus-5-5",
+      "source": "claude-opus-5-6",
       "kind": "primary",
       "claudeModel": null,
       "enabled": true,

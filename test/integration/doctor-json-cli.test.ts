@@ -68,7 +68,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "not_checked"
     if (devinState === "signed_in") await writeFile(devinFile, fakeAccess);
     const devin = { enabled: true, binaryPath: join(pathDir, "devin-bin") };
     await configure({ providers: {
-      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {} } : {}),
+      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {}, ollama: {} } : {}),
       ...(devinData === undefined ? {} : { devin }),
     } });
     const result = await runCliChild(folders, args, { ...opts, recordFsUnder: devinData === "relative" ? dataHome : marker, env: { ...opts.env, PATH: pathDir,
@@ -77,7 +77,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "not_checked"
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
       row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
       row("zai", false, "not_checked"),
-      row("agy", enabled, "not_checked"), row("ollama", true, "signed_out"), row("devin", devinData !== undefined, devinState),
+      row("agy", enabled, "not_checked"), row("ollama", enabled, enabled ? "signed_out" : "not_checked"), row("devin", devinData !== undefined, devinState),
     ]);
     const calls = await readExecLog(folders);
     const login = join(folders.home, "Library", "Keychains", "login.keychain-db");
@@ -85,7 +85,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "not_checked"
     assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(),
       [probe(cursorService, cursorAccount)]);
     assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)).sort(),
-      ["execFile /usr/bin/security", "network Ollama refused"]);
+      ["execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
     if (devinData !== "relative") assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
     assert.deepEqual(calls.filter(line => line.endsWith(` ${devinFile}`)),
       devinData === undefined ? [] : [`fs/promises.lstat ${devinFile}`]);
@@ -118,10 +118,10 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
-    row("agy", false, "not_checked"), row("ollama", true, "signed_out"), row("devin", false, "not_checked")]);
+    row("agy", false, "not_checked"), row("ollama", false, "not_checked"), row("devin", false, "not_checked")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
-  assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), ["network Ollama refused"]);
+  assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), []);
   assert.ok(!calls.some(line => line.includes(".mkdir") || line.includes("/oauth/")));
   for (const text of [home, fakeAccess, fakeRefresh]) assert.ok(!(result.stdout + result.stderr).includes(text));
   await writeFile(path, JSON.stringify({ ...credential, access_token: "", refresh_token: "" }));

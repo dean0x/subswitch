@@ -690,7 +690,7 @@ it("TP-62: reports local status without an auth check or TLS probe to Ollama", a
 });
 
 async function textDoctor(ollama: NonNullable<DoctorIO["ollama"]>, address: string, enabled = true) {
-  const loaded = loadConfig({ configPath: "fixture", globalConfigPath: false, env: {}, readFile: () => "{}" });
+  const loaded = loadConfig({ configPath: "fixture", globalConfigPath: false, env: {}, readFile: () => '{"providers":{"ollama":{}}}' });
   assert.ok(loaded.ok);
   const { config } = loaded.value;
   const endpoint = parseOllamaAddress(address);
@@ -703,7 +703,7 @@ async function textDoctor(ollama: NonNullable<DoctorIO["ollama"]>, address: stri
   return lines.join("\n");
 }
 
-it("shows checked facts and pending models under auto without show or chat", async (t) => {
+it("shows checked facts and pending models without show or chat", async (t) => {
   const invalid = "bad\u0001\u202e\u200bname";
   const names = ["ready", "no-tools", "no-capabilities", "short", "pending", "forbidden", "no-runner", "remote", "a:cloud", "new-key"];
   const models = [...names.map(name => doctorTag(name.includes(":") ? name : `${name}:latest`)), doctorTag(invalid)];

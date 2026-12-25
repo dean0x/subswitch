@@ -199,7 +199,8 @@ or a project Claude Code settings file. The name can be a `together:` name, or t
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
 cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:` model names.
-An `ollama:` name keeps the conversation on this computer, but the request can start Ollama and load a model.
+An `ollama:` name keeps the conversation on this computer. If the user config has the `providers.ollama` block,
+the request can start Ollama and load a model.
 Text `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key.
 The startup host check accepts `https://api.together.ai/v1` by default. With

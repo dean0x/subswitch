@@ -522,3 +522,40 @@ for (const inRepo of [false, true]) {
     if (!result.ok) assert.match(result.error.message, /providers\.devin.*repository/);
   });
 }
+it("makes the default user config for a new user, and the next start accepts it", async (t) => {
+  const f = fixture(t);
+  const folder = dirname(f.configPath);
+  rmSync(dirname(folder), { recursive: true });
+  assert.equal(await f.install({ port: String(PORT) }), 0, f.errors.join("\n"));
+  assert.equal(readFileSync(f.configPath, "utf8"), "{}\n");
+  assert.equal(lstatSync(f.configPath).mode & 0o777, 0o600);
+  assert.equal(lstatSync(folder).mode & 0o777, 0o700);
+  assert.ok(f.output.some(line => line.includes(f.configPath)), "the output names the new file");
+  assert.equal(installedServiceConfigPath(f.deps.home, UID), f.configPath);
+  assert.equal(loadServiceConfig(f.configPath, UID).ok, true);
+});
+
+it("keeps an existing user config and does not report a new file", async (t) => {
+  const f = fixture(t);
+  const before = readFileSync(f.configPath, "utf8");
+  assert.equal(await f.install(), 0);
+  assert.equal(readFileSync(f.configPath, "utf8"), before);
+  assert.deepEqual(f.output, []);
+});
+
+it("does not make a config file for an absent --config path or below a linked folder", async (t) => {
+  const f = fixture(t);
+  const selected = join(f.deps.home, "selected.json");
+  assert.equal(await f.install({ configPath: selected, port: String(PORT) }), 1);
+  assert.equal(existsSync(selected), false);
+
+  const real = join(f.deps.home, "real-config");
+  const config = dirname(dirname(f.configPath));
+  rmSync(config, { recursive: true });
+  mkdirSync(real, { mode: 0o700 });
+  symlinkSync(real, config);
+  assert.equal(await f.install({ port: String(PORT) }), 1);
+  assert.match(f.errors.at(-1) ?? "", /parent folders of the service config path/);
+  assert.equal(existsSync(join(real, "subswitch")), false);
+  assert.deepEqual(f.calls, []);
+});

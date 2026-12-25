@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { it } from "node:test";
+import { z } from "zod";
 import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
+import { claudeModel, claudeResolver } from "../../src/claude-models.js";
 import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
 import { FileConfigSchema, providerState } from "../../src/config.js";
 import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
@@ -67,9 +69,9 @@ it("documents login and both undo steps without a manual Z.ai setup", () => {
 it("states when Ollama runs and what the local route can check", () => {
   const keys = Object.keys(FileConfigSchema.shape.providers.unwrap().shape.ollama.unwrap().shape);
   assertClaims("## Ollama (local models)", [
-    "The route is on by default. No config block is necessary.",
-    "If no saved model list exists, the relay can start your installed Ollama to read its models.",
-    "Set `providers.ollama.enabled: false` to turn it off.",
+    "The route is off by default. A `providers.ollama` block in the user config turns it on.",
+    "If the route is on and no saved model list exists, the relay can start your installed Ollama to read its models.",
+    "Remove the `providers.ollama` block, or set `providers.ollama.enabled: false` in it:",
     "Subswitch never stops an Ollama server.",
     "Stop the old relay and start it again before you first use an `ollama:` name.",
     "The relay does not check a name on any other path, for example `/v1/complete`, or a name inside a batch body.",
@@ -413,4 +415,38 @@ it("states when Cursor needs a fresh chat and which CLI can stop the relay", () 
     "A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it.",
     "Use the 0.15.0 CLI to stop that relay.",
   ]);
+});
+
+const redirectBlock = z.looseObject({
+  modelRedirects: z.union([
+    z.array(z.looseObject({ source: z.string(), claudeModel: z.string().nullable() })),
+    z.record(z.string(), z.looseObject({ claudeModel: z.string().optional() })),
+  ]).default({}),
+  authFallbacks: z.record(z.string(), z.looseObject({ claudeModel: z.string() })).default({}),
+});
+/** Each Claude name in the rules of one JSON example: reserved sources and `claudeModel` values. */
+const ruleClaudeNames = (json: string): readonly string[] => {
+  const { modelRedirects, authFallbacks } = redirectBlock.parse(JSON.parse(json));
+  const redirects = Array.isArray(modelRedirects)
+    ? modelRedirects.map(({ source, claudeModel }) => [source, claudeModel] as const)
+    : Object.entries(modelRedirects).map(([source, { claudeModel }]) => [source, claudeModel] as const);
+  return [
+    ...redirects.flatMap(([source, model]) => [...(source.startsWith("claude-") ? [source] : []), ...(model ? [model] : [])]),
+    ...Object.values(authFallbacks).map(({ claudeModel }) => claudeModel),
+  ];
+};
+
+it("uses the newest catalog model of a family in each example rule", () => {
+  const blocks = [...readme.matchAll(/^( *)```json\n([\s\S]*?)^\1```/gm)].map(match => match[2] ?? "")
+    .filter(block => /"(?:modelRedirects|authFallbacks)"/.test(block));
+  const example = readFileSync(new URL("../../subswitch.config.example.json", import.meta.url), "utf8");
+  const names = [...blocks, example].map(ruleClaudeNames);
+  assert.ok(blocks.length >= 5, `README: found ${blocks.length} rule examples`);
+  const resolve = claudeResolver({});
+  for (const name of names.flat()) {
+    const id = resolve(name);
+    const model = id === undefined ? undefined : claudeModel(id);
+    assert.ok(model, `${name} is not in the Claude catalog`);
+    assert.equal(id, resolve(model.family), `${name} is not the newest ${model.family} model`);
+  }
 });

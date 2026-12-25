@@ -6,7 +6,7 @@ import {
 import { dirname, isAbsolute, join } from "node:path";
 import { readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
 import { loadConfig, MAX_CONFIG_BYTES, userConfigPath } from "./config.js";
-import { PortSchema } from "./init.js";
+import { checkSetupParents, PortSchema } from "./init.js";
 import type { Logger } from "./logger.js";
 import { isOwnerControlledFile } from "./private-file.js";
 import { BOOT_LOG_NAME, openBootLog, relayFolder, type classifyRelay } from "./relay-record.js";
@@ -240,6 +240,17 @@ export async function uninstallService(d: ServiceDeps): Promise<0 | 1> {
   return removed.ok ? 0 : fail(d, removed.error);
 }
 
+/** Make the default user config if it is absent. The load after this call checks the file and its parents. */
+function createDefaultConfig(path: string): Result<boolean, string> {
+  try {
+    if (lstatSync(path, { throwIfNoEntry: false }) !== undefined || !checkSetupParents(path, true)) return ok(false);
+    writeFileSync(path, "{}\n", { flag: "wx", mode: 0o600 });
+    return ok(true);
+  } catch {
+    return err("cannot make the user config file");
+  }
+}
+
 export async function installService(d: ServiceDeps): Promise<0 | 1> {
   const valid = validService(d);
   if (!valid.ok) return fail(d, valid.error);
@@ -260,6 +271,11 @@ export async function installService(d: ServiceDeps): Promise<0 | 1> {
   if (ca !== undefined) {
     const file = readServiceFile(ca, d.uid, CA_BYTES, "NODE_EXTRA_CA_CERTS");
     if (!file.ok) return fail(d, file.error.message);
+  }
+  if (d.configPath === undefined) {
+    const created = createDefaultConfig(configPath);
+    if (!created.ok) return fail(d, created.error);
+    if (created.value) d.out(`Made ${configPath} with the default settings`);
   }
   const loaded = loadServiceConfig(configPath, d.uid);
   if (!loaded.ok) return fail(d, loaded.error.message);

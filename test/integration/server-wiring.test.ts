@@ -815,7 +815,7 @@ describe("loadConfig — example config schema sync (PF-010)", () => {
     );
     assert.deepStrictEqual(result.value.config.modelRedirects["review-with-fallback"], {
       primary: "anthropic",
-      claudeModel: "claude-opus-5-5",
+      claudeModel: "claude-opus-5-6",
       enabled: false,
       fallbacks: [{ target: "codex:gpt-6.2-sol" }],
       triggers: ["limit"],
