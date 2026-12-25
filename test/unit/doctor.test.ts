@@ -777,7 +777,7 @@ it("reports Ollama off without file or socket calls", async () => {
 });
 
 it("cannot verify the same runner at an unchecked server version", async (t) => {
-  for (const version of ["0.40.26", "0.41.0"]) {
+  for (const version of ["0.40.27", "0.41.0"]) {
     const fake = await doctorEndpoint(t, (req, res) => res.end(req.url === "/api/version" ? JSON.stringify({ version }) :
       JSON.stringify({ models: [doctorTag()] })));
     const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner,

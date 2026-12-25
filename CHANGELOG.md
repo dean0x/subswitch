@@ -18,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   If a tool search adds a tool, the route starts a new chat with the full conversation. This uses Devin quota again.
   A Devin chat stops if its session mode changes.
 - Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
+- The `ollama:` route accepts Ollama 0.40.26.
+  The evidence is a comparison of the Ollama source text of 0.40.25 and 0.40.26. No live run with 0.40.26 has been done yet.
 
 ## [0.16.0] - 2026-12-25
 

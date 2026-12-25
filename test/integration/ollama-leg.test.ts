@@ -416,7 +416,7 @@ for (const [label, tags, show, code] of [
 }
 
 for (const [version, code] of [["0.40.22", "too_old"], [`fixture${SPECIAL}`, "not_ollama"],
-  ["0.40.26", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
+  ["0.40.27", "model_unverified"], ["0.40.24-rc1", "model_unverified"]] as const) {
   test(`refuses a version with verdict ${code}: ${JSON.stringify(version)}`, async t => {
     const rig = await start(t, { handle: (req, res) => {
       if (req.url !== VERSION) return false;
