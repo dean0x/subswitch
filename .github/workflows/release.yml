@@ -13,6 +13,7 @@ jobs:
   publish:
     name: Publish to npm
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,10 +22,11 @@ jobs:
 
       # No registry-url: setup-node then writes no npm token line to .npmrc.
       # No npm cache: this job can sign in to npm, so it restores no cached files.
-      - name: Set up Node 22
+      # Node 24, because the test runner of Node 22 can hang: https://github.com/nodejs/node/issues/62693
+      - name: Set up Node 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: "^24.18.0"
 
       # This job can sign in to npm, so no dependency runs an install script here.
       - name: Install dependencies
@@ -67,7 +69,7 @@ jobs:
       # npm trusted publishing: npm signs in with the workflow identity (OIDC).
       # The job has no npm token, so the publish can not fall back to one.
       # test/unit/release-workflow.test.ts keeps all workflows token-free.
-      # Trusted publishing needs npm 11.5.1 or newer, and Node 22 has npm 10,
+      # Trusted publishing needs npm 11.5.1 or newer. The npm of Node 24 can change,
       # so this step runs a pinned npm 11 through npx.
       - name: Publish
         run: npx -y npm@11.19.1 publish --provenance --access public

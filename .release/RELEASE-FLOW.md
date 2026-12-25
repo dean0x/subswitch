@@ -128,7 +128,7 @@ CI job. Do not remove `prepublishOnly`.
    - **No install scripts and no npm cache**: the job runs `npm ci --ignore-scripts` and
      restores no cached files, because it can sign in to npm
    - The Publish step runs a pinned npm 11 through `npx` (the exact version is in
-     `release.yml`). Trusted publishing needs npm 11.5.1 or newer, and Node 22 has npm 10. The
+     `release.yml`). Trusted publishing needs npm 11.5.1 or newer. The
      publish fires both `prepublishOnly` (`npm run check`) and `prepack` (`npm run build`) hooks
      before publishing
    - npm 11 refuses a prerelease version, or a version below the newest on npm, without a
