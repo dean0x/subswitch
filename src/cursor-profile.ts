@@ -46,7 +46,7 @@ export const CURSOR_POLICY: AcpConversationPolicy<never, CursorSessionError> = {
   finalStatus: ({ status }, open, held) => open < held && status !== "pending",
   countsAsReportedCall: (_name, free) => !free, finishedCalls: "prompt", restartKeepsLimits: false,
   usageScope: "prompt", limitScope: "reply", fullSlots: "release_oldest_held", rotation: true, usageSource: "session",
-  maxTurnCalls: CURSOR_ENGINE_LIMITS.maxTurnCalls, lostResults: () => "restart", unmatchedResults: "end",
+  maxTurnCalls: CURSOR_ENGINE_LIMITS.maxTurnCalls, lostResults: () => "restart", unmatchedResults: "end", callKey: "id",
   // An equal request must not send a refused text again.
   repeat: "any", rememberFailure: (error) => error === "provider_refused",
   // The host client keeps a start fault for 30 s. A fault of one chat must not stop the other chats.

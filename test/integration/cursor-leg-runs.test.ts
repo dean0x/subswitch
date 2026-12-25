@@ -46,6 +46,20 @@ for (const [label, resultsFor] of [
   });
 }
 
+test("gives a result to the held call after Claude Code adds a default value to the call in its history", async (t) => {
+  const relay = await fixture(t);
+  const body = request("edit");
+  const { message } = await relay.hold(body, toolCall(1, 1, { old_string: "a", new_string: "b" }, "alpha"));
+  const [call] = message.content;
+  assert.ok(call !== undefined);
+  const changed = { ...call, input: { replace_all: false, old_string: "a", new_string: "b" } };
+  const reply = relay.post(follow(body, { content: [changed] }, [resultFor(call, "R")]));
+  await until("the answer", () => relay.count("answer") === 1);
+  await relay.emit(relay.commands("send")[0]?.chat ?? 0, say("done"), END);
+  assert.equal((await reply).status, 200);
+  assert.deepEqual([relay.count("send"), relay.count("cancel")], [1, 0]);
+});
+
 test("refuses a tool result over 1 MiB locally, with no message to the host", async (t) => {
   const relay = await fixture(t);
   const { body, message, call } = await holdOne(relay);
