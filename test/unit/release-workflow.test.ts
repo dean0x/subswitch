@@ -1,6 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { CURSOR_COMMAND_ERRORS } from "../../src/cursor-errors.js";
+import { CURSOR_SDK_ERRORS } from "../../src/cursor-sdk-loader.js";
 
 const repoRoot = new URL("../../", import.meta.url);
 const workflowsDir = new URL(".github/workflows/", repoRoot);
@@ -109,6 +113,20 @@ describe("release workflow", () => {
     assert.deepEqual(runs.slice(0, 2), ["npm ci --ignore-scripts", "npm run build"]);
     assert.equal(runs.length, 3);
     assert.match(runs[2] ?? "", /^npx -y npm@\S+ publish --ignore-scripts /);
+  });
+
+  it("the smoke test makes global installs with and without the optional packages", () => {
+    const script = readFileSync(new URL("scripts/smoke-tarball.sh", repoRoot), "utf8");
+    assert.equal(spawnSync("/bin/bash", ["-n", fileURLToPath(new URL("scripts/smoke-tarball.sh", repoRoot))]).status, 0);
+    assert.deepEqual(script.match(/^.*npm install .*$/gm)?.map((line) => line.trim().split(" ").slice(0, 5)),
+      [["npm", "install", "-g", "--prefix", '"${prefix}"']]);
+    assert.deepEqual(script.match(/^install_package ".*$/gm),
+      ['install_package "${SCRATCH}/default"', 'install_package "${SCRATCH}/no-optional" --omit=optional']);
+    // The SDK loader refuses a shared parent folder.
+    assert.match(script, /^SCRATCH="\$\(mktemp -d "\$\{HOME\}\/\.subswitch-smoke\.X+"\)"$/m);
+    // The script compares fixed texts of the product.
+    assert.ok(script.includes(`message: ${JSON.stringify(CURSOR_SDK_ERRORS.sdk_missing)}`));
+    assert.ok(script.includes("Subswitch has no valid Cursor sign-in") && CURSOR_COMMAND_ERRORS.signed_out.startsWith("Subswitch has no valid Cursor sign-in"));
   });
 
   it("release.yml publishes with a pinned npm that has trusted publishing", () => {

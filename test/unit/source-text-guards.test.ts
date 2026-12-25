@@ -1186,18 +1186,23 @@ it("the smoke script is the only shell script that starts the packaged relay", (
 
 it("the package smoke script isolates each serve and checks repair and normal exit", () => {
   const script = readRepo("scripts/smoke-tarball.sh");
-  const serves = script.replaceAll("\\\n", "").split("\n")
-    .filter((line) => line.endsWith("node_modules/.bin/subswitch serve &"));
-  assert.equal(serves.length, 2);
-  for (const line of serves) {
-    assert.match(line, /(?:^| )CODEX_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
-    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
-    assert.match(line, /(?:^| )XDG_CACHE_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
-    assert.match(line, /(?:^| )SUBSWITCH_CONFIG="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+  const lines = script.replaceAll("\\\n", "").split("\n");
+  const starts = lines.flatMap((line, index) => /"\$\{SUBSWITCH\}" /.test(line) ? [index] : []);
+  assert.equal(starts.filter((index) => lines[index] === '"${SUBSWITCH}" serve &').length, 3);
+  assert.doesNotMatch(script, /\bbin\/subswitch"? (?:serve|doctor|models)\b/);
+  for (const name of ["HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "npm_config_cache"]) {
+    // One export before the first program gives each program the scratch folder.
+    const sets = lines.flatMap((line, index) => new RegExp(`(?:^|\\s)${name}=`).test(line) ? [index] : []);
+    assert.equal(sets.length, 1, name);
+    assert.match(lines[sets[0] ?? -1] ?? "", new RegExp(`^export (?:.* )?${name}="\\$\\{SCRATCH\\}/[^" ]+"`), name);
+    assert.ok((sets[0] ?? Infinity) < (starts[0] ?? -1), name);
   }
+  assert.match(script, /^export SUBSWITCH_CONFIG="\$\{WORK\}\/[^" ]+"$/m);
+  assert.match(script, /^WORK="\$\{SCRATCH\}\/work"$/m);
+  assert.match(script, /^unset CURSOR_API_KEY$/m);
   assert.match(script, /^set -euo pipefail$/m);
   assert.match(script, /local pid="\$\{SERVE_PID\}"[\s\S]*?kill "\$\{pid\}"[\s\S]*?wait "\$\{pid\}"/);
-  assert.match(script, /umask 077[\s\S]*?openai_base_url[\s\S]*?native-codex\/config\.toml/);
+  assert.match(script, /umask 077[\s\S]*?openai_base_url[\s\S]*?"\$\{CODEX_HOME\}\/config\.toml"/);
   assert.match(script, /wait_for_health\n[\s\S]*?subswitch-backup-1[\s\S]*?readFileSync\(copy,[\s\S]*?\/codex\/v1\/responses[\s\S]*?subswitch_codex_client_removed[\s\S]*?\nstop_serve/);
 });
 
