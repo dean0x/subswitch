@@ -34,7 +34,7 @@ it("offers only the rows with no removal date", () => {
 
 it("names the working models from the removal day on, and gives no text before that day or for other models", () => {
   const named = (name: string) => TOGETHER_MODELS.find((model) => model.name === name);
-  const names = "deepseek-v4.1-flash, glm-5.3, glm-5.3-flash, together:moonshotai/Kimi-K3.1-Pro";
+  const names = "together:deepseek-v4.1-flash, together:glm-5.3, together:glm-5.3-flash, together:moonshotai/Kimi-K3.1-Pro";
   const day = Date.parse("2027-01-04T00:00:00Z");
   assert.equal(togetherRemovalText(named("Qwen3.8 Flash"), day - 1), undefined);
   assert.equal(togetherRemovalText(named("Qwen3.8 Flash"), day),

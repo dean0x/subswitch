@@ -196,7 +196,8 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  *   the request; only `ambiguous` stays "fail" because that conflict is subswitch-derived.
  * - cursor_paid_model (info): a Cursor pin is outside the base pool and paid models are allowed.
  * - provider_auto (info): resolves to a provider that uses the user's sign-in in auto mode.
- * - retired       (info): resolves to a registry entry marked retired.
+ * - retired       (info): resolves to a registry entry marked retired. For a provider in
+ *   keyRequiredProviders, a missing credential also gives provider_unconfigured.
  * - provider_unconfigured (info, or fail for a provider in keyRequiredProviders): resolves ok
  *   but the provider has no credential evidence and is not in auto mode.
  * - preview_only  (info): resolves to a registry entry marked preview.
@@ -271,7 +272,8 @@ export const checkAgentModels = (
         const entry = registry.find((e) => e.id === target.id && e.provider === target.provider);
         if (entry?.retired === true) {
           findings.push({ file: path, model, kind: "retired", severity: "info", canonical: target.id });
-          break;
+          // A retired pin does not hide a missing key.
+          if (!keyRequiredProviders.has(target.provider)) break;
         }
 
         if (!auto && !configuredProviders.has(target.provider)) {

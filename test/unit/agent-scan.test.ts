@@ -188,6 +188,18 @@ describe("checkAgentModels", () => {
     });
   }
 
+  it("reports a removed Together model and still fails its pin without a key", () => {
+    const files = [{ path: "/agent.md", text: "---\nmodel: qwen3.8-flash\n---\n" }];
+    const canonical = "Qwen/Qwen3.8-Flash";
+    const retired = { file: "/agent.md", model: "qwen3.8-flash", kind: "retired", severity: "info", canonical };
+    const scan = (configured: ReadonlySet<string>) =>
+      checkAgentModels(files, table, configured, false, MODEL_REGISTRY, new Set(["together"]));
+    assert.deepEqual({ noKey: scan(noConfiguredProviders), key: scan(new Set(["together"])) }, {
+      noKey: [retired, { file: "/agent.md", model: "qwen3.8-flash", kind: "provider_unconfigured", severity: "fail", canonical }],
+      key: [retired],
+    });
+  });
+
   it("reports auto provider pins as info and leaves a pin with a usable sign-in alone", () => {
     const kimiPin = { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" };
     const files = [

@@ -59,7 +59,7 @@ it("answers a removed model locally before a key read, and sends a model before 
     ["deepseek-ai/DeepSeek-V4-Pro-0813", "Together removed DeepSeek V4 Pro on 2026-12-09."]] as const) {
     const { status, error } = await send(id);
     assert.deepEqual([status, error.type], [400, "invalid_request_error"]);
-    assert.ok(error.message.startsWith(`${text} Use one of these model names: deepseek-v4.1-flash, `), error.message);
+    assert.ok(error.message.startsWith(`${text} Use one of these model names: together:deepseek-v4.1-flash, `), error.message);
   }
   assert.deepEqual([getCredentials.mock.callCount(), fetchImpl.mock.callCount()], [1, 1]);
 });

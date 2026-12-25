@@ -12,7 +12,7 @@ updated: 2026-12-21
 
 ## Rules
 - **KB-INV-1** A new provider log event goes into the `ProviderEvents<P>` type and the `scopedEvents` table in `src/provider-events.ts`; the type pins the table, so do not quote a field count.
-- **KB-INV-2** `subswitch doctor` lists a Together agent pin only when no usable key is found; with a key, a workspace Together pin (a `together:` name, or the id or family of a catalog row) routes to Together and spends the user's balance.
+- **KB-INV-2** `subswitch doctor` lists a Together agent pin only when no usable key is found or when the row has `removedOn`; with a key, a workspace Together pin (a `together:` name, or the id or family of a catalog row) routes to Together and spends the user's balance.
 - **KB-INV-3** `src/doctor.ts` writes each provider auth line through `redactCredentials` at the write site, so a credential in an inspector line never reaches the terminal.
 - **KB-INV-4** `detectConfiguredProviders` owns the raw provider block check. `providerState` returns `configured`, `auto`, `off` or `removed` from the admission rules. `optedIn` and `configuredProviders` exclude Gemini. For Kimi and Cursor, `requestable` permits configured or auto direct requests and `authFallbacks` source rows. It does not enable diagnostics.
 - **KB-INV-5** `ProviderRuntimeConfig.active` is false for auto or off Kimi and Cursor, and always false for Gemini. Ollama is active only with an enabled block. The banner, text `doctor`, text `models` and health skip sign-in checks for inactive providers. Gemini reports `removed`. See KB-AP-1 for `doctor --json`.
@@ -260,7 +260,7 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 - Key found → `OK (env)` or `OK (keychain)`.
 - No usable key and no `providers.together` block → `unconfigured` (informational).
 - No usable key with a block → `UNAVAILABLE` (failure). A malformed key adds `(key is malformed)`.
-- An agent pin that resolves to Together with no key → `agent model: FAIL` (see agent-scan). With a usable key, doctor does not list the pin. A project `.claude/agents/*.md` file or a project Claude Code setting can name a Together model (a `together:` name, or the id or family of a catalog row), so README and SECURITY.md tell users to check a cloned repository.
+- An agent pin that resolves to Together with no key → `agent model: FAIL` (see agent-scan). With a usable key, doctor lists the pin only as `retired` (info), for a row with `removedOn`. A project `.claude/agents/*.md` file or a project Claude Code setting can name a Together model (a `together:` name, or the id or family of a catalog row), so README and SECURITY.md tell users to check a cloned repository.
 - The hint comes from `togetherKeyHintFor(platform)`: on macOS it names the env var and the Keychain item; elsewhere it says "environment variable only on this platform".
 
 **Kimi (`oauth-file` kind, `inspectKimiAuth`).**

@@ -203,7 +203,7 @@ An `ollama:` name sends the conversation only to the Ollama server on this compu
 Subswitch refuses a model that Ollama marks as remote, but it cannot prove where Ollama processes a prompt. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
 Text `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
-auto mode. It lists a Together agent pin only when it finds no usable key.
+auto mode. It lists a Together agent pin only when it finds no usable key or when Together removes the model.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
 and `us-api.together.ai`, and no other host; `api.together.xyz` is refused. Loopback

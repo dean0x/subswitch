@@ -943,7 +943,7 @@ A workspace file can name a Together model, for example in a project
 available, those requests spend your Together balance and send the conversation to
 Together. Before you use Claude Code in a cloned repository, check its agent files and
 settings for Together model names. `subswitch doctor` lists a Together agent pin only
-when no usable key is found.
+when no usable key is found or when Together removes the model.
 
 ### Together live check
 

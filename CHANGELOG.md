@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   No live run with a real Ollama server has been done yet.
 - The Together list no longer offers `deepseek-v4-pro` and `qwen3.8-flash`. Together stopped DeepSeek V4 Pro on 2026-12-09 and stops Qwen3.8 Flash on 2027-01-04.
   Together names no replacement. From these dates, the old names get one local error that lists the names that work:
-  `deepseek-v4.1-flash`, `glm-5.3`, `glm-5.3-flash` and `together:moonshotai/Kimi-K3.1-Pro`. Until 2027-01-04, `qwen3.8-flash` still works.
+  `together:deepseek-v4.1-flash`, `together:glm-5.3`, `together:glm-5.3-flash` and `together:moonshotai/Kimi-K3.1-Pro`. Until 2027-01-04, `qwen3.8-flash` still works.
 
 ## [0.17.0] - 2026-12-25
 

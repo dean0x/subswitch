@@ -117,7 +117,7 @@ it("answers each name of a removed Together model with one line that names the w
     assert.equal(response.status, 400, model);
     assert.equal(response.headers.get("x-subswitch-synthesized"), "1");
     assert.deepEqual(await response.json(), { type: "error", error: { type: "invalid_request_error",
-      message: "Together removed DeepSeek V4 Pro on 2026-12-09. Use one of these model names: deepseek-v4.1-flash, glm-5.3, glm-5.3-flash, together:moonshotai/Kimi-K3.1-Pro." } });
+      message: "Together removed DeepSeek V4 Pro on 2026-12-09. Use one of these model names: together:deepseek-v4.1-flash, together:glm-5.3, together:glm-5.3-flash, together:moonshotai/Kimi-K3.1-Pro." } });
   }
   assert.equal(together.requests.length + fallback.requests.length, 0);
 });

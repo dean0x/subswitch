@@ -7,7 +7,7 @@ import { startRelayChild } from "../helpers/relay-child.js";
 
 const cases = [
   ["auto", {}, [
-    "  together  6 models  (not turned on)",
+    "  together  4 models  (not turned on)",
     "  kimi      4 models  (auto)",
     "  gemini    0 models  (removed)",
     "  cursor    4 models  (auto)",
@@ -17,7 +17,7 @@ const cases = [
   ["off", { providers: {
     kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false }, zai: { enabled: false }, agy: { enabled: false },
   } }, [
-    "  together  6 models  (not turned on)",
+    "  together  4 models  (not turned on)",
     "  kimi      4 models  (not turned on)",
     "  gemini    0 models  (removed); ignored keys: providers.gemini.enabled",
     "  cursor    0 models  (not turned on)",
@@ -25,7 +25,7 @@ const cases = [
     "  agy       0 models  (not turned on)",
   ]],
   ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true }, together: {}, zai: {}, agy: {} } }, [
-    "  together  6 models  → api.together.ai",
+    "  together  4 models  → api.together.ai",
     "  kimi      4 models  → api.kimi.ai",
     "  gemini    0 models  (removed)",
     "  cursor    12 models  → Cursor CLI",

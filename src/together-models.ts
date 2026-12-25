@@ -97,7 +97,7 @@ export const OFFERED_TOGETHER_MODELS: readonly TogetherModel[] = TOGETHER_MODELS
 /** The error text for a model after its removal day. Before that day, Together still serves the model. */
 export const togetherRemovalText = (model: TogetherModel | undefined, now: number): string | undefined => {
   if (model?.removedOn === undefined || now < Date.parse(model.removedOn)) return undefined;
-  const names = OFFERED_TOGETHER_MODELS.map(({ family, id }) => family ?? `together:${id}`);
+  const names = OFFERED_TOGETHER_MODELS.map(({ family, id }) => `together:${family ?? id}`);
   return `Together removed ${model.name} on ${model.removedOn}. Use one of these model names: ${names.join(", ")}.`;
 };
 
