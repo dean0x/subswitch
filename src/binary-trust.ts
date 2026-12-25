@@ -12,6 +12,8 @@ type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode"> & Parti
 
 export type BinaryTrustError = "missing_path" | "untrusted_path";
 
+export type TreeTrustFs = Pick<BinaryTrustFs, "lstat" | "realpath" | "uid" | "platform">;
+
 export interface BinaryTrustOptions {
   readonly allowMacApplications?: boolean;
 }
@@ -75,10 +77,12 @@ const CASKROOM_POLICY = homebrewPolicy("Caskroom");
 const under = (path: string, root: string): boolean => path.startsWith(`${root}${sep}`);
 export const homebrewCaskroomFor = (path: string): string | undefined =>
   CASKROOM_POLICY.homebrewFolders.find((root) => under(path, root));
-const standardAdminMode = (stat: BinaryStat, fs: BinaryTrustFs): boolean =>
+const standardAdminMode = (stat: BinaryStat, fs: TreeTrustFs): boolean =>
   fs.platform === "darwin" && stat.gid === MAC_ADMIN_GID && (stat.mode & 0o7777) === 0o775;
 
-const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs, policy: ParentPolicy): boolean => {
+const STRICT_LIB_POLICY: ParentPolicy = { ...LIB_POLICY, allowSticky: false };
+
+const allowsSharedParent = (parent: string, stat: BinaryStat, fs: TreeTrustFs, policy: ParentPolicy): boolean => {
   if (policy.strictBelow !== undefined && under(parent, policy.strictBelow)) return false;
   if (policy.allowSticky === true && (stat.mode & 0o1000) !== 0) return true;
   if (!standardAdminMode(stat, fs)) return false;
@@ -87,11 +91,11 @@ const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs,
   return policy.allowMacApplications === true && parent === "/Applications" && stat.uid === 0;
 };
 
-const trustedParent = (path: string, stat: BinaryStat, fs: BinaryTrustFs, uid: number, policy: ParentPolicy): boolean =>
+const trustedParent = (path: string, stat: BinaryStat, fs: TreeTrustFs, uid: number, policy: ParentPolicy): boolean =>
   stat.isDirectory() && ownedByUserOrRoot(stat, uid) && (!sharedWrite(stat) || allowsSharedParent(path, stat, fs, policy));
 
 const checkBinaryParents = (
-  directory: string, fs: BinaryTrustFs, uid: number, policy: ParentPolicy,
+  directory: string, fs: TreeTrustFs, uid: number, policy: ParentPolicy,
 ): boolean => {
   let parent = directory;
   for (let depth = 0; depth < MAX_BINARY_PARENT_DEPTH; depth++) {
@@ -104,6 +108,27 @@ const checkBinaryParents = (
   return false;
 };
 
+/** Check an install-tree path without following links or allowing sticky shared parents. */
+export const resolveTrustedTreePath = (
+  candidate: string, kind: "directory" | "file", fs: TreeTrustFs,
+): Result<string, BinaryTrustError> => {
+  const uid = fs.uid;
+  if (uid === undefined || !isAbsolute(candidate) || normalize(candidate) !== candidate) return err("untrusted_path");
+  try {
+    if (!checkBinaryParents(dirname(candidate), fs, uid, STRICT_LIB_POLICY)) return err("untrusted_path");
+    const stat = fs.lstat(candidate);
+    const trusted = kind === "file" ? isTrustedBinaryFile(stat, uid)
+      : stat.isDirectory() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
+    if (!trusted) return err("untrusted_path");
+  } catch (cause) {
+    return err(isMissingPath(cause) ? "missing_path" : "untrusted_path");
+  }
+  try {
+    return fs.realpath(candidate) === candidate ? ok(candidate) : err("untrusted_path");
+  } catch {
+    return err("untrusted_path");
+  }
+};
 const checkedCaskroom = (root: string, stat: BinaryStat, fs: BinaryTrustFs, uid: number, real: string, pkg: string): boolean =>
   isExecutableName(pkg) && under(real, join(root, pkg)) && stat.isDirectory() && ownedByUserOrRoot(stat, uid)
   && standardAdminMode(stat, fs);

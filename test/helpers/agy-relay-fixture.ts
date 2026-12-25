@@ -8,7 +8,9 @@ import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
 import { cursorModelLookups } from "../../src/cursor-models.js";
 import { err, ok } from "../../src/result.js";
-import { createCursorHandlerView, createProxyServer, listenServer } from "../../src/server.js";
+import { createCursorLeg, createCursorView } from "../../src/cursor-leg.js";
+import { cursorRestartSettings } from "../../src/cursor-profile.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "./agy-fake-acp.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -62,11 +64,16 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
   const deps = built.value;
   let current = deps.initialSnapshot;
   if (onCursorBilling !== undefined) {
-    const cursor = createCursorHandlerView({ startup: () => undefined, isClosing: () => false, close: async () => {} },
-      file.config.providers.cursor, { log: () => {} }, { ...cursorModelLookups, billing: (id) => {
+    const settings = file.config.providers.cursor;
+    const logger = { log: () => {} };
+    const leg = createCursorLeg({ settings: cursorRestartSettings(settings), pingIntervalMs: 1_000, clock: { now: () => 0, after: () => () => {} },
+      logger, host: () => err("host_start_failed"), onStart: () => {}, recordUsage: () => {} });
+    const cursor = createCursorView({ leg: () => leg, isClosing: () => false, close: leg.close, logger, catalog: {
+      ...cursorModelLookups, billing: (id) => {
         onCursorBilling();
         return cursorModelLookups.billing(id);
-      } });
+      },
+    } }, settings);
     current = { ...current, providers: { ...current.providers, cursor } };
   }
   const server = createProxyServer(deps, () => current);

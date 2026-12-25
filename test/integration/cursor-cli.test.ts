@@ -1,79 +1,56 @@
 import assert from "node:assert/strict";
-import { link, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { it, type TestContext } from "node:test";
-import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+import { after, it } from "node:test";
+import { textDelta } from "../fixtures/cursor-sdk-events.js";
+import { cleanUp } from "../helpers/clean-up.js";
+import { readExecLog, runCliChild } from "../helpers/cli-child.js";
+import {
+  checkPrivate, commandHomes, type CursorBlock, cursorRows, installedCommand, modelRows, MODELS_PREFIX, PRIVATE, ROUTE_ENV,
+} from "../helpers/cursor-command.js";
+import { installCursorServe } from "../helpers/cursor-fake-sdk.js";
+import { HOST_KEY, STORED_KEY } from "../helpers/cursor-host-child.js";
+import { messageOf, request, script, textBlock } from "../helpers/cursor-leg-fixture.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 
-const scenario = {
-  "--version": { stdout: "2026.11.29 Fixture build\n" },
-  status: { stdout: "Unparsed fixture status\n" },
-  models: { stdout: "Available models\n\ncomposer-2.5 - ​Fixture label\nclaude-opus-5-5-max - Fixture paid label\ncursor-grok-4.5-high - Fixture label\nclaude-opus-5-5-high - Fixture paid label\nunknown-model - Fixture label\n\nTip: Fixture tip\n" },
-};
+const install = installCursorServe();
+after(() => install.remove());
+const commandHome = commandHomes(install);
 
-const paidOnlyCatalog = "Available models\n\nclaude-opus-5-5-max - Fixture paid label\nclaude-opus-5-5-high - Fixture paid label\nunknown-model - Fixture label\n\nTip: Fixture tip\n";
-
-const setup = async (t: TestContext, catalog = scenario.models.stdout) => {
-  const folders = await cliChildFolders();
-  t.after(() => rm(folders.home, { recursive: true, force: true }));
-  const binaryPath = await writeFakeCursorAgent(folders.home, { ...scenario, models: { stdout: catalog } });
-  return { folders, binaryPath, state: join(folders.cacheHome, "subswitch") };
-};
-
-const options = (path: string, watch: string) => ({
-  env: { PATH: path, NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
-  recordFsUnder: watch,
-});
-
-const modelLine = (stdout: string): string => {
-  const rows = stdout.split("\n").filter((line) => /^\s+cursor:/.test(line));
-  assert.equal(rows.length, 1, "Show exactly one Cursor summary");
-  return rows.join("");
-};
-
-for (const command of ["doctor", "models"] as const) {
-  it(`${command} probes neither PATH nor Cursor folders before opt-in`, async (t) => {
-    const { folders, binaryPath } = await setup(t);
-    const candidate = join(folders.cacheHome, "agent");
-    await mkdir(folders.cacheHome);
-    await link(binaryPath, candidate);
-    const opts = options(folders.cacheHome, folders.cacheHome);
-    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { ollama: { enabled: false } } })));
-    const absent = await runCliChild(folders, [command], opts);
-    const calls = await readExecLog(folders);
-    assert.deepEqual(calls.filter((line) => line !== "execFile /usr/bin/security"), ["preload"]);
-
-    // The preload refuses the hard link as an executable. It still records discovery.
-    await writeFile(folders.execLog, "");
-    await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: {} } })));
-    await runCliChild(folders, [command], opts);
-    const optedIn = await readExecLog(folders);
-    assert.ok(optedIn.includes(`fs.lstatSync ${candidate}`), "Record PATH discovery with the block");
-    assert.ok(optedIn.includes(`fs/promises.mkdir ${join(folders.cacheHome, "subswitch", "cursor-cwd")}`));
-    assert.ok(optedIn.includes(`spawn ${candidate}`), "Record the refused start with the block");
-    if (command === "models") {
-      assert.match(modelLine(absent.stdout), /cursor:<model-id>.*auto \(no block\)$/);
+for (const [block, models] of [[undefined, "auto (no block)"], [{ enabled: false }, "turned off (enabled: false)"]] as const) {
+  it(`doctor and models look for no Cursor file and start no host with ${block === undefined ? "no block" : "a block that is off"}`, async (t) => {
+    const { signIn, folders, hosts, run } = await commandHome(t, block);
+    await signIn();
+    for (const args of [["doctor"], ["models"], ["models", "--json"]]) {
+      await writeFile(folders.execLog, "");
+      const result = await run(args, { CURSOR_API_KEY: HOST_KEY, PATH: folders.cacheHome });
+      const calls = (await readExecLog(folders)).filter((line) => !/^(?:preload|network connect|tls\.connect|execFile \/usr\/bin\/security|keychain .*)$/.test(line));
+      assert.deepEqual(calls, [], args.join(" "));
+      if (args[0] === "doctor") assert.match(cursorRows(result.stdout).join("\n"), /^ {2}cursor auth: +not turned on [^\n]*$/);
+      else if (args.length === 1) assert.deepEqual(modelRows(result.stdout), [MODELS_PREFIX + models]);
     }
+    assert.equal(hosts(), 0);
   });
 }
 
-it("serve waits for a valid Cursor turn before lookup and folder setup", async () => {
+it("serve waits for a valid Cursor turn before the folder setup and the host start", async () => {
   for (const active of [false, true]) {
+    const earlier = install.hosts().length;
     const relay = await startRelayChild({
-      config: { providers: active ? { cursor: {} } : {} },
-      env: (folders) => options(folders.cacheHome, folders.cacheHome).env,
+      install, config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: active ? { cursor: {} } : {} },
+      env: (folders) => ({ ...ROUTE_ENV, PATH: folders.cacheHome, CURSOR_API_KEY: HOST_KEY }),
       recordFsUnder: "xdg-cache",
       prepare: async (folders) => {
         await mkdir(folders.cacheHome);
-        await link(await writeFakeCursorAgent(folders.home), join(folders.cacheHome, "agent"));
+        await writeFile(join(folders.cacheHome, "agent"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
       },
     });
     try {
       await relay.waitFor("run `subswitch doctor`");
-      const send = (path: string, model: string) => fetch(`http://127.0.0.1:${relay.port}${path}`, {
+      const send = (path: string, model: string, body: object = request("Fixture")) => fetch(`http://127.0.0.1:${relay.port}${path}`, {
         method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(3000),
-        body: JSON.stringify({ model, max_tokens: 16, messages: [{ role: "user", content: "Fixture" }] }),
+        body: JSON.stringify({ ...body, model }),
       });
       const health = await fetch(`http://127.0.0.1:${relay.port}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
       assert.equal(health.status, 200);
@@ -86,19 +63,16 @@ it("serve waits for a valid Cursor turn before lookup and folder setup", async (
       assert.match(await paid.text(), /not in the Cursor base pool/);
 
       const discovery = `fs.lstatSync ${join(relay.folders.cacheHome, "agent")}`;
-      const workspace = `fs/promises.mkdir ${join(relay.folders.cacheHome, "subswitch", "cursor-cwd")}`;
+      const hostFolder = join(relay.folders.cacheHome, "subswitch", "cursor-sdk");
       const before = await readExecLog(relay.folders);
-      assert.ok(!before.includes(discovery));
-      assert.ok(!before.includes(workspace));
       assert.ok(before.every((line) => !line.includes("spawn ")));
+      assert.deepEqual([existsSync(hostFolder), install.hosts().length], [false, earlier]);
 
-      const firstTurn = await send("/v1/messages", "cursor:composer-2.5");
-      // The preload never starts the hard link. Only lookup and folder setup can succeed.
-      assert.equal(firstTurn.status, 503);
-      await firstTurn.text();
-      const after = await readExecLog(relay.folders);
-      assert.ok(after.includes(discovery));
-      assert.ok(after.includes(workspace));
+      const firstTurn = await send("/v1/messages", "cursor:composer-2.5", request(script(["update", textDelta("ready")])));
+      assert.deepEqual((await messageOf(firstTurn)).content, [textBlock("ready")]);
+      assert.deepEqual([existsSync(hostFolder), install.hosts().length], [true, earlier + 1]);
+      // The route never looks for a Cursor program.
+      assert.ok(!(await readExecLog(relay.folders)).includes(discovery));
       assert.doesNotMatch(relay.stderr + relay.stdout, /cursor[^\n]*https?:\/\//i);
     } finally {
       await relay.cleanup();
@@ -106,77 +80,136 @@ it("serve waits for a valid Cursor turn before lookup and folder setup", async (
   }
 });
 
-for (const args of [["doctor"], ["serve", "--detach"]]) {
-  it(`${args[0]} refuses a Cursor block in a project file before any Cursor lookup`, async (t) => {
-    const { folders, binaryPath, state } = await setup(t);
-    await writeFile(join(folders.home, "subswitch.config.json"), JSON.stringify({ providers: { cursor: { binaryPath } } }));
-    const opts = options(folders.home, state);
-    const result = await runCliChild(folders, args, { ...opts, env: { ...opts.env, SUBSWITCH_CONFIG: "" } });
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /providers\.cursor not allowed in project configuration/);
-    assert.deepEqual(await readExecLog(folders), ["preload"]);
+const pathNotice = "  The Cursor route does not use providers.cursor.binaryPath. You can remove this key.";
+const noticesIn = (output: string): readonly string[] => output.split("\n").filter((line) => /binaryPath/.test(line));
+
+it("doctor gives one fixed notice for binaryPath, also in a block that is off, and keeps its exit code (TP-3)", async (t) => {
+  const binaryPath = "/fixture/private/agent";
+  const { signIn, configure, run } = await commandHome(t);
+  await signIn();
+  const doctor = async (block: CursorBlock, ...flags: readonly string[]) => {
+    await configure(block);
+    return run(["doctor", ...flags]);
+  };
+  for (const enabled of [false, true]) {
+    const plain = await doctor({ enabled });
+    const withPath = await doctor({ enabled, binaryPath });
+    assert.deepEqual([plain, withPath].map(({ stdout }) => noticesIn(stdout)), [[], [pathNotice]]);
+    assert.equal(withPath.code, plain.code);
+    // The path changes no other row.
+    assert.deepEqual(cursorRows(withPath.stdout), cursorRows(plain.stdout));
+    assert.ok(!withPath.stdout.includes(binaryPath));
+  }
+  const json = await doctor({ enabled: false }, "--json");
+  const jsonWithPath = await doctor({ enabled: false, binaryPath }, "--json");
+  assert.equal(jsonWithPath.code, json.code);
+  assert.deepEqual(noticesIn(jsonWithPath.stdout + jsonWithPath.stderr), []);
+});
+
+for (const enabled of [true, false]) {
+  it(`serve gives one fixed warning at its start for binaryPath in a block with enabled ${enabled} (TP-3)`, async (t) => {
+    const relay = await startRelayChild({
+      config: { anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: { cursor: { enabled, binaryPath: "/fixture/private/agent" } } },
+      env: { ...ROUTE_ENV, PATH: "" }, offlineDarwin: true,
+    });
+    t.after(relay.cleanup);
+    await relay.waitFor("run `subswitch doctor`");
+    const lines = (relay.stderr + relay.stdout).split("\n").filter((line) => /binary_?path|\/fixture\/private/i.test(line));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0] ?? "", /level=warn event=cursor_binary_path_ignored path=providers\.cursor\.binaryPath$/);
   });
 }
 
-it("reads the fake catalog once per doctor or models invocation from the neutral folder", async (t) => {
-  const { folders, binaryPath, state } = await setup(t);
-  const linkPath = join(folders.home, "cursor-link");
-  await symlink(binaryPath, linkPath);
-  const opts = options(folders.home, state);
-  const configure = async (cursor: { readonly allowPaidModels?: boolean }) => writeFile(folders.configFile,
-    JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath: linkPath, ...cursor } } })));
+for (const args of [["doctor"], ["serve", "--detach"]]) {
+  it(`${args[0]} refuses a Cursor block in a project file before any Cursor lookup`, async (t) => {
+    const { folders, hosts, run } = await commandHome(t);
+    await writeFile(join(folders.home, "subswitch.config.json"), JSON.stringify({ providers: { cursor: {} } }));
+    const result = await run(args, { SUBSWITCH_CONFIG: "", CURSOR_API_KEY: HOST_KEY });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /providers\.cursor not allowed in project configuration/);
+    assert.deepEqual(await readExecLog(folders), ["preload"]);
+    assert.equal(hosts(), 0);
+  });
+}
 
+const SDK_ROW = "  cursor SDK:         1.6.1";
+const paidRow = (state: string) => `  cursor paid models: ${state} — providers.cursor.allowPaidModels`;
+
+it("doctor shows the SDK, the source and the end of the sign-in from one host, and starts no program", async (t) => {
+  install.configure({});
+  const { folders, cursor, signIn, configure, hosts, run, checkGone } = await commandHome(t, { enabled: false });
+  const base = await run(["doctor"]);
   await configure({});
-  const doctor = await runCliChild(folders, ["doctor"], opts);
-  assert.ok(doctor.stdout.includes(binaryPath));
-  assert.ok(!doctor.stdout.includes(linkPath));
-  assert.match(doctor.stdout, /cursor sign-in: +WARN .*unknown/);
-  const base = await runCliChild(folders, ["models"], opts);
-  assert.equal(base.code, 0);
-  assert.match(modelLine(base.stdout), /cursor:<model-id>.*base pool only.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high$/);
-  assert.doesNotMatch(base.stdout, /paid:|cursor:claude-opus-5-5-max|cursor:claude-opus-5-5-high|unknown-model|Fixture/);
+  await signIn({ apiKeyExpiresAtMs: Date.UTC(2099, 0, 2, 3, 4, 5) });
+  await writeFile(folders.execLog, "");
+  const started = performance.now();
+  const stored = await run(["doctor"]);
+  assert.ok(performance.now() - started < 5_000, "The command must not wait for a timer");
+  assert.deepEqual(cursorRows(stored.stdout), [SDK_ROW, "  cursor sign-in:     stored sign-in (expires 2099-01-02T03:04:05.000Z)", paidRow("disabled")]);
+  assert.equal(stored.code, base.code);
+  assert.deepEqual((await readExecLog(folders)).filter((line) => line.includes("spawn ")), [`allowed spawn ${process.execPath}`]);
   await configure({ allowPaidModels: true });
-  const paid = await runCliChild(folders, ["models"], opts);
-  assert.equal(paid.code, 0);
-  assert.match(modelLine(paid.stdout),
-    /paid models allowed.*base pool: cursor:composer-2\.5, cursor:cursor-grok-4\.5-high; paid: cursor:claude-opus-5-5-max, cursor:claude-opus-5-5-high.*can incur charges/);
-  assert.doesNotMatch(base.stdout + paid.stdout, /providers\.cursor\.allowPaidModels/);
-  assert.doesNotMatch(doctor.stdout + doctor.stderr + paid.stdout, /Fixture|Unparsed/);
-
-  const trace = await readFile(join(folders.home, "trace.jsonl"), "utf8");
-  assert.deepEqual([...trace.matchAll(/"kind":"([^"]+)"/g)].map(([, kind]) => kind), ["--version", "status", "models", "models", "models"]);
-  assert.deepEqual([...trace.matchAll(/"cwd":"([^"]+)"/g)].map(([, cwd]) => cwd),
-    Array<string>(5).fill(join(state, "cursor-cwd")));
+  const key = await run(["doctor"], { CURSOR_API_KEY: HOST_KEY });
+  assert.deepEqual(cursorRows(key.stdout), [SDK_ROW, "  cursor sign-in:     CURSOR_API_KEY (from this shell; Cursor did not check it)", paidRow("enabled")]);
+  assert.equal(key.code, base.code);
+  assert.equal(hosts(), 2);
+  checkGone();
+  // The doctor asks for no model list, so it sends nothing to Cursor.
+  assert.ok(!cursor.calls().some((kind) => ["models", "login", "create"].includes(kind)));
+  checkPrivate(folders, [STORED_KEY, HOST_KEY], stored.stdout, stored.stderr, key.stdout, key.stderr);
 });
 
-it("lists only the paid group when the catalog has only paid models and the user opts in", async (t) => {
-  const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
-  const cursor = { binaryPath, allowPaidModels: true };
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
-  const result = await runCliChild(folders, ["models"], options(folders.home, state));
-  assert.equal(result.code, 0);
-  assert.match(modelLine(result.stdout),
-    /paid models allowed; paid: cursor:claude-opus-5-5-max, cursor:claude-opus-5-5-high \(can incur charges\)$/);
-  assert.doesNotMatch(result.stdout, /base pool:/);
+it("doctor fails with one fixed row that says what to do for each sign-in fault", async (t) => {
+  install.configure({ errorText: PRIVATE.error });
+  const { folders, cursor, signIn, hosts, run, checkGone } = await commandHome(t, {});
+  const signedOut = await run(["doctor"]);
+  const outRow = "  cursor sign-in:     FAIL (Subswitch has no valid Cursor sign-in. Run `subswitch login cursor`, or set CURSOR_API_KEY.)";
+  assert.deepEqual(cursorRows(signedOut.stdout), [SDK_ROW, outRow, paidRow("disabled")]);
+  assert.equal(signedOut.code, 1);
+  // A signed-out state needs no host.
+  assert.equal(hosts(), 0);
+  for (const [prepare, env, text] of [
+    [() => signIn({ apiKeyExpiresAtMs: 1 }), {}, /Run `subswitch login cursor`/],
+    [() => signIn({ version: 2 }), {}, /could not read the stored Cursor sign-in/],
+    [() => signIn({}, 0o644), {}, /sign-in is not private/],
+    [() => signIn(), { CURSOR_API_KEY: "marker key" }, /CURSOR_API_KEY/],
+  ] as const) {
+    await prepare();
+    const result = await run(["doctor"], env);
+    assert.equal(result.code, 1);
+    const [sdk, row = "", paid] = cursorRows(result.stdout);
+    assert.deepEqual([sdk, paid], [SDK_ROW, paidRow("disabled")]);
+    assert.match(row, /^ {2}cursor sign-in: +FAIL \(/);
+    assert.match(row, text);
+    assert.match(row, /subswitch login cursor/);
+    checkGone();
+    checkPrivate(folders, [STORED_KEY, "marker key"], result.stdout, result.stderr);
+  }
+  assert.ok(!cursor.calls().includes("login"));
 });
 
-it("lists no eligible models when the catalog has only paid models and the policy refuses them", async (t) => {
-  const { folders, binaryPath, state } = await setup(t, paidOnlyCatalog);
-  const cursor = { binaryPath, allowPaidModels: false };
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor } })));
-  const result = await runCliChild(folders, ["models"], options(folders.home, state));
-  assert.equal(result.code, 0);
-  assert.match(modelLine(result.stdout), /base pool only; no eligible models listed$/);
-  assert.doesNotMatch(result.stdout, /claude-opus-5-5-max|claude-opus-5-5-high/);
-});
+it("doctor names an absent or incompatible SDK, an unsafe folder and a host that does not start", async (t) => {
+  const missing = "The Cursor SDK is missing. To add it, reinstall Subswitch with optional dependencies.";
+  const bare = installCursorServe();
+  cleanUp(t, () => bare.remove());
+  await rm(join(bare.roots[0] ?? "", "@cursor"), { recursive: true });
+  const { folders, cursor, signIn, run, checkGone } = await commandHome(t, {});
+  await signIn();
+  const absent = await runCliChild(folders, ["doctor"], installedCommand(bare));
+  assert.deepEqual([absent.code, cursorRows(absent.stdout)], [1, [`  cursor SDK:         FAIL (${missing})`]]);
+  const absentModels = await runCliChild(folders, ["models"], installedCommand(bare));
+  assert.deepEqual([absentModels.code, modelRows(absentModels.stdout)], [0, [`${MODELS_PREFIX}base pool only; model list unknown: ${missing}`]]);
+  assert.equal(bare.hosts().length, 0);
 
-it("fails doctor before a spawn when the Cursor neutral folder is not private", async (t) => {
-  const { folders, binaryPath, state } = await setup(t);
-  await mkdir(state, { recursive: true, mode: 0o700 });
-  await symlink(folders.home, join(state, "cursor-cwd"));
-  await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { cursor: { binaryPath } } })));
-  const doctor = await runCliChild(folders, ["doctor"], options(folders.home, state));
-  assert.equal(doctor.code, 1);
-  assert.match(doctor.stdout, /cursor\.binary: +FAIL .*Subswitch could not use a private Cursor state folder\./);
-  assert.ok((await readExecLog(folders)).every((line) => !line.includes("spawn ")));
+  install.configure({ failImport: true, errorText: PRIVATE.error });
+  const incompatible = await run(["doctor"]);
+  assert.equal(incompatible.code, 1);
+  assert.match(cursorRows(incompatible.stdout).join("\n"), /^ {2}cursor SDK: +FAIL \(The Cursor SDK is not compatible\./m);
+  checkGone();
+  checkPrivate(folders, [STORED_KEY], incompatible.stdout, incompatible.stderr);
+
+  await chmod(cursor.root, 0o755);
+  const unsafe = await run(["doctor"]);
+  assert.equal(unsafe.code, 1);
+  assert.match(cursorRows(unsafe.stdout).join("\n"), /^ {2}cursor host: +FAIL \(Subswitch could not use a private Cursor state folder\./m);
 });

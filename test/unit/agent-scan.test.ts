@@ -158,15 +158,24 @@ describe("checkAgentModels", () => {
     ]);
   });
 
-  it("reports a paid Cursor pin as info only when the effective paid flag is true (TP-100)", () => {
-    const model = "cursor:claude-opus-5-5-high";
-    const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
-    const providers = new Set(["cursor"]);
-    assert.deepEqual(checkAgentModels(files, table, providers, true), [
-      { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info", billing: "paid-only" },
-    ]);
-    assert.deepEqual(checkAgentModels(files, table, providers, false), []);
-  });
+  for (const prefix of ["cursor:", "grok-build:"]) {
+    it(`reports a paid ${prefix} pin as info only when the effective paid flag is true (TP-100)`, () => {
+      const model = `${prefix}claude-opus-5-5-high`;
+      const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
+      const providers = new Set(["cursor"]);
+      assert.deepEqual(checkAgentModels(files, table, providers, true), [
+        { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info", billing: "paid-only" },
+      ]);
+      assert.deepEqual(checkAgentModels(files, table, providers, false), []);
+    });
+
+    it(`fails a malformed ${prefix} pin`, () => {
+      const files = [{ path: "/agent.md", text: `---\nmodel: ${prefix}-bad\n---\n` }];
+      assert.deepEqual(checkAgentModels(files, table, new Set(["cursor"]), false), [
+        { file: "/agent.md", model: `${prefix}-bad`, kind: "unresolvable", severity: "fail" },
+      ]);
+    });
+  }
 
   it("accepts a valid Together pin and fails a malformed Together pin", () => {
     const files = [
@@ -192,6 +201,7 @@ describe("checkAgentModels", () => {
     const kimiPin = { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" };
     const files = [
       { path: "/cursor.md", text: "---\nmodel: cursor:composer\n---\n" },
+      { path: "/grok-build.md", text: "---\nmodel: grok-build:composer\n---\n" },
       kimiPin,
       { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
     ];
@@ -202,6 +212,7 @@ describe("checkAgentModels", () => {
     assert.deepEqual({ auto, configured }, {
       auto: [
         { file: "/cursor.md", model: "cursor:composer", kind: "provider_auto", severity: "info", provider: "cursor" },
+        { file: "/grok-build.md", model: "grok-build:composer", kind: "provider_auto", severity: "info", provider: "cursor" },
         { file: "/kimi.md", model: "k3.1-pro", kind: "provider_auto", severity: "info", provider: "kimi" },
         { file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",
           severity: "fail", canonical: "fixture/unlisted" },

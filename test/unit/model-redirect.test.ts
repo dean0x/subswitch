@@ -190,6 +190,13 @@ describe("per-rule redirect resolution", () => {
     { code: "provider_inactive", rule: { target: "kimi:kimi-for-coding" }, message: "target provider is inactive" },
     { code: "fallback_unsupported", rule: primary("cursor:composer-2.5"), message: "target does not support fallback", fallbackIndex: 0 },
     { code: "redirect_unsupported", rule: { target: "cursor:composer-2.5" }, message: "target provider does not accept redirects" },
+    { code: "fallback_unsupported", rule: primary("grok-build:composer-2.5"), message: "target does not support fallback", fallbackIndex: 0 },
+    { code: "redirect_unsupported", rule: { target: "grok-build:composer-2.5" }, message: "target provider does not accept redirects" },
+    { code: "target_unresolved", rule: { target: "cursor:-bad" }, message: "target does not resolve to a model" },
+    { code: "target_unresolved", rule: { target: "grok-build:-bad" }, message: "target does not resolve to a model" },
+    { code: "target_unqualified", rule: { target: "cursor:" }, message: "target must be qualified as provider:model" },
+    { code: "target_unqualified", rule: { target: "grok-build:" }, message: "target must be qualified as provider:model" },
+    { code: "target_unqualified", rule: { target: "grok-buildx:composer" }, message: "target must be qualified as provider:model" },
     { code: "fallback_unsupported", rule: primary("cursor:gpt-6.3-astra"), message: "target does not support fallback", fallbackIndex: 0 },
     { code: "redirect_unsupported", rule: { target: "cursor:gpt-6.3-astra" }, message: "target provider does not accept redirects" },
     { code: "metered_opt_in_required", rule: primary("codex:sol", "together:fixture/model"), message: "target requires metered:true", fallbackIndex: 1 },
@@ -197,7 +204,7 @@ describe("per-rule redirect resolution", () => {
   ];
 
   for (const { code, rule: input, message, fallbackIndex, registry } of cases) {
-    it(`reports ${code} without a change to the load error text`, () => {
+    it(`reports ${code} for ${JSON.stringify(input)} without a change to the load error text`, () => {
       const config = parsedConfig(load({ [source]: input }, { providers: { cursor: {} } }));
       const rule = config.modelRedirects[source];
       assert.ok(rule);
@@ -260,7 +267,7 @@ describe("buildRedirectTable", () => {
     });
   }
 
-  for (const target of ["gpt-6.2-sol", source, "anthropic:claude-other", "cursor:model", "codex:no-such-model", "codex:", "together:/model"]) {
+  for (const target of ["gpt-6.2-sol", source, "anthropic:claude-other", "cursor:model", "grok-build:model", "codex:no-such-model", "codex:", "together:/model"]) {
     it(`refuses ${target} and names the rule without the target`, () => {
       const name = "claude-test-redirect";
       const result = build(parsedConfig(load({ [name]: { target } }, explicitRoute)));
@@ -271,12 +278,16 @@ describe("buildRedirectTable", () => {
     });
   }
 
-  it("refuses a Cursor target even when the Cursor provider is active", () => {
-    const config = parsedConfig(load({ [source]: { target: "cursor:composer-2.5" } }));
-    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
-    assert.ok(!result.ok);
-    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
-  });
+  for (const target of ["cursor:composer-2.5", "grok-build:composer-2.5"]) {
+    it(`refuses ${target} even when the Cursor provider is active`, () => {
+      const config = parsedConfig(load({ [source]: { target } }));
+      const inactive = build(config);
+      assert.deepEqual(inactive, { ok: false, error: ["modelRedirects.claude-opus-5-5: target provider is inactive"] });
+      const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
+      assert.ok(!result.ok);
+      assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
+    });
+  }
 
   it("classifies an ACP CLI credential as unmetered", () => {
     assert.equal(isMeteredCredential({ kind: "acp-cli", active: true, displayName: "Fixture CLI" }), false);

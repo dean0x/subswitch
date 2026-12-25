@@ -5,14 +5,15 @@ import { devinDataHome } from "./devin-runner.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
+import type { cursorKeyEnvPresence, probeCursorStoredSignIn } from "./cursor-auth.js";
 import { credentialKeyProvider, directProviderState, providerConfigFor, kimiCredentialFor, MAX_CONFIG_BYTES,
   type LoadConfigResult, type OllamaProviderConfig } from "./config.js";
 import { formatOllamaAddress, parseOllamaAddress } from "./ollama-address.js";
 import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollama-http.js";
+import type { CursorSdkFault } from "./cursor-sdk-loader.js";
 import { connectRefused, detectOllamaInstall } from "./ollama-install.js";
 import { ollamaSnapshotLocation, readOllamaSnapshot, type OllamaSnapshot } from "./ollama-snapshot.js";
 import type { ProveOllamaOwner } from "./ollama-owner.js";
-import type { KeychainItem, KeychainReadError } from "./keychain-read.js";
 import type { KimiErrorCode } from "./kimi-errors.js";
 import type { KeyProviderId } from "./api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId } from "./models.js";
@@ -23,7 +24,6 @@ const PROBE_MS = 1_000;
 const TOTAL_MS = 3_000;
 const MAX_PROVIDERS = 16;
 const MAX_OUTPUT_BYTES = 16 * 1024;
-const CURSOR_ITEM = { service: "cursor-access-token", account: "cursor-user" } as const;
 
 type Presence = "present" | "absent" | "unknown";
 type State = "signed_in" | "signed_out" | "expired" | "unknown" | "not_checked" | "removed";
@@ -31,6 +31,11 @@ interface SignIn {
   readonly state: State;
   readonly expiresAt: string | null;
   readonly renewable: boolean;
+}
+
+/** Only the Cursor row has this field. The other providers need no optional package. */
+interface CursorCheck extends SignIn {
+  readonly sdk: "present" | "absent" | "incompatible" | "unknown";
 }
 
 type ReportError = "provider_limit" | "output_limit" | "invalid_clock";
@@ -46,7 +51,8 @@ export interface DoctorJsonDeps {
   readonly ollama?: OllamaDoctorDeps;
   readonly now: () => number;
   readonly platform: NodeJS.Platform;
-  readonly home: string | undefined;
+  readonly home?: string | undefined;
+  readonly lstat?: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
   readonly env?: Readonly<NodeJS.ProcessEnv>;
   readonly apiKeys: { readonly [K in KeyProviderId]: {
     readonly env: () => Presence;
@@ -56,14 +62,13 @@ export interface DoctorJsonDeps {
   readonly readBoundedFile: (path: string, cap: number, signal: AbortSignal) => Promise<Result<Buffer | undefined, BoundedFileReadError>>;
   /** Read the validated store record only. Stop the read on abort. */
   readonly readKimi: (path: string, signal: AbortSignal) => Promise<Result<{ readonly expires_at: number }, KimiErrorCode>>;
-  /**
-   * Query only attributes at the fixed login Keychain path. Omit `-w` and `-g`.
-   * Apply a deadline and use `SIGKILL` on timeout or abort.
-   * One test with a locked Keychain showed no dialog. This result is not a platform guarantee.
-   */
-  readonly probeKeychain: (item: KeychainItem, signal: AbortSignal) => Promise<Result<{ readonly modifiedAtMs: number }, KeychainReadError>>;
-  /** Check the directory entry once. Do not open or follow the file. */
-  readonly lstat: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
+  /** Local checks only. They load no SDK, start no host and read no sign-in. */
+  readonly cursor: {
+    readonly locateSdk: () => Result<unknown, CursorSdkFault>;
+    readonly key: () => ReturnType<typeof cursorKeyEnvPresence>;
+    /** Check the directory entry of the stored sign-in once. Do not open or follow the file. */
+    readonly stored: () => ReturnType<typeof probeCursorStoredSignIn>;
+  };
 }
 
 type OllamaRow = { readonly name: string; readonly verdict: OllamaSnapshot["rows"][number]["verdict"]
@@ -146,17 +151,28 @@ const observe = async <T>(run: () => Promise<T>, signal: AbortSignal): Promise<T
   }
 };
 
-const keychainPresence = async (deps: DoctorJsonDeps, item: KeychainItem, signal: AbortSignal): Promise<Presence> => {
-  if (deps.platform !== "darwin") return "unknown";
-  const result = await observe(() => deps.probeKeychain(item, signal), signal);
-  if (result?.ok) return "present";
-  return result?.error === "missing" ? "absent" : "unknown";
+const SDK_FAULTS = { sdk_missing: "absent", sdk_incompatible: "incompatible" } as const satisfies Readonly<Record<CursorSdkFault, CursorCheck["sdk"]>>;
+
+const cursorSdk = ({ locateSdk }: DoctorJsonDeps["cursor"]): CursorCheck["sdk"] => {
+  const found = locateSdk();
+  return found.ok ? "present" : SDK_FAULTS[found.error];
+};
+
+/** The key goes first, as in the relay. The relay refuses a malformed key and does not use the stored sign-in. */
+const cursorPresence = ({ key, stored }: DoctorJsonDeps["cursor"]): Presence => {
+  const env = key();
+  if (env === "malformed") return "unknown";
+  if (env === "present") return env;
+  const file = stored();
+  return file.ok ? file.value : "unknown";
 };
 
 const filePresence = async (path: string, deps: DoctorJsonDeps, signal: AbortSignal): Promise<Presence> => {
+  const { lstat } = deps;
+  if (lstat === undefined) return "unknown";
   const presence = await observe(async () => {
     try {
-      const entry = await deps.lstat(path, signal);
+      const entry = await lstat(path, signal);
       return entry.isFile() ? "present" : "unknown";
     } catch (cause) {
       return cause instanceof Error && "code" in cause && cause.code === "ENOENT" ? "absent" : "unknown";
@@ -165,7 +181,7 @@ const filePresence = async (path: string, deps: DoctorJsonDeps, signal: AbortSig
   return presence ?? "unknown";
 };
 
-type Probe = (config: LoadConfigResult["config"], deps: DoctorJsonDeps, enabled: boolean, budget: OllamaHttpBudget) => Promise<SignIn>;
+type Probe = (config: LoadConfigResult["config"], deps: DoctorJsonDeps, enabled: boolean, budget: OllamaHttpBudget) => Promise<SignIn | CursorCheck>;
 
 const apiKeyProbe = (id: KeyProviderId, envWhenOff: boolean): Probe => async (config, deps, enabled, { signal }) => {
   const row = credentialKeyProvider(id, providerConfigFor(config, id));
@@ -211,13 +227,10 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     const presence = await filePresence(join(devinDataHome(deps.env ?? {}, deps.home), "devin", "credentials.toml"), deps, signal);
     return signIn(presenceState[presence]);
   },
-  cursor: async (_config, deps, _enabled, { signal }) => {
-    const { home } = deps;
-    const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal),
-      home === undefined || !isAbsolute(home) ? "unknown" : filePresence(join(home, ".cursor", "auth.json"), deps, signal)]);
-    if (keychain === "present" || file === "present") return signIn("signed_in");
-    if (keychain === "absent" && file === "absent") return signIn("signed_out");
-    return signIn("unknown");
+  cursor: async (_config, { cursor }, _enabled, { signal }) => {
+    const state = await observe(async () => cursorPresence(cursor), signal);
+    const sdk = await observe(async () => cursorSdk(cursor), signal);
+    return { ...signIn(presenceState[state ?? "unknown"]), sdk: sdk ?? "unknown" };
   },
   ollama: async (config, deps, enabled, budget) => signIn((await inspectOllama(config.providers.ollama, deps.ollama, enabled, budget)).state),
 };

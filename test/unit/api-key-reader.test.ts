@@ -4,12 +4,12 @@ import { execFile } from "node:child_process";
 import { it } from "node:test";
 import { promisify } from "node:util";
 import {
-  apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec,
+  apiKeyEnvPresence, createApiKeyReader, parseApiKeyFormat, type ApiKeyReaderDeps, type ApiKeySpec,
 } from "../../src/api-key-reader.js";
 import { KEY_PROVIDER_IDS, NO_KEY, PROVIDER_KEY_SPECS, keyProviderFor } from "../../src/api-key-specs.js";
 import { loadConfig } from "../../src/config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
-import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
+import { childEnvWithoutProviderKeys } from "../../src/run-action.js";
 import * as server from "../../src/server.js";
 
 const spec = {
@@ -19,6 +19,15 @@ const fixture = "x".repeat(16);
 const deps: ApiKeyReaderDeps = {
   env: {}, platform: "darwin", exec: async () => ({ stdout: fixture }), setTimer: () => () => {},
 };
+
+it("normalizes one final newline and refuses all other non-printable key bytes", () => {
+  assert.ok(parseApiKeyFormat(`${fixture}\n`).ok);
+  const parsed = parseApiKeyFormat("!".repeat(512));
+  assert.ok(parsed.ok && parsed.value.length === 512);
+  assert.deepEqual(parseApiKeyFormat(`${fixture}\n\n`), { ok: false, error: "malformed" });
+  assert.deepEqual(parseApiKeyFormat(` ${fixture}`), { ok: false, error: "malformed" });
+  assert.deepEqual(parseApiKeyFormat("!".repeat(513)), { ok: false, error: "malformed" });
+});
 
 it("lists a key spec or an explicit no-key row for every provider", () => {
   assert.deepEqual(Object.keys(PROVIDER_KEY_SPECS).sort(), [...PROVIDER_IDS].sort());
@@ -84,7 +93,7 @@ it("leaves unrelated vars in the child env and drops varied case forms of every 
       variants.add(lower.slice(0, index) + letter + lower.slice(index + 1));
     }
     for (const name of variants) {
-      assert.deepEqual(childEnvWithoutTogetherKey({ ...parent, [name]: fixture }), parent, name);
+      assert.deepEqual(childEnvWithoutProviderKeys({ ...parent, [name]: fixture }), parent, name);
     }
   }
 });

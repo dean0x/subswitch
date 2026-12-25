@@ -1,209 +1,141 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import fs, { readFile, readdir } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
-import { createServer, type Socket } from "node:net";
-import { basename, join } from "node:path";
-import { it, mock, type TestContext } from "node:test";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { after, before, beforeEach, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { z } from "zod";
+import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
 import { cursorUsageRecordSchema } from "../../src/cursor-usage.js";
-import { assistant, init, result } from "../fixtures/cursor-events.js";
-import { writeFakeCursorAgent, type FakeCursorScenario } from "../helpers/cursor-fake-agent.js";
+import { SDK_CALL, textDelta, toolEvent } from "../fixtures/cursor-sdk-events.js";
+import { cleanUp } from "../helpers/clean-up.js";
+import { installCursorServe, type FakeSdkServeInstall } from "../helpers/cursor-fake-sdk.js";
+import { HOST_KEY } from "../helpers/cursor-host-child.js";
+import { errorBody, follow, messageOf, request, script, until } from "../helpers/cursor-leg-fixture.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 
-const TEST_FAKE = "SUBSWITCH_TEST_CURSOR_FAKE";
-const text = "fixture stream";
-const events = [init, assistant(text)];
-const run = { events, hold: true, workspaceSession: true };
-const user = (content: string) => ({ role: "user", content });
-const model = "cursor:composer-2.5";
-const boundMs = 3000;
-const traceRow = z.object({ kind: z.string(), pid: z.int().positive().optional(), cwd: z.string(), argv: z.array(z.string()).optional() });
+// The real `serve` program with the product route, the real host process and the fake SDK.
+let install: FakeSdkServeInstall;
+before(() => { install = installCursorServe(); });
+beforeEach(() => install.configure({}));
+after(() => install.remove());
 
-const preload = (home: string): void => {
-  // The source child has no built MCP entry. Only the fake agent uses this fixture path.
-  const entry = fileURLToPath(new URL("../../src/cursor-mcp.js", import.meta.url));
-  const { lstat, open } = fs;
-  mock.method(fs, "lstat", (path: Parameters<typeof lstat>[0], options?: Parameters<typeof lstat>[1]) =>
-    lstat(path === entry ? join(home, "fake-cursor-agent") : path, options));
-  fs.open = async (...args) => {
-    if (typeof args[0] === "string" && basename(args[0]) === "cursor-usage.jsonl") await delay(150);
-    return open(...args);
+const BOUND_MS = 3_000;
+const SHUTTING_DOWN = CURSOR_SESSION_ERRORS.relay_shutting_down.text;
+
+/** A slow open of the usage file. A relay that does not wait for the writer loses its lines. */
+const SLOW_USAGE = `data:text/javascript,${encodeURIComponent(`
+  import fs from "node:fs/promises";
+  import { syncBuiltinESMExports } from "node:module";
+  const { open } = fs;
+  fs.open = async (path, ...args) => {
+    if (String(path).endsWith("cursor-usage.jsonl")) await new Promise((resolve) => { setTimeout(resolve, 150); });
+    return open(path, ...args);
   };
   syncBuiltinESMExports();
+`)}`;
+
+const isAlive = (pid: number): boolean => {
+  try { return process.kill(pid, 0); } catch { return false; }
 };
 
-const start = async (t: TestContext, scenario: FakeCursorScenario) => {
-  const cursor = { binaryPath: "", requestTimeoutMs: 12_000, streamIdleTimeoutMs: 12_000 };
+const start = async (t: TestContext) => {
+  const earlier = install.hosts().length;
   const relay = await startRelayChild({
-    config: { logLevel: "info", anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: { cursor } },
-    env: { [TEST_FAKE]: "1", NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
-    extraImport: import.meta.url, recordFsUnder: "xdg-cache/subswitch/cursor",
-    prepare: async ({ home }) => { cursor.binaryPath = await writeFakeCursorAgent(home, scenario); },
+    install, extraImport: SLOW_USAGE,
+    config: { logLevel: "info", anthropic: { baseUrl: "http://127.0.0.1:9" }, providers: { cursor: {} } },
+    env: { CURSOR_API_KEY: HOST_KEY, NO_COLOR: "1", SUBSWITCH_LIMIT_RECORDING: "0" },
   });
-  t.after(relay.cleanup);
+  cleanUp(t, relay.cleanup);
   await relay.waitFor("run `subswitch doctor`");
-  const port = String(relay.port);
   const state = join(relay.folders.cacheHome, "subswitch");
-  const workspace = join(state, "cursor", port);
-  const trace = async () => {
-    const body = await readFile(join(relay.folders.home, "trace.jsonl"), "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return "";
-      throw error;
-    });
-    return body.trim().split("\n").filter(Boolean).map((line) => traceRow.parse(JSON.parse(line)));
+  const folder = join(state, "cursor-sdk", String(relay.port));
+  const url = `http://127.0.0.1:${relay.port}`;
+  const hosts = () => install.hosts().slice(earlier);
+  return {
+    hosts, url,
+    post: (body: unknown) => fetch(`${url}/v1/messages`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(11_000),
+    }),
+    /** Wait until the fake SDK has this record. */
+    waitForRecord: async (kind: string) => {
+      const file = join(folder, "cwd/sdk-record.jsonl");
+      let seen = "";
+      const read = () => void readFile(file, "utf8").then((text) => { seen = text; }, () => {});
+      await until(`the SDK record ${kind}`, () => { read(); return seen.includes(`"kind":"${kind}"`); });
+    },
+    /** Stop the relay. Nothing of its one host can stay. */
+    stop: async (boundMs = BOUND_MS) => {
+      assert.equal(hosts().length, 1);
+      assert.ok(hosts().every(isAlive));
+      assert.ok(relay.child.kill("SIGTERM"));
+      const exit = await Promise.race([relay.exited, delay(boundMs, "still active", { ref: false })]);
+      assert.deepEqual(exit, [0, null], "The relay must exit cleanly in its limit");
+      assert.equal(hosts().length, 1);
+      assert.equal(hosts().some(isAlive), false);
+      assert.deepEqual(await readdir(join(folder, "store")), []);
+      assert.doesNotMatch(relay.stderr, /Network call refused/);
+    },
+    usage: async () => {
+      const text = await readFile(join(state, "cursor-usage", String(relay.port), "cursor-usage.jsonl"), "utf8");
+      return text.trim().split("\n").map((line) => cursorUsageRecordSchema.parse(JSON.parse(line)));
+    },
   };
-  const post = (prompt: string, stream = true, history: readonly unknown[] = []) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model, stream, max_tokens: 128, messages: [...history, user(prompt)] }),
-    signal: AbortSignal.timeout(11_000),
-  });
-  const stop = async () => {
-    assert.ok(relay.child.kill("SIGTERM"));
-    const exit = await Promise.race([relay.exited, delay(boundMs, "still active", { ref: false })]);
-    assert.deepEqual(exit, [0, null], "The relay must exit cleanly within the provider bound");
-  };
-  const empty = async () => {
-    assert.deepEqual(await readdir(workspace), []);
-    assert.deepEqual(await readdir(join(state, "cursor-config", port)), ["cli"]);
-  };
-  const usage = async () => {
-    const body = await readFile(join(state, "cursor-usage", port, "cursor-usage.jsonl"), "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return "";
-      throw error;
-    });
-    return body.trim().split("\n").filter(Boolean).map((line) => cursorUsageRecordSchema.parse(JSON.parse(line)));
-  };
-  const execLog = relay.folders.execLog;
-  const fsCalls = async () => (await readFile(execLog, "utf8")).split("\n");
-  return { port: relay.port, post, stop, empty, workspace, trace, usage, fsCalls };
-};
-type Relay = Awaited<ReturnType<typeof start>>;
-
-const waitForStart = async (relay: Relay, kind: string): Promise<void> => {
-  for (let i = 0; i < 150; i++) {
-    if ((await relay.trace()).some((row) => row.kind === kind)) return;
-    await delay(20);
-  }
-  assert.fail(`The fake ${kind} did not start`);
 };
 
-const assertStopped = (trace: Awaited<ReturnType<Relay["trace"]>>, starts: Awaited<ReturnType<Relay["trace"]>>): void => {
-  const terminated = trace.filter((row) => row.kind === "term").map((row) => row.cwd).sort();
-  assert.deepEqual(terminated, starts.map((row) => row.cwd).sort());
-  for (const { pid } of starts) {
-    assert.ok(pid !== undefined && pid > 1);
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-  }
-};
+const LIVE = [["update", textDelta("fixture stream")], ["hang"]] as const;
 
-const assertOneStopped = async (relay: Relay, kind: string): Promise<void> => {
-  const trace = await relay.trace();
-  const starts = trace.filter((row) => row.kind === kind);
-  assert.equal(starts.length, 1);
-  assertStopped(trace, starts);
-};
+test("stops a second turn and a new chat while both streams are open", { timeout: 14_000 }, async (t) => {
+  const relay = await start(t);
+  const first = request(script(["update", textDelta("seed")]));
+  const seed = await messageOf(await relay.post(first));
+  const streams = await Promise.all([follow(first, seed, script(...LIVE)), request(script(...LIVE))]
+    .map((body) => relay.post({ ...body, stream: true })));
+  assert.deepEqual(streams.map((reply) => reply.status), [200, 200]);
+  await relay.stop();
+  for (const reply of streams) assert.ok((await reply.text()).includes(JSON.stringify(errorBody("api_error", SHUTTING_DOWN))));
+  assert.deepEqual((await relay.usage()).map(({ model, source, outcome, inputTokens, outputTokens }) => [model, source, outcome, inputTokens, outputTokens]), [
+    ["composer-2.5", "result", "end_turn", 55, 10],
+    ["composer-2.5", "result", "stopped", 55, 10],
+    ["composer-2.5", "result", "stopped", 55, 10],
+  ]);
+});
 
-const assertRefused = async (reply: Response): Promise<void> => {
-  assert.equal(reply.status, 503);
-  assert.equal(reply.headers.get("x-should-retry"), "false");
-  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "The relay is shutting down." } });
-};
+test("stops a run with a held call, and writes its usage before the exit", { timeout: 14_000 }, async (t) => {
+  const relay = await start(t);
+  const held = await messageOf(await relay.post(request(script(["update", toolEvent("alpha")], ["call", "alpha", {}, { toolCallId: SDK_CALL }], ["results"]))));
+  assert.equal(held.stop_reason, "tool_use");
+  await relay.stop();
+  assert.deepEqual((await relay.usage()).map(({ source, outcome }) => [source, outcome]), [["result", "stopped"]]);
+});
 
-if (process.env[TEST_FAKE] === "1") {
-  preload(process.env["HOME"] ?? assert.fail("The relay child needs its fixture home"));
-} else {
-  it("stops a resume and a second group while both streams are open", { timeout: 14_000 }, async (t) => {
-    const relay = await start(t, { runs: { seed: { events: [...events, result], workspaceSession: true }, resume: run, fresh: run } });
-    const seed = await relay.post("seed", false);
-    assert.equal(seed.status, 200);
-    await seed.text();
-    const history = [user("seed"), { role: "assistant", content: [{ type: "text", text }] }];
-    const streams = await Promise.all([relay.post("resume", true, history), relay.post("fresh")]);
-    assert.deepEqual(streams.map((reply) => reply.status), [200, 200]);
-    const trace = await relay.trace();
-    const active = trace.filter(({ kind }) => kind === "-p").slice(1);
-    assert.equal(active.length, 2);
-    assert.equal(active.filter((row) => row.argv?.includes("--resume")).length, 1);
-    await relay.stop();
-    for (const reply of streams) assert.match(await reply.text(), /The relay is shutting down\./);
-    await relay.empty();
-    assertStopped(await relay.trace(), active);
-  });
-
-  it("removes an unadopted workspace and flushes the stopped run estimate before exit", { timeout: 14_000 }, async (t) => {
-    const relay = await start(t, { runs: { first: run } });
-    const reply = await relay.post("first");
-    assert.equal(reply.status, 200);
-    await relay.stop();
-    await assertOneStopped(relay, "-p");
-    await relay.empty();
-    const records = await relay.usage();
-    assert.equal(records.length, 1);
-    const record = records[0];
-    assert.ok(record);
-    assert.equal(record.model, "composer-2.5");
-    assert.equal(record.source, "estimate");
-    assert.equal(record.outcome, "stopped");
-    assert.ok(record.inputTokens > 8000);
-    assert.equal(record.outputTokens, 4);
-  });
-
-  for (const kind of ["list", "enable"] as const) {
-    it(`stops a slow MCP ${kind} without a late run`, { timeout: 14_000 }, async (t) => {
-      const relay = await start(t, { [kind]: { hold: true, exit: 2 } });
-      const reply = relay.post("late");
-      void reply.catch(() => undefined);
-      await waitForStart(relay, kind);
-      await relay.stop();
-      await assertRefused(await reply);
-      await assertOneStopped(relay, kind);
-      assert.equal((await relay.trace()).some((row) => row.kind === "-p"), false);
-      await relay.empty();
-    });
-  }
-
-  it("refuses a successful preflight after shutdown without a new workspace or AGENTS file", { timeout: 14_000 }, async (t) => {
-    const relay = await start(t, { list: { hold: true, termStdout: "subswitch_cursor_bridge: ready\n" } });
-    const reply = relay.post("late");
+for (const [label, settings, record] of [
+  ["the start of the host", { slowImport: true }, "import"],
+  ["the create of a chat", { slowCreate: true }, "create"],
+] as const) {
+  test(`stops during ${label} with a local reply and no late run`, { timeout: 14_000 }, async (t) => {
+    install.configure(settings);
+    const relay = await start(t);
+    const reply = relay.post(request(script(...LIVE)));
     void reply.catch(() => undefined);
-    await waitForStart(relay, "list");
+    await relay.waitForRecord(record);
     await relay.stop();
-    await assertRefused(await reply);
-    const calls = await relay.fsCalls();
-    assert.ok(calls.includes(`fs/promises.mkdir ${relay.workspace}`), "The recorder must see workspace setup");
-    assert.equal(calls.some((call) => call.includes(`${relay.workspace}/`)), false);
-    assert.deepEqual((await relay.trace()).map(({ kind }) => kind), ["list", "term"]);
-    await relay.empty();
-  });
-
-  it("stops the surviving descendant when the group leader exits on TERM", { timeout: 14_000 }, async (t) => {
-    const listener = createServer();
-    const signal = AbortSignal.timeout(11_000);
-    const accepted = once(listener, "connection", { signal });
-    void accepted.catch(() => undefined);
-    listener.listen(0, "127.0.0.1");
-    t.after(() => listener.close());
-    await once(listener, "listening", { signal });
-    const address = listener.address();
-    assert.ok(address !== null && typeof address === "object");
-    const relay = await start(t, { runs: { descendant: { ...run, orphanPort: address.port } } });
-    const reply = await relay.post("descendant");
-    assert.equal(reply.status, 200);
-    const [socket] = await accepted as [Socket];
-    t.after(() => socket.destroy());
-    const closed = once(socket, "close");
-    const stopped = relay.stop();
-    void stopped.catch(() => undefined);
-    await waitForStart(relay, "term");
-    const health = await fetch(`http://127.0.0.1:${relay.port}/__subswitch/health`, { signal: AbortSignal.timeout(1000) })
-      .catch(() => undefined);
-    assert.equal(health?.status, 200, "The listener must stay open until the group stops");
-    await health?.text();
-    await stopped;
-    await assertOneStopped(relay, "-p");
-    assert.deepEqual(await Promise.race([closed, delay(200, "descendant alive", { ref: false })]), [false]);
+    const response = await reply;
+    assert.deepEqual([response.status, response.headers.get("x-should-retry")], [503, "false"]);
+    assert.deepEqual(await response.json(), errorBody("api_error", SHUTTING_DOWN));
   });
 }
+
+test("keeps the listener open until a host with no answer to the cancel is gone", { timeout: 14_000 }, async (t) => {
+  const relay = await start(t);
+  const reply = await relay.post({ ...request(script(["stuckCancel"], ...LIVE)), stream: true });
+  assert.equal(reply.status, 200);
+  // The relay gives the host nearly all of the 3 s. The exit of the process comes after them.
+  const stopped = relay.stop(BOUND_MS + 2_000);
+  void stopped.catch(() => undefined);
+  await relay.waitForRecord("cancel");
+  const health = await fetch(`${relay.url}/__subswitch/health`, { signal: AbortSignal.timeout(1_000) });
+  assert.equal(health.status, 200);
+  await health.text();
+  assert.ok(relay.hosts().every(isAlive));
+  await stopped;
+  assert.deepEqual((await relay.usage()).map(({ source, outcome }) => [source, outcome]), [["estimate", "stopped"]]);
+});

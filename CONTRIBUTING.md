@@ -41,8 +41,8 @@ introduce new warnings.
 `npm test` runs:
 
 ```bash
-node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/helpers/exit-guard.mjs \
-  --test --test-timeout=30000 "test/unit/*.test.ts" "test/integration/*.test.ts"
+node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/helpers/network-guard.mjs \
+  --import ./test/helpers/exit-guard.mjs --test --test-timeout=30000 "test/unit/*.test.ts" "test/integration/*.test.ts"
 ```
 
 - **Globs are flat and non-recursive.** A file placed in a subdirectory of
@@ -52,6 +52,9 @@ node --import tsx --import ./test/helpers/keychain-guard.mjs --import ./test/hel
   time (keepalive socket eviction, drain bounds). Fake timers are not used.
 - **A test file must end by itself.** If it stays alive for 10 s after its last test,
   the run stops it and fails. Close each server and timer in a clean-up step.
+- **A test process has no network except this machine.** `network-guard.mjs` refuses each other
+  address and name query, and the test file then fails. Give each provider of a test relay a local
+  address, `anthropic.baseUrl` too. Load the same preloads when you run one test file.
 - **Run the suite alone.** Several tests assert on wall-clock behavior.
   Running `npm test` concurrently with other resource-intensive processes causes
   spurious failures. There is no `--parallel` flag; run the suite by itself.

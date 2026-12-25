@@ -105,7 +105,7 @@ const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveG
     },
     createConversations: (value) => {
       deps = value;
-      return { submit: (_model, _body, reply) => submit?.(reply) ?? ok(undefined), close: async () => {
+      return { submit: (_model, _body, reply) => submit?.(reply) ?? ok(undefined), endHeldBy: () => {}, close: async () => {
         trace.push("close conversations");
         await closeSession?.();
       } };
@@ -281,6 +281,33 @@ const exchange = (t: TestContext, onHead?: () => void) => {
   });
   return { req, res, end: t.mock.method(res, "end"), write: t.mock.method(res, "write"), head };
 };
+
+it("uses an injected session start to render a reply and closes its conversation manager", async (t) => {
+  const { createAcpReplyLeg } = await import("../../src/acp-leg.js");
+  assert.equal(typeof createAcpReplyLeg, "function");
+  const trace: string[] = [];
+  const { req, res, head, end } = exchange(t);
+  const leg = createAcpReplyLeg<Extra, string>({ errors, messageIdPrefix: "msg_sample_", createConversations: ({ start }) => ({
+    submit: (model, _body, reply) => {
+      void start({ model, conversationId: "sample-1", maxTurnCalls: 1, signal: reply.signal,
+        retainUntil: () => {}, currentTurn: () => undefined, admitPermission: () => false, permissionTools: () => undefined,
+        onUpdate: () => {}, onFailure: () => {}, onPermissionRejected: () => {} }).then((result) => {
+        if (!result.ok) reply.fail(result.error, result.detail);
+      });
+      return ok(undefined);
+    },
+    endHeldBy: () => {}, close: async () => { trace.push("close"); },
+  }) }, {
+    pingIntervalMs: 10, logger: { log: () => {} },
+    start: async ({ model }) => { trace.push(model); return { ...err("sample_failure"), detail: "Fixed start refusal." }; },
+  });
+  await leg.handleMessages(req, res, Buffer.alloc(0), {}, "sample");
+  await leg.close();
+  assert.equal(head.mock.calls[0]?.arguments[0], 503);
+  assert.deepEqual(JSON.parse(String(end.mock.calls[0]?.arguments[0])),
+    { type: "error", error: { type: "api_error", message: "Fixed start refusal." } });
+  assert.deepEqual(trace, ["sample", "close"]);
+});
 
 for (const choice of ["first row", "repeat row", "direct detail"] as const) {
   it(`renders the ${choice} for a refused submission`, async (t) => {

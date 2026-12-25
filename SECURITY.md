@@ -30,7 +30,7 @@ It connects Claude Code to `api.anthropic.com` and the Codex backend.
 Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
 Global Kimi and Cursor can serve direct requests without provider blocks.
 Direct Z.ai requests require [explicit opt-in](#zai-coding-plan-key).
-The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
+The relay's HTTP upstreams use TLS. For Cursor, a child process with the official Cursor SDK makes the connection.
 
 Defense-in-depth controls built into the proxy:
 
@@ -38,7 +38,7 @@ Defense-in-depth controls built into the proxy:
   The relay requires a loopback `Host` and, if present, a loopback `Origin`.
   It checks both headers on HTTP and upgrade requests.
   Claude Code uses a plain HTTP local URL. Client traffic to subswitch stays on the machine.
-  The Cursor CLI connects to Cursor directly.
+  The Cursor SDK process connects to Cursor directly.
   Loopback is not authentication. The relay has no local token.
   Any local process that can reach the port can use the relay, including paid Together requests.
   See [Together AI API key](#together-ai-api-key).
@@ -61,7 +61,8 @@ Defense-in-depth controls built into the proxy:
   preserving unknown keys. The Together key comes from `TOGETHER_API_KEY` or from
   one macOS Keychain item, never from a config file. The Kimi leg reads the sign-in
   file of the Kimi CLI and writes it back under the Kimi CLI lock (see
-  [Kimi sign-in](#kimi-sign-in)).
+  [Kimi sign-in](#kimi-sign-in)). The Cursor key comes from `CURSOR_API_KEY` or from the stored sign-in of
+  `subswitch login cursor` (see [Cursor sign-in](#cursor-sign-in)).
 - **Type-level redaction in logs.** Token material and request/response bodies
   are *unrepresentable* in the logger by type — the log field set is closed
   (model, path, route, status, latency, event/error codes). Nothing sensitive
@@ -69,6 +70,7 @@ Defense-in-depth controls built into the proxy:
 - **Bounded resources.** Request body size, SSE event size, the reasoning cache,
   and every timeout are explicitly bounded (see `subswitch.config.example.json`).
 - **No telemetry.** subswitch makes no analytics or telemetry calls of its own.
+  The Cursor SDK sends its own telemetry to Cursor when you use the Cursor route.
 
 ## Homebrew programs
 
@@ -79,6 +81,7 @@ Subswitch accepts these folders in `/opt/homebrew` and `/usr/local`, only for th
 | --- | --- |
 | Node, for the `agy` route | `Cellar` |
 | Subswitch itself, for the `agy` route | `lib` |
+| Subswitch itself, for the Cursor SDK route | `lib` |
 | Ollama, when Subswitch starts it | `bin` for the link, and `Cellar` for the program |
 | Devin CLI | `bin` for the link, and `Caskroom/devin-cli` for the programs |
 
@@ -267,22 +270,39 @@ with tool results (which can hold file contents) and images. Kimi's terms and da
 policies apply. Kimi thinking stays in bounded process memory and is never sent to the
 client.
 
-## Cursor CLI sign-in
+## Cursor sign-in
 
 Cursor uses auto mode without a block. The whole `providers.cursor` block loads only from
 user config or a file that `SUBSWITCH_CONFIG` names. Set `providers.cursor.enabled: false` to turn the route off.
-The relay starts Cursor only for a valid Cursor Messages request that passes the model and billing checks.
-Each turn checks sign-in status before the prompt. The CLI uses your sign-in. SubSwitch does not read or renew it.
+The relay starts the Cursor SDK only for a valid Cursor Messages request that passes the model, billing and sign-in checks.
+
+**Sign-in.** The user signs in with `subswitch login cursor`, or sets `CURSOR_API_KEY` for the relay. The key has priority.
+Cursor makes a key for this computer that is valid for 90 days. The SDK stores it in
+the file `.cursor/sdk/auth.json` of its private home folder, `cursor-sdk/home` in the state folder. Only the user can read this folder.
+Subswitch does not read the Cursor sign-in of other programs, and it does not use the macOS Keychain for Cursor.
+There is no logout command. To end the sign-in, delete the file and revoke the key in the [list of API keys](https://grok.com/dashboard/api-keys).
+Subswitch does not put the key or the text of an SDK error in a log, a reply or a report.
+`subswitch run-action` does not pass the Cursor key names to the program that it starts.
+
+**Child process.** The SDK runs in a separate process with a private home folder and a short list of environment names.
+It gets no key of another provider. Its own tools, settings, hooks and MCP servers are off, and Subswitch blocks program starts in it.
+Claude Code runs each tool. If the model uses another tool, Subswitch stops the run.
+This process is not a sandbox of the operating system. The SDK code runs with the rights of your account and could read your files.
+Subswitch accepts only SDK version 1.6.1 from its own npm install, and it checks the owner and the permissions of the SDK files.
+Subswitch contains no SDK file. A global npm install always gets the SDK from the npm registry if it is available there.
 
 **Local access and data.** Any local process that can reach the relay can use the route.
 Paid models need `providers.cursor.allowPaidModels: true`. Subswitch always refuses unknown or unverified models.
-The CLI sends prompts, system text, tool definitions, and tool results to Cursor.
-The CLI controls which local files it sends to Cursor. SubSwitch cannot prevent the CLI
-from sending files that your account can read.
+If on-demand usage is on in the Cursor account, included models can also cost money after the included usage ends.
+The SDK sends prompts, system text, tool definitions and tool results to Cursor at `api2.cursor.sh`.
+The list of account models comes from `api.cursor.com`. The SDK also sends its own telemetry to Cursor.
+Subswitch has no setting to turn this telemetry off.
 
-**Local files.** SubSwitch removes the private config folder with its chat workspace.
-The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
-under your home, outside the workspace config. SubSwitch cannot remove either.
+**Local files.** The SDK writes conversation data and transcripts to a private store under `cursor-sdk/<port>/store`.
+Subswitch removes the host's store when its child process ends.
+When port cleanup is enabled, it also removes that port's project under `.cursor/projects` in the folder `cursor-sdk/home`.
+If the relay crashes, chat text can stay on disk until a Cursor start on the same port can safely remove it.
+The stored sign-in and the SDK's `.gitignore` can stay in the SDK home. The commands do not create chats or remove old chat files.
 See [Cursor data and local access](README.md#cursor-data-and-local-access).
 
 ## Devin CLI sign-in

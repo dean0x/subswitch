@@ -11,7 +11,6 @@ import { ok } from "../../src/result.js";
 import { doctorEvidence } from "../helpers/ollama-doctor.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 const configResult = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => '{"providers":{"ollama":{}}}' });
 assert.ok(configResult.ok);
@@ -88,13 +87,12 @@ it("TP-49 reads no credential, makes no network call and starts no Cursor proces
   const kimiFile = join(watch, "credentials", "kimi-code.json");
   await writeFile(authFile, "{}", { mode: 0o600 });
   await writeFile(kimiFile, "{}", { mode: 0o600 });
-  const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: "grok-4.7-high - Fixture\n" } });
   await writeFile(configPath, JSON.stringify({ providers: {
-    codex: { authFile }, kimi: { authFile: kimiFile, region: "mainland-cn" }, gemini: {}, cursor: { binaryPath },
+    codex: { authFile }, kimi: { authFile: kimiFile, region: "mainland-cn" }, gemini: {}, cursor: {},
     ollama: { enabled: false },
   } }));
   const options = { env: { SUBSWITCH_CONFIG: configPath, SUBSWITCH_TEST_FS_SYNC_READS: "1",
-    SUBSWITCH_TEST_DOCTOR_JSON: "darwin", SUBSWITCH_TEST_CURSOR_FAKE: "1" }, recordFsUnder: watch, offlineDarwin: true };
+    SUBSWITCH_TEST_DOCTOR_JSON: "darwin" }, recordFsUnder: watch, offlineDarwin: true };
 
   const result = await runCliChild(folders, args, options);
   assert.equal(result.code, 0, result.stderr);
@@ -107,7 +105,6 @@ it("TP-49 reads no credential, makes no network call and starts no Cursor proces
   assert.ok(control.includes(`fs/promises.readFile ${authFile}`));
   assert.ok(control.includes(`fs/promises.open ${kimiFile}`));
   assert.ok(control.some(call => call === "tls.connect" || call === "network connect"));
-  assert.ok(control.includes(`allowed spawn ${binaryPath}`));
 });
 
 it("TP-51 keeps an unknown project alias only in danglingAliases and preserves compiled capabilities", async t => {
@@ -154,6 +151,16 @@ it("TP-52 exposes bare Cursor pool families", async () => {
     ["composer", "composer"], ["grok", "grok"], ["opus", null], ["sonnet", null], ["fable", null], ["haiku", null],
     ["astra", null], ["carbon", null], ["neon", null],
   ]);
+});
+
+it("names both Cursor qualifiers in the provider row and prints the first one in model names", async () => {
+  const { families, providers } = await catalog();
+  assert.deepEqual(providers.find(({ id }) => id === "cursor"), {
+    id: "cursor", qualifier: "cursor:", aliasQualifier: "grok-build:", enabled: true, allowPaidModels: false,
+  });
+  assert.deepEqual(providers.filter((row) => Object.hasOwn(row, "aliasQualifier")).map(({ id }) => id), ["cursor"]);
+  for (const { routedName } of families.filter(entry => entry.provider === "cursor")) assert.match(routedName, /^cursor:/);
+  assert.doesNotMatch(JSON.stringify(families), /grok-build:/);
 });
 
 it("TP-54 lists all six Together models with unknown billing and no verification field", async () => {

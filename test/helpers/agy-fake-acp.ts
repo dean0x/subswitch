@@ -11,7 +11,7 @@ import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { AGY_DENIAL_MARKER, agyAllowKey, agyBridgeKey } from "../../src/agy-controls.js";
 import { createAgyRunner } from "../../src/agy-runner.js";
-import type { CliSpawn } from "../../src/cursor-runner.js";
+import type { CliSpawn } from "../../src/cli-process.js";
 import { GEMINI_MODELS } from "../../src/gemini-models.js";
 
 type ObjectBody = Readonly<Record<string, unknown>>;

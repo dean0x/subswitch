@@ -1,41 +1,24 @@
-import assert from "node:assert/strict";
-import { it } from "node:test";
-import { answered, fixture, refusalScenarios } from "../helpers/cursor-live-dry-run.js";
+import { BAD, count, one, quiet, testRefusal, type RefusalCase } from "../helpers/cursor-live-refusals.js";
 
-it("admits four requests to the unknown model and refuses the fifth without more CLI starts", async (t) => {
-  const site = await fixture(t, "paid-cap");
-  const code = await site.run();
-  const report = await site.report();
-  assert.ok(Array.isArray(report));
-  const [, toolStep, paid] = report;
-  assert.deepEqual({ code, step: paid?.step, requests: paid?.diagnosis.cursorRequests, outcome: paid?.outcome,
-    firstRefusal: paid?.refusals.first, cliStarts: paid?.cliStarts }, {
-    code: 1, step: "paid_refusal", requests: 4, outcome: "start_cap", firstRefusal: "admission_cap", cliStarts: toolStep?.cliStarts,
-  });
-});
+const cases: readonly RefusalCase[] = [
+  { name: "foreign tool", code: "foreign_tool", sends: 1, scripts: one([["update", { type: "shell-tool-call-delta", command: BAD }]]) },
+  { name: "wrong argument", code: "tool_call", sends: 1, scripts: one([["tool", "model", "r", "Read", { file_path: BAD }], ["hang"]]) },
+  { name: "wrong result", code: "tool_result", sends: 1, mode: "wrong-result",
+    scripts: one([["read", "model", "a", "alpha.txt"], ["read", "model", "b", "beta.txt"], ["hang"]]) },
+  { name: "private prompt", code: "private_text", sends: 0, mode: "private", bad: `${BAD}@example.invalid` },
+  { name: "foreign rule", code: "rule_text", sends: 0, mode: "rule", bad: `Bash(${BAD})` },
+  { name: "send cap", code: "send_cap", sends: 8, mode: "send-cap",
+    scripts: [{ sends: Array.from({ length: 9 }, () => [...count(1), ...quiet]) }] },
+  { name: "model-call budget", code: "model_call_cap", sends: 4, mode: "call-cap",
+    scripts: [{ sends: Array.from({ length: 5 }, () => quiet) }] },
+  { name: "per-send model-call cap", code: "run_limit_reached", sends: 1, scripts: one(count(13)) },
+  { name: "provider refusal", code: "provider_refusal", sends: 1,
+    scripts: one([["reject", { code: "OPENAI", message: `blocked under the model provider's usage guidelines: ${BAD}` }]]) },
+  { name: "usage limit", code: "usage_limit", sends: 1, scripts: one([["reject", { code: "PRO_USER_USAGE_LIMIT", message: BAD }]]) },
+  { name: "refused host", code: "refused_host", sends: 1, scripts: one([["lookup", "127.0.0.1"], ["hang"]]) },
+  { name: "program attempt", code: "program_start", sends: 1, sdk: { observerProgram: true }, scripts: one([["observeProgram"], ["hang"]]) },
+  { name: "client error", code: "client_failed", sends: 0, mode: "client" },
+  { name: "signal during the run", code: "interrupted", sends: 1, abort: true, scripts: one([["hang"]]) },
+];
 
-it("stops before the Grok run if a retry gets a different 400", async (t) => {
-  const site = await fixture(t, "invalid-retry", ["--paid-grok"]);
-  const code = await site.run();
-  const report = await site.report();
-  assert.ok(Array.isArray(report));
-  assert.equal(code, 1, JSON.stringify(report));
-  assert.equal(report.length, 1);
-  assert.equal(report[0].diagnosis.cursorRequests, 2);
-  assert.equal(report[0].refusals.first, "status");
-  assert.deepEqual(report[0].cliStarts, { run: 0, status: 0, "mcp-list": 0, "mcp-enable": 0 });
-});
-
-for (const reason of refusalScenarios) {
-  it(`reports ${reason} as the first client refusal`, async (t) => {
-    const site = await fixture(t, reason);
-    const code = await site.run();
-    const report = await site.report();
-    assert.ok(Array.isArray(report));
-    assert.equal(code, 1);
-    const step = report.at(-1);
-    assert.equal(step?.step, reason === "after_stop" ? "tool_round_trip" : "plain_stream");
-    assert.equal(step?.refusals.first, reason);
-    assert.deepEqual(step?.client, answered);
-  });
-}
+for (const c of cases) testRefusal(c);

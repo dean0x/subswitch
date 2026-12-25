@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
-import { CURSOR_MODEL_QUALIFIER } from "./cursor-models.js";
+import { splitCursorModelName } from "./cursor-models.js";
 import { DEVIN_MODEL_QUALIFIER } from "./devin-models.js";
 import type { ProxyError } from "./errors.js";
 import { ollamaModelNameKind } from "./ollama-models.js";
@@ -23,7 +23,7 @@ export const AnthropicToolSchema = z
   })
   .passthrough();
 
-export const AnthropicMessageSchema = z
+const AnthropicMessageSchema = z
   .object({
     role: z.string(),
     content: z.union([z.string(), z.array(ContentBlock)]),
@@ -70,7 +70,7 @@ export const parseBoundedMessagesRequest = (body: unknown): Result<AnthropicRequ
 // The resolver must distinguish a malformed qualified name from a missing model.
 export const ModelPeekSchema = z.object({
   model: z.string().max(200).or(z.string().startsWith("together:")).or(z.string().startsWith("gemini:"))
-    .or(z.string().startsWith(CURSOR_MODEL_QUALIFIER)).or(z.string().startsWith(ZAI_MODEL_QUALIFIER))
-    .or(z.string().startsWith(AGY_MODEL_QUALIFIER)).or(z.string().startsWith(DEVIN_MODEL_QUALIFIER))
-    .or(z.string().refine(name => ollamaModelNameKind(name) !== undefined)),
+    .or(z.string().refine(name => splitCursorModelName(name) !== undefined)).or(z.string().startsWith(ZAI_MODEL_QUALIFIER))
+    .or(z.string().startsWith(AGY_MODEL_QUALIFIER))
+    .or(z.string().startsWith(DEVIN_MODEL_QUALIFIER)).or(z.string().refine(name => ollamaModelNameKind(name) !== undefined)),
 });

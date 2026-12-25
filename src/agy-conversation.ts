@@ -25,6 +25,12 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     // A reported failure can describe a tool result with an error or arguments that the agent refuses.
     finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
     usageScope: "prompt",
+    limitScope: "prompt",
+    fullSlots: "refuse",
+    rotation: false,
+    usageSource: "engine",
+    unmatchedResults: "keep",
+    rememberFailure: () => false,
     finishedCalls: "prompt",
     lostResults: () => "refuse",
     repeat: "non_stream",

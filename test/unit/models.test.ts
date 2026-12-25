@@ -94,12 +94,51 @@ describe("Cursor aliases", () => {
     } };
     const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
     for (const [name, id] of [["quick", "grok-4.7"], ["pinned", "grok-4.6"], ["exact", "grok-4.7-medium"], ["chained", "quick"], ["sol", "composer-2.5"]]) {
-      assert.deepEqual(resolveModel(table, `cursor:${name}`), { kind: "resolved", target: { id, provider: "cursor" } });
+      for (const prefix of ["cursor:", "grok-build:"]) {
+        assert.deepEqual(resolveModel(table, `${prefix}${name}`), { kind: "resolved", target: { id, provider: "cursor" } }, prefix);
+      }
     }
     assert.deepEqual(resolveModel(table, "quick"), { kind: "unresolved" });
     assert.deepEqual(resolveModel(table, "codex:quick"), { kind: "unresolved" });
     assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), buildAliasRows(MODEL_REGISTRY, emptyAliases()));
     assert.deepEqual(buildModelRows(MODEL_REGISTRY, aliases), buildModelRows(MODEL_REGISTRY, emptyAliases()));
+  });
+});
+
+describe("Cursor qualifiers", () => {
+  const badId = { status: 400, type: "invalid_request_error", headers: { "x-should-retry": "false" },
+    text: "The cursor: or grok-build: qualifier must name a valid Cursor model ID." };
+
+  for (const prefix of ["cursor:", "grok-build:"]) {
+    it(`refuses each malformed ID after ${prefix} with one fixed reply`, () => {
+      const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases());
+      for (const id of ["", "-bad", "a/b", "a b", " grok", "cursor:grok", "grok-build:grok", "x".repeat(129)]) {
+        const name = `${prefix}${id}`;
+        assert.deepEqual(resolveModel(table, name), { kind: "invalid_qualified" }, name);
+        assert.partialDeepStrictEqual(invalidQualifiedModelError(name), badId, name);
+      }
+    });
+
+    it(`gives ${prefix} names to Cursor when another provider declares them as an alias key or target`, () => {
+      const { table, rejectedAliases } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(),
+        codex: { [`${prefix}grok`]: "gpt-6.2-sol", [`${prefix}-bad`]: "gpt-6.2-sol", fast: `${prefix}composer` } });
+      const cursor = (id: string) => ({ kind: "resolved", target: { id, provider: "cursor" } });
+      assert.deepEqual(rejectedAliases, []);
+      assert.deepEqual(resolveModel(table, `${prefix}grok`), cursor("grok-4.7"));
+      assert.deepEqual(resolveModel(table, `${prefix}composer`), cursor("composer-2.5"));
+      assert.deepEqual(resolveModel(table, `${prefix}-bad`), { kind: "invalid_qualified" });
+      // The alias itself stays with its provider, and its target is a plain model name there.
+      assert.deepEqual(resolveModel(table, "fast"), { kind: "resolved", target: { id: `${prefix}composer`, provider: "codex" } });
+    });
+  }
+
+  it("accepts no other spelling of the second qualifier", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+    for (const qualifier of ["grok-buildx", "Grok-Build", "GROK-BUILD", " grok-build", "grok", "grok_build", "xgrok-build"]) {
+      assert.deepEqual(resolveModel(table, `${qualifier}:composer`), { kind: "unknown_qualifier", qualifier });
+    }
+    assert.deepEqual(resolveModel(table, "grok-build"), { kind: "unresolved" });
+    assert.ok(!PROVIDER_IDS.some((id) => id.startsWith("grok")));
   });
 });
 

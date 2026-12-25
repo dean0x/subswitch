@@ -17,7 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { loadConfig, TOGETHER_DEFAULT_HOST } from "../../src/config.js";
 import { err, ok, type Result } from "../../src/result.js";
-import { childEnvWithoutTogetherKey } from "../../src/run-action.js";
+import { childEnvWithoutProviderKeys } from "../../src/run-action.js";
 import { buildDeps, createProxyServer, listenServer, liveApiKeyReaderDeps } from "../../src/server.js";
 import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
 import { TOGETHER_MODELS, type TogetherModel } from "../../src/together-models.js";
@@ -547,7 +547,7 @@ export const buildPart1Launch = (fixturePath: string, configDir: string, oauthTo
   const readRule = `Read(/${fixturePath})`;
   // The child gets no form of the paid key name: Windows matches env names in any letter case.
   // Two planned requests at two attempts each use at most four relay slots.
-  const env = childEnvWithoutTogetherKey({ ...isolatedEnv, CLAUDE_CONFIG_DIR: configDir,
+  const env = childEnvWithoutProviderKeys({ ...isolatedEnv, CLAUDE_CONFIG_DIR: configDir,
     CLAUDE_CODE_OAUTH_TOKEN: oauthToken, ANTHROPIC_BASE_URL: proxyUrl,
     CLAUDE_CODE_MAX_RETRIES: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   const args = [

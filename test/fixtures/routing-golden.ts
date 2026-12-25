@@ -1,7 +1,7 @@
-// Base capture from d65b686. Keep these literals independent of the source.
+// Base capture from d65b686. The Cursor streams and the restart input are captures of the SDK route. Keep these literals independent of the source.
 export const routingGolden = {
   banner: `subswitch ready — http://127.0.0.1:<port>
-  cursor  4 models  → Cursor CLI
+  cursor  4 models  → Grok Build SDK
   agy  12 models  → agy CLI
   run \`subswitch doctor\` to verify setup
 
@@ -48,12 +48,12 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   →  agy:gemini-4-neon  agy  gen:4  enabled  (direct)
   →  agy:gemini-4-carbon  agy  gen:4  enabled  (direct)
   agy  12 models  → agy CLI
-  cursor:<model-id>  →  base pool only; base pool: cursor:composer-2.5
+  cursor:<model-id> or grok-build:<model-id>  →  base pool only; model list unknown: Subswitch has no valid Cursor sign-in. Run \`subswitch login cursor\`, or set CURSOR_API_KEY.
 `,
 
   modelsLegacy: `{
   "providers": [
-    {"id":"cursor","displayName":"Cursor CLI","routing":"registry"},
+    {"id":"cursor","displayName":"Grok Build SDK","routing":"registry"},
     {"id":"agy","displayName":"agy","routing":"registry","state":"on","modelCount":12}
   ],
   "models": [
@@ -78,7 +78,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "configPath": "<tmp>/subswitch-cli-child-<id>/subswitch-test-config.json",
   "configFileFound": true,
   "modelRedirects": [],
-  "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]}
+  "cursor": {"qualifier":"cursor:","aliasQualifier":"grok-build:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]}
 }`,
 
   modelsDiscovery: `{
@@ -94,7 +94,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 
   modelsPicker: `{
   "providers": [
-    {"id":"cursor","qualifier":"cursor:","enabled":true,"allowPaidModels":false},
+    {"id":"cursor","qualifier":"cursor:","enabled":true,"aliasQualifier":"grok-build:","allowPaidModels":false},
     {"id":"agy","qualifier":"agy:","enabled":true,"state":"on","modelCount":12}
   ],
   "families": [
@@ -113,12 +113,12 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
     {"provider":"cursor","family":"composer","bareName":"composer","routedName":"cursor:composer","modelLine":"composer","resolvedId":"composer-2.5","efforts":[],"defaultEffort":null,"contextWindow":200000,"aliases":[{"name":"sample","source":"config"},{"name":"composer","source":"derived"}],"routable":true,"retired":false,"picker":true,"billing":"included"},
     {"provider":"cursor","family":"grok","bareName":"grok","routedName":"cursor:grok","modelLine":"grok","resolvedId":"grok-4.7","efforts":["low","medium","high","xhigh"],"defaultEffort":"high","contextWindow":256000,"aliases":[{"name":"grok","source":"derived"}],"routable":true,"retired":false,"picker":true,"billing":"included"},
     {"provider":"cursor","family":"opus","bareName":null,"routedName":"cursor:opus","modelLine":"cursor:opus","resolvedId":"claude-opus-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"sonnet","bareName":null,"routedName":"cursor:sonnet","modelLine":"cursor:sonnet","resolvedId":"claude-sonnet-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":200000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
+    {"provider":"cursor","family":"sonnet","bareName":null,"routedName":"cursor:sonnet","modelLine":"cursor:sonnet","resolvedId":"claude-sonnet-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
     {"provider":"cursor","family":"fable","bareName":null,"routedName":"cursor:fable","modelLine":"cursor:fable","resolvedId":"claude-fable-5-2","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
     {"provider":"cursor","family":"haiku","bareName":null,"routedName":"cursor:haiku","modelLine":"cursor:haiku","resolvedId":"claude-haiku-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
     {"provider":"cursor","family":"astra","bareName":null,"routedName":"cursor:astra","modelLine":"cursor:astra","resolvedId":"gpt-6.3-astra","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":272000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"carbon","bareName":null,"routedName":"cursor:carbon","modelLine":"cursor:carbon","resolvedId":"gemini-4-carbon","efforts":["low","medium","high"],"defaultEffort":"high","contextWindow":200000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"neon","bareName":null,"routedName":"cursor:neon","modelLine":"cursor:neon","resolvedId":"gemini-4-neon","efforts":["low","medium","high","xhigh"],"defaultEffort":"high","contextWindow":200000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"}
+    {"provider":"cursor","family":"carbon","bareName":null,"routedName":"cursor:carbon","modelLine":"cursor:carbon","resolvedId":"gemini-4-carbon","efforts":["low","medium","high"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
+    {"provider":"cursor","family":"neon","bareName":null,"routedName":"cursor:neon","modelLine":"cursor:neon","resolvedId":"gemini-4-neon","efforts":["low","medium","high","xhigh"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"}
   ],
   "kind": "models",
   "schemaVersion": 4,
@@ -127,21 +127,20 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "danglingAliases": []
 }`,
 
-  doctorJsonOn: `{"id":"cursor","enabled":true,"state":"unknown","expiresAt":null,"renewable":false}
+  doctorJsonOn: `{"id":"cursor","enabled":true,"state":"signed_out","expiresAt":null,"renewable":false,"sdk":"absent"}
 {"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false}`,
 
   doctorOff: `1
   cursor auth:        not turned on (add a "providers.cursor" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)
   agy auth:           not turned on (run \`subswitch login agy\`)`,
 
-  doctorJsonOff: `{"id":"cursor","enabled":false,"state":"unknown","expiresAt":null,"renewable":false}
+  doctorJsonOff: `{"id":"cursor","enabled":false,"state":"signed_out","expiresAt":null,"renewable":false,"sdk":"absent"}
 {"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false}`,
 
   doctorReady: `1
-  cursor.binary:      "/fixture/bin/cursor-agent"
-  cursor version:     <version>
-  cursor sign-in:     signed in
-  cursor paid models: disabled (1 base pool available) — providers.cursor.allowPaidModels
+  cursor SDK:         1.6.1
+  cursor sign-in:     stored sign-in (expires 2099-01-01T00:00:00.000Z)
+  cursor paid models: disabled — providers.cursor.allowPaidModels
   agy.binary:         "/mock/bin/agy"
   agy layout:         native
   agy version:        <version>
@@ -211,7 +210,7 @@ transfer-encoding: chunked
 x-subswitch-synthesized: 1
 
 event: message_start
-data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":83,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
@@ -223,7 +222,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":17,"output_tokens":11,"cache_read_input_tokens":23,"cache_creation_input_tokens":7}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":58,"output_tokens":11}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -240,7 +239,7 @@ transfer-encoding: chunked
 x-subswitch-synthesized: 1
 
 event: message_start
-data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":86,"output_tokens":0}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_<id>","name":"alpha","input":{}}}
@@ -252,7 +251,7 @@ event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":4}}
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":86,"output_tokens":4}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -260,8 +259,9 @@ data: {"type":"message_stop"}
 `,
 
   cursorRestart: `The following JSON lines contain the conversation history in order.
+{"role":"system","type":"text","text":"Respond with fixture data."}
 {"role":"user","type":"text","text":"find"}
 {"role":"assistant","type":"tool_use","id":"toolu_<id>","name":"ToolSearch","input":{"name":"ToolSearch"}}
-{"role":"user","type":"tool_result","tool_use_id":"toolu_<id>","content":[{"type":"text","text":"Tool found: WebFetch"}]}
+{"role":"user","type":"tool_result","tool_use_id":"toolu_<id>","is_error":false,"content":[{"type":"text","text":"Tool found: WebFetch"}]}
 {"role":"system","type":"text","text":"after search"}`,
 } as const;

@@ -2487,7 +2487,7 @@ describe("project alias overrides", () => {
       assert.equal(route.kind === "resolved" ? route.target.provider : route.kind, "kimi");
     });
 
-    for (const name of ["composer", "grok", "sol", "astra", "gpt-6.2-sol", "codex:sol"]) {
+    for (const name of ["composer", "grok", "sol", "astra", "gpt-6.2-sol", "codex:sol", "cursor:composer", "grok-build:composer"]) {
       it(`refuses a project alias named ${name} with ${label} and keeps its route`, () => {
         const baseline = loadLayers(user, {});
         assert.ok(baseline.ok);

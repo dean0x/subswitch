@@ -6,9 +6,8 @@ import type { AgyStartTime } from "./agy-workspace.js";
 import { isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, supportedCliVersion,
   type CliBinaryFs, type CliBinaryStat } from "./cli-binary.js";
 import {
-  createCliGroupOwner, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup,
+  cliChildEnv, createCliGroupOwner, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup,
 } from "./cli-process.js";
-import { cliChildEnv } from "./cursor-runner.js";
 import { err, ok, type Result } from "./result.js";
 
 export { createCliGroupOwner as createAgyGroupOwner } from "./cli-process.js";

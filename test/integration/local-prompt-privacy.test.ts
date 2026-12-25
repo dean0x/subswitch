@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +29,11 @@ import { decideRoute, type Route } from "../../src/router.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { ZAI_KEY_SPEC } from "../../src/zai-auth.js";
 import { OLLAMA_DISCOVERY_VERSION, ollamaChatChunk, ollamaShowReply, ollamaTagsRow } from "../fixtures/ollama-replies.js";
+import { createFakeHost, fakeCursorDeps } from "../helpers/cursor-fake-host.js";
+import {
+  END, fault as cursorFault, fixture as cursorRelay, follow, request as cursorRequest, resultFor, say,
+} from "../helpers/cursor-leg-fixture.js";
+import { toolCall } from "../helpers/cursor-session-rig.js";
 import zaiKeys from "../fixtures/zai/keys.json" with { type: "json" };
 import { makeAccessToken, makeAuthFileContent, startFakeUpstream, startSubswitch, type FakeUpstream, type UpstreamHandler } from "./fake-upstreams.js";
 
@@ -202,9 +208,9 @@ const WAYS = {
 async function start(t: TestContext, way: Way, state: State) {
   const logs: string[] = [];
   const programs = new Map<string, number>();
-  const startProgram = (id: string) => async () => {
+  const startProgram = <E extends string>(id: string, error: E) => async () => {
     programs.set(id, (programs.get(id) ?? 0) + 1);
-    return err("binary_missing" as const);
+    return err(error);
   };
   let userRuleBytes = 0;
   const limit: UpstreamHandler = (_req, res) => {
@@ -274,8 +280,8 @@ async function start(t: TestContext, way: Way, state: State) {
       together: { env: { [TOGETHER_API_KEY_ENV]: randomUUID() }, platform: "linux", setTimer: () => () => {},
         exec: async () => assert.fail("Unexpected Keychain call") },
       kimi: kimiDeps, zai: { transport: "fake", fetch, keyEnv: { [ZAI_KEY_SPEC.envName]: zaiKeys.primary } },
-      cursor: { prepare: startProgram("cursor") }, agy: { prepare: startProgram("agy") },
-      devin: { prepare: startProgram("devin") }, ollama: createRuntime,
+      cursor: fakeCursorDeps(createFakeHost({ prepare: startProgram("cursor", "sdk_missing") })), agy: { prepare: startProgram("agy", "binary_missing") },
+      devin: { prepare: startProgram("devin", "binary_missing") }, ollama: createRuntime,
     },
   });
   t.after(relay.close);
@@ -491,4 +497,41 @@ test("refuses a config that gives a local model name to another provider", () =>
       assert.match(loaded.error.message, key.refusal);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// The Cursor route
+// ---------------------------------------------------------------------------
+
+test("keeps the prompt of a Cursor run out of each log, each error and the usage file", async t => {
+  const relay = await cursorRelay(t);
+  const marks: string[] = [];
+  const mark = () => { const text = `private-prompt-${randomUUID()}`; marks.push(text); return text; };
+  const seen: string[] = [];
+  const read = async (response: Response, status: number) => {
+    assert.equal(response.status, status);
+    seen.push(await response.text());
+  };
+  const body = (system = mark()) => ({ ...cursorRequest(mark()), system });
+  const first = body();
+  const { message } = await relay.hold(first, toolCall(1, 1, { path: mark() }, "alpha"));
+  const answer = follow(first, message, [resultFor(message.content[0] ?? {}, mark())]);
+  await read(await relay.resume(answer, say("fixture reply"), END), 200);
+  const second = body();
+  const { message: open } = await relay.hold(second, toolCall(1, 1, { path: mark() }, "alpha"));
+  await read(await relay.post({ ...follow(second, open, [resultFor(open.content[0] ?? {}, mark())]), system: mark() }), 409);
+  await read(await relay.run(body(), cursorFault("run_failed")), 502);
+  await read(await relay.run(body(), cursorFault("provider_refusal")), 409);
+  await read(await relay.run({ ...body(), stream: true }, say("visible"), cursorFault("run_failed")), 200);
+  await read(await relay.post({ ...body(), max_tokens: 0 }), 400);
+  // The first four marks did go through the relay, so the search below can find them.
+  const [system = "", prompt = "", input = "", result = ""] = marks;
+  assert.ok([system, prompt].every(text => relay.prompts()[0]?.includes(text)));
+  assert.ok(JSON.stringify(message).includes(input));
+  assert.ok(JSON.stringify(relay.commands("answer")[0]).includes(result));
+  await relay.usage();
+  const usage = await readFile(join(relay.stateDir, "cursor-usage", String(relay.port), "cursor-usage.jsonl"), "utf8");
+  assert.ok(relay.logs.length > 0 && usage.length > 0);
+  const output = [...seen, JSON.stringify(relay.logs), usage].join("\n");
+  assert.equal(marks.filter(text => output.includes(text)).length, 0, "An output holds a part of the prompt");
 });

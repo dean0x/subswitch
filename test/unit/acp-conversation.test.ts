@@ -27,31 +27,44 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
   bridgeTool: (call) => typeof call?.name === "string" ? call.name : undefined,
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
-  usageScope: "prompt", maxTurnCalls: 8,
+  usageScope: "prompt", limitScope: "prompt", fullSlots: "refuse", rotation: false, usageSource: "engine", maxTurnCalls: 8,
+  lostResults: () => "refuse", unmatchedResults: "keep", rememberFailure: () => false,
+  reuseAfterCancel: true, repeat: "non_stream", restartKeepsLimits: false,
   countsAsReportedCall: (_name, free) => !free,
   finishedCalls: "prompt",
-  lostResults: () => "refuse",
-  reuseAfterCancel: true, repeat: "non_stream", restartKeepsLimits: false,
   classifyEnd: (end) => ok(end), keepStartFault: () => true,
 };
 
-type Deps = AcpConversationDeps<"sample_error">;
+type Carry = { readonly tokens: number };
+type Deps = AcpConversationDeps<"sample_error", never, Carry>;
 type Peer = ReturnType<typeof peer>;
 const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<void>) | undefined,
   beforeAnswer?: () => Promise<void>) => {
   const operations: string[] = [];
-  const prompts: { text: string; timeout: number }[] = [];
+  const prompts: { text: string; timeout: number | undefined }[] = [];
   const sessionId = {};
   let requestId = 0;
   let pending = deferred<Awaited<ReturnType<AcpSession<"sample_error">["prompt"]>>>();
-  const session: AcpSession<"sample_error"> = {
+  let cleanup = Promise.resolve();
+  let rotationDue = false;
+  let promptCheck: "sample_error" | undefined;
+  let carry = { tokens: 0 };
+  const rotation = { due: () => rotationDue, carry: () => carry };
+  type Usage = NonNullable<AcpSession["usage"]>;
+  let final: Usage["final"] = () => ({ inputTokens: 20, outputTokens: 7, cacheReadTokens: 9, cacheWriteTokens: 4, source: "acp" });
+  const usage: Usage = {
+    reply: () => ({ inputTokens: 30, outputTokens: 6, source: "estimate" }),
+    final: (estimate) => final(estimate),
+  };
+  const session: AcpSession<"sample_error", never, Carry> = {
+    rotation, usage,
     bridgeName: "ssabcdefghijklmnop", checkControls: async phase => {
       if (phase === "answer") await beforeAnswer?.();
-      return ok(undefined);
+      return phase === "prompt" && promptCheck !== undefined ? err(promptCheck) : ok(undefined);
     },
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
-    stop: async () => { operations.push("stop"); await beforeStop?.(); },
+    stop: async () => { operations.push("stop"); await cleanup; await beforeStop?.(); },
   };
   const update = (id: string, name: string | undefined, status = "pending", kind = "tool_call") =>
     context.onUpdate({ sessionUpdate: kind, toolCallId: id, name, status });
@@ -67,6 +80,10 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
   };
   const lose = (expired = false) => { assert.ok(lastCall); context.currentTurn()?.lost(lastCall, expired); };
   return { session, context, operations, prompts, update, call, lose, answers,
+    setRotation: (due: boolean, next: Carry) => { rotationDue = due; carry = next; },
+    setCleanup: (promise: Promise<void>) => { cleanup = promise; },
+    refusePromptCheck: () => { promptCheck = "sample_error"; },
+    setFinal: (next: Usage["final"]) => { final = next; },
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
     end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
@@ -115,18 +132,20 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
   const submit = (messages: readonly object[], fields: ObjectValue = {}, model = "sample") => {
     const abort = new AbortController();
     const calls: AcpToolUse[] = [];
+    const counts: { readonly inputTokens: number }[] = [];
     const errors: [string, string | undefined][] = [];
     const ends: string[] = [];
     const text: string[] = [];
     const reply: AcpConversationReply<"sample_error"> = {
       signal: abort.signal, streamOpen: () => fields.stream === true && text.length > 0,
+      usage: (sample) => { counts.push(sample); },
       text: (delta) => { text.push(delta); }, tools: (batch) => { calls.push(...batch); },
       end: ({ stopReason }) => { ends.push(stopReason); }, fail: (code, detail) => { errors.push([code, detail]); },
     };
-    return { calls, errors, ends, text, abort,
+    return { calls, counts, errors, ends, text, abort,
       submitted: manager.submit(model, { model, max_tokens: 100, messages, tools: [tool], ...fields }, reply) };
   };
-  return { submit, advance, getPeer, peers, reports, sources, skips, usage };
+  return { submit, endHeldBy: manager.endHeldBy, advance, getPeer, peers, reports, sources, skips, usage };
 };
 
 const begin = async (h: ReturnType<typeof rig>, fields: ObjectValue = {}, text = "start") => {
@@ -136,16 +155,277 @@ const begin = async (h: ReturnType<typeof rig>, fields: ObjectValue = {}, text =
   await tick();
   return { history, reply, peer: h.getPeer(h.peers.length - 1) };
 };
-const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => {
-  const start = await begin(h);
+const held = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void, prompt?: string) => {
+  const start = await begin(h, {}, prompt);
   before?.(start.peer);
   assert.ok(start.peer.call().ok);
   h.advance(10);
   await tick();
   const call = start.reply.calls[0];
   assert.ok(call);
-  return { ...start, id: call.id, history: [...start.history, assistant([call])] };
+  const text = start.reply.text.join("");
+  const blocks = text === "" ? [call] : [{ type: "text", text }, call];
+  return { ...start, id: call.id, history: [...start.history, assistant(blocks)] };
 };
+
+it("returns a prompt check fault for a session with no replacement option", async () => {
+  const h = rig();
+  const first = await begin(h);
+  first.peer.text("answer");
+  first.peer.end();
+  await tick();
+  first.peer.refusePromptCheck();
+
+  const next = h.submit([...first.history, assistant("answer"), user("next")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+
+  assert.deepEqual(next.errors, [["sample_error", undefined]]);
+  assert.deepEqual([h.peers.length, first.peer.prompts.length], [1, 1]);
+});
+
+const oneSlot = { maxConversations: 1, maxActivePrompts: 1 };
+
+for (const limitScope of ["prompt", "reply"] as const) {
+  it(`counts held time only with a prompt deadline: ${limitScope}`, async () => {
+    const h = rig({ limitScope }, { ...oneSlot, requestTimeoutMs: 100 });
+    const { id, history, peer: p } = await held(h);
+    h.advance(100);
+    assert.deepEqual(p.operations, limitScope === "prompt" ? ["cancel", "stop"] : []);
+    assert.deepEqual(p.prompts.map(({ timeout }) => timeout), [limitScope === "prompt" ? 100 : undefined]);
+    if (limitScope === "prompt") return;
+    const resumed = h.submit([...history, user([result(id)])]);
+    assert.ok(resumed.submitted.ok);
+    h.advance(99);
+    assert.deepEqual(resumed.errors, []);
+    h.advance(1);
+    assert.deepEqual(resumed.errors, [["turn_timeout", undefined]]);
+  });
+
+  it(`gives each reply a new output cap and ends at equality: ${limitScope}`, async () => {
+    const h = rig({ limitScope }, { ...oneSlot, maxRunOutputTokens: 3 });
+    const { id, history, peer: p } = await held(h, (p) => p.text("12345678"));
+    const resumed = h.submit([...history, user([result(id)])]);
+    assert.ok(resumed.submitted.ok);
+    await tick();
+    p.text("abcdefghijkl");
+    assert.deepEqual(resumed.text, [limitScope === "prompt" ? "abcd" : "abcdefghijkl"]);
+    assert.deepEqual(resumed.ends, ["max_tokens"]);
+  });
+
+  it(`charges hidden text and tool input only with reply limits: ${limitScope}`, async () => {
+    const h = rig({ limitScope }, { ...oneSlot, maxRunOutputTokens: 2 });
+    const { peer: p, reply } = await begin(h);
+    p.context.onUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "123456" } });
+    p.call();
+    h.advance(10);
+    await tick();
+    assert.deepEqual(reply.text, []);
+    assert.deepEqual(reply.ends, limitScope === "prompt" ? [] : ["max_tokens"]);
+    assert.equal(reply.calls.length, limitScope === "prompt" ? 1 : 0);
+  });
+}
+
+for (const fullSlots of ["refuse", "release_oldest_held"] as const) {
+  it(`frees a held slot only when configured: ${fullSlots}`, async () => {
+    const h = rig({ fullSlots }, oneSlot);
+    const first = await held(h);
+    const gate = deferred<void>();
+    first.peer.setCleanup(gate.promise);
+    const next = h.submit([user("new chat")]);
+    assert.deepEqual(next.submitted, fullSlots === "refuse" ? err("busy") : ok(undefined));
+    await tick();
+    assert.equal(h.peers.length, 1);
+    assert.deepEqual(first.peer.operations, fullSlots === "refuse" ? [] : ["cancel", "stop"]);
+    gate.resolve();
+    await tick();
+    assert.equal(h.peers.length, fullSlots === "refuse" ? 1 : 2);
+    assert.deepEqual(next.errors, []);
+  });
+
+  it(`provides an idle chat slot only when configured: ${fullSlots}`, async () => {
+    const h = rig({ fullSlots }, oneSlot);
+    const first = await begin(h);
+    first.peer.end();
+    await tick();
+    const next = h.submit([user("new chat")]);
+    assert.deepEqual(next.submitted, fullSlots === "refuse" ? err("conversation_cap") : ok(undefined));
+    await tick();
+    assert.deepEqual(first.peer.operations, fullSlots === "refuse" ? [] : ["stop"]);
+  });
+}
+
+it("bounds a wait for an evicted session at five seconds", async () => {
+  const h = rig({ fullSlots: "release_oldest_held" }, oneSlot);
+  const first = await held(h);
+  const gate = deferred<void>();
+  first.peer.setCleanup(gate.promise);
+  const next = h.submit([user("new chat")]);
+  assert.ok(next.submitted.ok);
+  h.advance(4_999);
+  assert.deepEqual(next.errors, []);
+  h.advance(1);
+  assert.deepEqual(next.errors, [["eviction_pending", undefined]]);
+  gate.resolve();
+  await tick();
+  assert.equal(h.peers.length, 1);
+  assert.deepEqual(next.errors, [["eviction_pending", undefined]]);
+});
+
+it("releases a held slot before a new prompt on an idle session", async () => {
+  const h = rig({ fullSlots: "release_oldest_held" }, { maxActivePrompts: 1 });
+  const idle = await begin(h, {}, "first");
+  idle.peer.text("done");
+  idle.peer.end();
+  await tick();
+  const busy = await held(h);
+  const next = h.submit([...idle.history, assistant("done"), user("same chat")]);
+  assert.ok(next.submitted.ok);
+  await tick();
+  assert.deepEqual(busy.peer.operations, ["cancel", "stop"]);
+  assert.equal(idle.peer.prompts.length, 2);
+});
+
+for (const rotation of [false, true]) {
+  it(`rotates a held run and passes its closed carry only when enabled: ${rotation}`, async () => {
+    const h = rig({ rotation }, oneSlot);
+    const first = await held(h);
+    first.peer.setRotation(true, { tokens: 42 });
+    const next = h.submit([...first.history, user([result(first.id, "carry this result")])]);
+    assert.ok(next.submitted.ok);
+    await tick();
+    assert.equal(h.peers.length, rotation ? 2 : 1);
+    if (rotation) {
+      const replacement = h.getPeer(1);
+      assert.deepEqual(replacement.context.carry, { tokens: 42 });
+      assert.match(replacement.prompts[0]?.text ?? "", /carry this result/u);
+      assert.deepEqual(first.peer.answers, []);
+    } else assert.deepEqual(first.peer.answers, [[1, "carry this result"]]);
+  });
+}
+
+for (const usageSource of ["engine", "session"] as const) {
+  it(`uses counts from the configured source at the end of a run: ${usageSource}`, async () => {
+    const h = rig({ usageSource }, oneSlot);
+    const { peer: p, reply } = await begin(h);
+    p.usage(5);
+    assert.deepEqual(h.usage, []);
+    p.end();
+    await tick();
+    assert.deepEqual(reply.ends, ["end_turn"]);
+    assert.deepEqual(p.operations, []);
+    assert.equal(reply.counts.at(-1)?.inputTokens, usageSource === "engine" ? 2 : 30);
+    assert.deepEqual(h.usage, [usageSource === "engine"
+      ? { model: "sample", inputTokens: 2, outputTokens: 5, source: "acp", outcome: "end_turn" }
+      : { model: "sample", inputTokens: 20, outputTokens: 7, cacheReadTokens: 9, cacheWriteTokens: 4,
+        source: "acp", outcome: "end_turn" }]);
+  });
+}
+
+it("records a cancelled run once after cleanup even if the reply cannot write", async () => {
+  const h = rig({ usageSource: "session", reuseAfterCancel: false }, oneSlot);
+  const { peer: p, reply } = await begin(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  reply.abort.abort();
+  p.end("cancelled");
+  await tick();
+  assert.deepEqual(h.usage, []);
+  gate.resolve();
+  await tick();
+  assert.deepEqual(h.usage, [{ model: "sample", inputTokens: 20, outputTokens: 7, cacheReadTokens: 9,
+    cacheWriteTokens: 4, source: "acp", outcome: "cancelled" }]);
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
+});
+
+it("records the counts that the session has if the cleanup passes its bound", async () => {
+  const h = rig({ usageSource: "session" }, oneSlot);
+  const { peer: p } = await begin(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  p.setFinal((estimate) => ({ ...estimate, inputTokens: estimate.inputTokens + 100 }));
+  p.context.onFailure("sample_error");
+  h.advance(4_999);
+  assert.deepEqual(h.usage, []);
+  h.advance(1);
+  assert.deepEqual(h.usage, [{ model: "sample", inputTokens: 128, outputTokens: 0, source: "estimate", outcome: "error" }]);
+  assert.deepEqual(h.submit([user("new chat")]).submitted, err("conversation_cap"));
+  gate.resolve();
+  await tick();
+  assert.equal(h.usage.length, 1);
+  assert.ok(h.submit([user("new chat")]).submitted.ok);
+});
+
+for (const [label, policy] of [["input by default", {}], ["input", { callKey: "input" }], ["id", { callKey: "id" }]] as const) {
+  it(`compares a held call by its ${label} when the client changes the input in its history`, async () => {
+    const h = rig({ ...policy, lostResults: () => "refuse" }, oneSlot);
+    const { history, id } = await held(h);
+    const changed = (name: string) => [history[0] ?? user(""), assistant([{ type: "tool_use", id, name, input: { added: false } }]), user([result(id)])];
+    assert.equal(h.submit(changed("other")).submitted.ok, false);
+    assert.equal(h.submit(changed(tool.name)).submitted.ok, label === "id");
+  });
+}
+
+for (const unmatchedResults of ["keep", "end"] as const) {
+  it(`handles a user message without results after a held call: ${unmatchedResults}`, async () => {
+    const h = rig({ unmatchedResults }, oneSlot);
+    const { history, peer: p } = await held(h);
+    const next = h.submit([...history, user("no result")]);
+    assert.deepEqual(next.submitted, err(unmatchedResults === "keep" ? "conversation_busy" : "tool_results_mismatch"));
+    assert.deepEqual(p.operations, unmatchedResults === "keep" ? [] : ["cancel", "stop"]);
+  });
+
+  it(`checks lost results against the last assistant message only in strict mode: ${unmatchedResults}`, async () => {
+    const h = rig({ unmatchedResults, lostResults: () => "restart" }, oneSlot);
+    const one = { type: "tool_use", id: `${toolIdPrefix}one`, name: tool.name, input: {} };
+    const two = { ...one, id: `${toolIdPrefix}two` };
+    const history = [user("start"), assistant([one, two])];
+    const duplicate = h.submit([...history, user([result(one.id), result(one.id)])]);
+    assert.deepEqual(duplicate.submitted, unmatchedResults === "keep" ? ok(undefined) : err("tool_results_mismatch"));
+    if (unmatchedResults === "keep") return;
+    assert.deepEqual(h.submit([...history, user([result(one.id)])]).submitted, err("tool_results_mismatch"));
+    assert.deepEqual(h.submit([...history, user([result(one.id), result("toolu_unknown")])]).submitted, err("tool_results_mismatch"));
+    assert.deepEqual(h.submit([...history, user("no result")]).submitted, err("tool_results_mismatch"));
+    assert.ok(h.submit([...history, user([result(two.id), result(one.id)])]).submitted.ok);
+    await tick();
+    assert.equal(h.peers.length, 1);
+  });
+}
+
+it("rejects an unknown result and stops the held run in strict mode", async () => {
+  const h = rig({ unmatchedResults: "end" }, oneSlot);
+  const { history, peer: p } = await held(h);
+  const next = h.submit([...history, user([result(`${toolIdPrefix}unknown`)])]);
+  assert.deepEqual(next.submitted, err("tool_results_mismatch"));
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
+});
+
+for (const remember of [false, true]) {
+  it(`remembers a selected refusal before headers only when configured: ${remember}`, async () => {
+    const h = rig({ repeat: "any", rememberFailure: (error: string) => remember && error === "sample_error" }, oneSlot);
+    const { peer: p, reply, history } = await begin(h, { stream: true });
+    p.context.onFailure("sample_error", "fixed refusal");
+    assert.deepEqual(reply.errors, [["sample_error", "fixed refusal"]]);
+    await tick();
+    const expected = { ...err("sample_error"), detail: "fixed refusal", repeat: true };
+    assert.deepEqual(h.submit(history).submitted, remember ? expected : ok(undefined));
+    if (remember) assert.deepEqual(h.submit(history, { stream: true }).submitted, expected);
+    await tick();
+    assert.equal(h.peers.length, remember ? 1 : 2);
+  });
+}
+
+it("only remembers selected failures from a non-stream reply", async () => {
+  const h = rig({ repeat: "any", rememberFailure: (error: string) => error === "sample_error" }, oneSlot);
+  const first = await begin(h, {}, "first");
+  first.peer.context.onFailure("sample_error");
+  await tick();
+  assert.deepEqual(h.submit(first.history).submitted, { ...err("sample_error"), repeat: true });
+  const other = await begin(h, {}, "other");
+  other.peer.context.onFailure("stream_idle");
+  await tick();
+  assert.ok(h.submit(other.history).submitted.ok);
+});
 
 const waitsForInput = {
   bridgeTool: (call) => call?.rawInput !== undefined ? profile.bridgeTool(call, "") : undefined,
@@ -880,6 +1160,49 @@ const search = async (h: ReturnType<typeof rig>, before?: (p: Peer) => void) => 
   return { ...first, replace: () => h.submit(history, { tools: FOUND_TOOLS }) };
 };
 
+it("counts result validation time in the reply deadline for a replacement", async () => {
+  let validate = () => {};
+  const h = rig({ limitScope: "reply" }, { ...oneSlot, requestTimeoutMs: 100 }, {
+    admitResults: () => { validate(); return true; },
+  });
+  const { peer: p, replace } = await search(h);
+  validate = () => { h.advance(100); };
+  assert.deepEqual(replace().submitted, err("turn_timeout"));
+  await tick();
+  assert.deepEqual(p.operations, ["cancel", "stop"]);
+  assert.equal(h.peers.length, 1);
+});
+
+it("keeps one reply deadline while a replacement waits for cleanup", async () => {
+  const h = rig({ limitScope: "reply", fullSlots: "release_oldest_held" }, { ...oneSlot, requestTimeoutMs: 100 });
+  const { peer: p, replace } = await search(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  const next = replace();
+  assert.ok(next.submitted.ok);
+  h.advance(99);
+  assert.deepEqual(next.errors, []);
+  h.advance(1);
+  assert.deepEqual(next.errors, [["turn_timeout", undefined]]);
+  gate.resolve();
+  await tick();
+  assert.equal(h.peers.length, 1);
+});
+
+it("passes the stopped session carry on a tool-search replacement", async () => {
+  const h = rig({ rotation: true }, oneSlot);
+  const { peer: p, replace } = await search(h);
+  const gate = deferred<void>();
+  p.setCleanup(gate.promise);
+  assert.ok(replace().submitted.ok);
+  await tick();
+  assert.equal(h.peers.length, 1);
+  p.setRotation(false, { tokens: 75 });
+  gate.resolve();
+  await tick();
+  assert.deepEqual(h.getPeer(1).context.carry, { tokens: 75 });
+});
+
 it("keeps earlier output out of the replacement prompt outcome and usage estimate", async () => {
   const h = rig({ restartKeepsLimits: true, classifyEnd: (end, { textBytes, calls }) =>
     textBytes === 0 && calls === 0 ? err("sample_error") : ok(end) });
@@ -926,6 +1249,36 @@ for (const kind of ["reported", "held"] as const) {
     assert.deepEqual(next.errors, []);
   });
 }
+
+it("ends only the held run that owns a result of the refused body, one time, and frees its slot", async () => {
+  const h = rig({ usageSource: "session" });
+  const first = await held(h);
+  const second = await held(h, undefined, "other");
+  const body = { model: "sample", max_tokens: 100, tools: [tool], messages: [...first.history, user([result(first.id)])] };
+  h.endHeldBy(body);
+  h.endHeldBy(body);
+  await tick();
+  assert.deepEqual([first.peer.operations, second.peer.operations], [["cancel", "stop"], []]);
+  assert.deepEqual([h.usage.map((sample) => object(sample)?.outcome), h.reports], [["cancelled"], []]);
+  // Both slots were full. The next request starts at once and evicts nothing.
+  await begin(h, {}, "next");
+  assert.deepEqual([h.peers.length, second.peer.operations], [3, []]);
+});
+
+it("ends no held run for a body with no live result of it", async () => {
+  const h = rig();
+  const { history, id, peer: p } = await held(h);
+  const answered = [...history, user([result(id)])];
+  const bodies = [undefined, null, [], "text", 1, {}, { messages: null }, { messages: [null] },
+    { model: "sample", max_tokens: 100, messages: [...answered, assistant("later"), user("text")] },
+    { model: "sample", max_tokens: 100, messages: [...history, user("text")] },
+    { model: "sample", max_tokens: 100, messages: [...history, user([result(`${toolIdPrefix}${"f".repeat(32)}`)])] }];
+  for (const body of bodies) assert.doesNotThrow(() => h.endHeldBy(body));
+  assert.deepEqual(p.operations, []);
+  assert.ok(h.submit(answered).submitted.ok);
+  h.endHeldBy({ model: "sample", max_tokens: 100, messages: answered });
+  assert.deepEqual(p.operations, []);
+});
 
 it("starts one replacement with full history and the remaining time budget", async () => {
   const cleanup = deferred<void>();

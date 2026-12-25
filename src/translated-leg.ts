@@ -333,7 +333,7 @@ export const streamFrames = async (res: ServerResponse, options: Omit<FrameSinkO
   }
 };
 
-export const collectFrames = async (res: ServerResponse, options: CollectFramesOptions, streams: FramePipeline,
+const collectFrames = async (res: ServerResponse, options: CollectFramesOptions, streams: FramePipeline,
   signal: AbortSignal, replyError: ReplyError): Promise<void> => {
   const frames: string[] = [];
   let aggregateSize = 0;

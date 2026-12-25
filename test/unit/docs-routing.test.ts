@@ -228,6 +228,7 @@ it("TP-148 and TP-180 keep the README in sync with the login notice", async t =>
     platform: process.platform, cwd: home, env: { SUBSWITCH_CONFIG: configFile }, isTTY: false,
     fs: makeRealFsDeps({ privateTarget: true }), validateConfig: () => true, serviceConfigPath: () => undefined,
     prompts: unexpected, store: unexpected, readBack: unexpected, checkAgyVersion: unexpected,
+    withCursorHost: unexpected,
     write: line => lines.push(line), devin: { stateDir: home, runner: unexpected },
   });
   assert.equal(result, 1);
@@ -327,7 +328,7 @@ it("lists each provider sign-in command", () => {
     "| Codex | `codex login` |",
     "| Kimi (global) | `kimi login` |",
     "| Kimi (mainland China) | `kimi login --region mainland-cn` |",
-    "| Cursor | `agent login` |",
+    "| Cursor | `subswitch login cursor` |",
   ]);
 });
 
@@ -340,7 +341,7 @@ it("lists the Cursor billing groups and the rules for paid models", () => {
     "| Gemini 4 Carbon and Neon | Paid only |",
     "To use a verified paid model, set `providers.cursor.allowPaidModels` to `true`",
     "Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.",
-    "The relay checks the final CLI ID after effort selection.",
+    "The relay checks the final model ID after effort selection.",
   ]);
   assertClaims("### Config reference", ["| `providers.cursor.allowPaidModels` | `false` |"]);
 });
@@ -352,7 +353,7 @@ it("describes auto mode and the explicit off key for each auto provider", () => 
     "Remove the block to return to auto mode.",
   ]);
   assertClaims("## Kimi Code (Kimi CLI sign-in)", ["`providers.kimi.enabled: false` to turn Kimi off"]);
-  assertClaims("## Cursor (CLI)", ["`providers.cursor.enabled: false` to turn Cursor off"]);
+  assertClaims("## Cursor (Grok Build SDK)", ["`providers.cursor.enabled: false` to turn Cursor off"]);
 });
 
 it("describes project alias overrides and alias shadow warnings", () => {
@@ -400,7 +401,7 @@ it("documents the restart command, drain bound, Cursor limit, and fixed exit cod
   assertClaims("### Restart a relay", [
     "subswitch restart [--port N] [--by label]", "900 seconds", "launchd", "0.14.0",
     "Restart when no session is busy.", "A restart does not move open Cursor chats.",
-    "A Cursor tool result for the old chat gets HTTP 400 from the new relay. Start a new chat, or use `/compact`.",
+    "At the next message or tool result, the new relay starts a new Cursor chat with the full history as text.",
   ]);
   for (const text of [section("### CLI reference"), exitCodes]) {
     for (const code of [0, 1, 3, 4]) assert.match(text, new RegExp(`\\| \`restart\` \\| [^|]+ \\| ${code} \\|`));
@@ -409,8 +410,20 @@ it("documents the restart command, drain bound, Cursor limit, and fixed exit cod
   assert.match(exitCodes, /launchd/);
 });
 
-it("states when Cursor needs a fresh chat and which CLI can stop the relay", () => {
-  assertClaims("### Cursor requests and recovery", ["If an effort change selects another CLI ID, start a fresh chat."]);
+it("tells how to sign in to Cursor, how long it holds and how to end it", () => {
+  assertClaims("### Cursor sign-in", [
+    "Sign in one time with this command in your own terminal: ```sh subswitch login cursor ```",
+    "The sign-in is valid for 90 days. Then run the same command again.",
+    "Set `CURSOR_API_KEY` in the environment of the relay",
+    "There is no logout command.",
+  ]);
+});
+
+it("states when a new Cursor conversation starts and which CLI can stop the relay", () => {
+  assertClaims("### Cursor requests and recovery", [
+    "In these cases, Subswitch starts a new Cursor conversation and sends the full history as text.",
+    "another model or another effort",
+  ]);
   assertClaims("### CLI reference", [
     "A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it.",
     "Use the 0.15.0 CLI to stop that relay.",

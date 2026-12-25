@@ -5,9 +5,8 @@ import {
   isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, supportedCliVersion, type CliBinaryFs, type CliBinaryStat,
 } from "./cli-binary.js";
 import {
-  readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup, type createCliGroupOwner,
+  cliChildEnv, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup, type createCliGroupOwner,
 } from "./cli-process.js";
-import { cliChildEnv } from "./cursor-runner.js";
 import { DEVIN_CONFIG_PATH, DEVIN_MIN_VERSION, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_LINE, DEVIN_VERSION_MAX_BYTES,
   DEVIN_VERSION_TIMEOUT_MS, DEVIN_STATUS_MAX_BYTES } from "./devin-contract.js";
 import { isDevinModelId } from "./devin-models.js";

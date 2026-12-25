@@ -1,10 +1,13 @@
-import type { Stats } from "node:fs";
+import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
 import { xdgBaseDir } from "../config.js";
 import { err, ok, type Result } from "../result.js";
 
 export type StateDirFault = "state_folder_not_private" | "state_folder_unavailable";
+export type StateRepositoryFault = "state_in_repository" | "state_folder_unavailable";
+
+const MAX_STATE_DEPTH = 128;
 
 /**
  * A folder is private when it is a real folder and not a symbolic link, has no group or
@@ -38,6 +41,39 @@ export const ensureStateDir = async (path: string): Promise<Result<string, State
   try {
     await mkdir(path, { recursive: true, mode: 0o700 });
     return isPrivateFolder(await lstat(path)) ? ok(path) : err("state_folder_not_private");
+  } catch {
+    return err("state_folder_unavailable");
+  }
+};
+
+/**
+ * Refuse a state path that is inside a git repository. The path does not have to exist.
+ * Check both the given path and the real ancestors of its nearest existing folder.
+ */
+export const checkStateOutsideRepository = (stateDir: string): Result<void, StateRepositoryFault> => {
+  if (!isAbsolute(stateDir) || stateDir.includes("\0")) return err("state_folder_unavailable");
+  let canonical: string | undefined;
+  const scan = (start: string, findCanonical: boolean): Result<void, StateRepositoryFault> => {
+    let path = start;
+    for (let depth = 0; depth < MAX_STATE_DEPTH; depth++) {
+      if (lstatSync(join(path, ".git"), { throwIfNoEntry: false }) !== undefined) return err("state_in_repository");
+      if (findCanonical && canonical === undefined && lstatSync(path, { throwIfNoEntry: false }) !== undefined) {
+        const real = realpathSync(path);
+        if (!lstatSync(real).isDirectory()) return err("state_folder_unavailable");
+        canonical = real === path ? start : real;
+      }
+      const parent = dirname(path);
+      if (parent === path) return ok(undefined);
+      path = parent;
+    }
+    return err("state_folder_unavailable");
+  };
+  const given = normalize(stateDir);
+  try {
+    const checked = scan(given, true);
+    if (!checked.ok) return checked;
+    if (canonical === undefined) return err("state_folder_unavailable");
+    return canonical === given ? ok(undefined) : scan(canonical, false);
   } catch {
     return err("state_folder_unavailable");
   }

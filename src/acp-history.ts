@@ -8,8 +8,8 @@ import { err, ok, type Result } from "./result.js";
 import { onlyFoundToolsAdded, readToolSearch, toolReferenceSchema, withReferenceText,
   type OfferedList, type ToolResultContent, type ToolSearch } from "./tool-search.js";
 
-// Project only fields used by the route. Effort selects a declared CLI ID.
-export const acpRequestSchema = AnthropicRequestSchema.pick({
+// Project only fields used by the route. Effort selects a declared model ID.
+const acpRequestSchema = AnthropicRequestSchema.pick({
   model: true, messages: true, system: true, tools: true, stream: true,
 }).strip().extend({
   max_tokens: z.int().positive(),
@@ -23,7 +23,7 @@ const mediaKind = (block: unknown): "image" | "document" | undefined => {
   return block.type === "image" || block.type === "document" ? block.type : undefined;
 };
 
-export const unsupportedMedia = (messages: readonly AnthropicMessage[]) => {
+const unsupportedMedia = (messages: readonly AnthropicMessage[]) => {
   // The relay caps the buffered body before it passes parsed messages to this function.
   for (const { role, content } of messages) {
     if (typeof content === "string") continue;
@@ -83,43 +83,8 @@ const toolResult = z.object({ type: z.literal("tool_result"), tool_use_id: z.str
   content: z.union([z.string(), z.array(z.discriminatedUnion("type", [text, toolReferenceSchema]))]).optional(), is_error: z.boolean().optional() });
 const thinking = z.object({ type: z.enum(["thinking", "redacted_thinking"]) });
 const content = z.discriminatedUnion("type", [text, toolUse, toolResult, thinking]);
-export { content as historyBlockSchema, text as textBlockSchema, toolResult as toolResultSchema };
 
-/** Pass the route's canonical model ID, not the requested alias. */
-export const hashHistory = (model: string, messages: readonly AnthropicMessage[]): Result<string, "history_mismatch"> => {
-  const normalized = [];
-  for (const message of messages) {
-    if (message.role !== "user" && message.role !== "assistant" && message.role !== "system") return err("history_mismatch");
-    const blocks = [];
-    for (const block of blocksOf(message)) {
-      const parsed = content.safeParse(block);
-      if (!parsed.success) return err("history_mismatch");
-      const value = parsed.data;
-      switch (value.type) {
-        case "text":
-        case "tool_use":
-          blocks.push(value);
-          break;
-        case "tool_result":
-          blocks.push({ type: value.type, tool_use_id: value.tool_use_id,
-            ...(value.content === undefined ? {} : { content: value.content }) });
-          break;
-        case "thinking":
-        case "redacted_thinking":
-          break;
-        default: {
-          const exhaustive: never = value;
-          return exhaustive;
-        }
-      }
-    }
-    normalized.push([message.role, blocks]);
-  }
-  const digest = digestJson([model, normalized]);
-  return digest === undefined ? err("history_mismatch") : ok(digest);
-};
-
-/** Pass the exact system text written for the CLI. */
+/** Pass the exact system text of the request. */
 export const systemDigest = (systemText: string): string =>
   sha256(JSON.stringify(systemText));
 

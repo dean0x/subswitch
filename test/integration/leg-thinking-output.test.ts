@@ -1,21 +1,19 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { z } from "zod";
-import type { CursorRunner } from "../../src/cursor-runner.js";
 import type { KimiTokenRecord } from "../../src/kimi-native-store.js";
-import { ok } from "../../src/result.js";
 import type { ProviderDeps } from "../../src/server.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
-import { assistant, init, result, thinking } from "../fixtures/cursor-events.js";
+import { modelCallCompleted, textDelta, thinkingDelta } from "../fixtures/cursor-sdk-events.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { cleanUp } from "../helpers/clean-up.js";
-import { signedInProcess } from "../helpers/cursor-fake-agent.js";
+import { installCursorHost, type FakeSdkInstall } from "../helpers/cursor-fake-sdk.js";
+import { realHostDeps, script } from "../helpers/cursor-leg-fixture.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 const TEXT = "Visible reply sentinel";
@@ -24,6 +22,7 @@ const SIGNATURE = "fabricated+/signature==";
 
 interface LegFixture {
   readonly model: string;
+  readonly prompt?: string;
   readonly providers: Record<string, unknown>;
   readonly providerDeps?: ProviderDeps;
 }
@@ -84,24 +83,16 @@ const together = async (t: TestContext): Promise<LegFixture> => {
   } };
 };
 
+let install: FakeSdkInstall | undefined;
+after(() => install?.remove());
+
 const cursor = async (t: TestContext): Promise<LegFixture> => {
+  install ??= installCursorHost();
   const root = await privateFolder(t);
-  const stateDir = join(root, "state");
-  const entryPath = join(root, "entry.js");
-  await mkdir(stateDir, { mode: 0o700 });
-  await writeFile(entryPath, "// Fixture entry.\n");
-  const events = [init, thinking(THOUGHT), assistant(TEXT), result].map(event => `${JSON.stringify(event)}\n`);
-  const runner: CursorRunner = { start: ({ kind }) => {
-    if (kind === "status") return ok(signedInProcess());
-    return ok({
-      stdin: new Writable({ write(_chunk, _encoding, done) { done(); } }),
-      stdout: Readable.from(kind === "run" ? events : []),
-      stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup: () => {},
-    });
-  } };
-  return { model: "cursor:composer-2.5", providers: { cursor: {} }, providerDeps: {
-    cursor: { prepare: async () => ok({ stateDir, entryPath, runnerFor: () => runner }) },
-  } };
+  return { model: "cursor:composer-2.5", providers: { cursor: {} },
+    // The prompt is the list of steps for the fake SDK in the real host process.
+    prompt: script(["update", thinkingDelta(THOUGHT)], ["update", textDelta(TEXT)], ["update", modelCallCompleted()]),
+    providerDeps: { cursor: realHostDeps(t, install, root, join(root, "cache")).deps } };
 };
 
 const Block = z.object({ type: z.string(), text: z.string().optional() });
@@ -145,14 +136,14 @@ const assertAggregate = async (response: Response) => {
 for (const [leg, start] of Object.entries({ codex, kimi, together, cursor })) {
   for (const stream of [true, false]) {
     test(`${leg} keeps reasoning out of the ${stream ? "stream" : "aggregate"} Messages reply`, async t => {
-      const { model, providers, providerDeps } = await start(t);
+      const { model, providers, providerDeps, prompt = "Hello" } = await start(t);
       const anthropic = await startFakeUpstream((_req, res) => res.writeHead(418).end());
       cleanUp(t, anthropic.close);
       const proxy = await startSubswitch({ anthropic: { baseUrl: anthropic.url }, providers },
         providerDeps === undefined ? {} : { providerDeps });
       cleanUp(t, proxy.close);
       const response = await fetch(`${proxy.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, stream, max_tokens: 128, messages: [{ role: "user", content: "Hello" }] }),
+        body: JSON.stringify({ model, stream, max_tokens: 128, messages: [{ role: "user", content: prompt }] }),
         signal: AbortSignal.timeout(5000),
       });
       assert.equal(response.status, 200);

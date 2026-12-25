@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readdir, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { z } from "zod";
 import { MAX_CONFIG_BYTES } from "../../src/config.js";
@@ -11,13 +11,14 @@ import { SUBSWITCH_VERSION } from "../../src/version.js";
 import {
   cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild, type CliChildResult,
 } from "../helpers/cli-child.js";
+import { cursorFolders } from "../helpers/cursor-command.js";
 
 const ISO = z.iso.datetime();
 const reportSchema = z.strictObject({
   schema: z.literal(1), version: z.literal(SUBSWITCH_VERSION), checkedAt: ISO,
   providers: z.array(z.strictObject({
     id: z.string(), enabled: z.boolean(), state: z.enum(["signed_in", "signed_out", "expired", "unknown", "not_checked", "removed"]),
-    expiresAt: ISO.nullable(), renewable: z.boolean(),
+    expiresAt: ISO.nullable(), renewable: z.boolean(), sdk: z.enum(["present", "absent", "incompatible", "unknown"]).optional(),
   })),
 });
 const report = (result: CliChildResult) => {
@@ -28,6 +29,8 @@ const report = (result: CliChildResult) => {
 };
 const row = (id: string, enabled: boolean, state: string, expiresAt: string | null = null, renewable = false) =>
   ({ id, enabled, state, expiresAt, renewable });
+// The SDK counts only in an install of npm. This checkout is not one.
+const cursorRow = (enabled: boolean, state: string) => ({ ...row("cursor", enabled, state), sdk: "absent" });
 const args = ["doctor", "--json"];
 const fixture = async (t: TestContext) => {
   const folders = await cliChildFolders();
@@ -40,59 +43,50 @@ const fixture = async (t: TestContext) => {
 const fakeAccess = randomUUID();
 const fakeRefresh = randomUUID();
 const fakeAccount = "fixture-account-marker";
-const cursorService = "cursor-access-token";
-const cursorAccount = "cursor-user";
 
 for (const [enabled, devinData, devinState] of [[false, undefined, "not_checked"], [true, undefined, "not_checked"],
   [false, "relative", "signed_in"], [false, "absolute", "signed_out"]] as const) {
-  it(`${devinData === undefined ? "" : "TP-20 TP-35 TP-36: "}reports local presence without a CLI (Cursor: ${enabled}, Devin data: ${devinData})`, async (t) => {
+  it(`reports local presence with one check of the Cursor sign-in file, no Keychain call and only the Ollama probe (Cursor enabled: ${enabled}, Devin data: ${devinData})`, async (t) => {
     const { folders, configure, opts } = await fixture(t);
-    const marker = join(folders.home, ".cursor");
+    const marker = folders.cacheHome;
     const pathDir = join(marker, "fixture-path-marker");
     const credentials = join(pathDir, "credentials");
     const kimi = join(credentials, KIMI_REGION_TABLE.global.credentialFile);
     const codex = join(pathDir, "codex.json");
-    const cursor = join(marker, "auth.json");
-    const binaryPath = join(pathDir, "cursor-agent");
+    const cursor = cursorFolders(folders).authFile;
     const expires_at = 2_000_000_000;
     await mkdir(credentials, { recursive: true, mode: 0o700 });
     await writeFile(kimi, JSON.stringify({ access_token: fakeAccess, refresh_token: fakeRefresh,
       expires_at, expires_in: 3600, token_type: "Bearer", scope: "kimi-code" }), { mode: 0o600 });
     await writeFile(codex, JSON.stringify({ tokens: { access_token: fakeAccess, refresh_token: fakeRefresh, account_id: fakeAccount } }));
-    await writeFile(cursor, fakeAccess);
-    await writeFile(binaryPath, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    await symlink(binaryPath, join(pathDir, "agent"));
+    await mkdir(dirname(cursor), { recursive: true, mode: 0o700 });
+    await writeFile(cursor, fakeAccess, { mode: 0o600 });
     const dataHome = devinData === "absolute" ? pathDir : join(folders.home, ".local", "share");
     const devinFolder = join(dataHome, "devin"), devinFile = join(devinFolder, "credentials.toml");
     if (devinData !== undefined) await mkdir(devinFolder, { recursive: true, mode: 0o700 });
     if (devinState === "signed_in") await writeFile(devinFile, fakeAccess);
     const devin = { enabled: true, binaryPath: join(pathDir, "devin-bin") };
     await configure({ providers: {
-      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {}, ollama: {} } : {}),
+      codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: {}, agy: {}, ollama: {} } : {}),
       ...(devinData === undefined ? {} : { devin }),
     } });
     const result = await runCliChild(folders, args, { ...opts, recordFsUnder: devinData === "relative" ? dataHome : marker, env: { ...opts.env, PATH: pathDir,
       WINDSURF_API_KEY: fakeAccess, XDG_DATA_HOME: devinData === "absolute" ? pathDir : ".relative" } });
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
-      row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
+      row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), cursorRow(enabled, "signed_in"),
       row("zai", false, "not_checked"),
       row("agy", enabled, "not_checked"), row("ollama", enabled, enabled ? "signed_out" : "not_checked"), row("devin", devinData !== undefined, devinState),
     ]);
     const calls = await readExecLog(folders);
-    const login = join(folders.home, "Library", "Keychains", "login.keychain-db");
-    const probe = (service: string, account: string) => `keychain ${JSON.stringify(["find-generic-password", "-s", service, "-a", account, login])}`;
-    assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(),
-      [probe(cursorService, cursorAccount)]);
-    assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)).sort(),
-      ["execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
-    if (devinData !== "relative") assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
+    assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.|keychain )/.test(line)), enabled ? ["network Ollama refused"] : []);
+    if (devinData !== "relative") assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs.lstatSync ${cursor}`]);
+    if (devinData !== "relative") assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
     assert.deepEqual(calls.filter(line => line.endsWith(` ${devinFile}`)),
       devinData === undefined ? [] : [`fs/promises.lstat ${devinFile}`]);
     assert.ok(!calls.some(line => line.includes(devin.binaryPath)));
-    if (devinData !== "relative") assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
-    assert.ok(!calls.some(line => line.includes(binaryPath) || line.endsWith(` ${join(pathDir, "agent")}`) || line.includes(".mkdir")));
-    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, cursorService, cursorAccount]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
+    assert.ok(!calls.some(line => line.includes(".mkdir")));
+    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
   });
 }
 
@@ -117,7 +111,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
-    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
+    row("gemini", false, "removed"), cursorRow(false, "signed_out"), row("zai", false, "not_checked"),
     row("agy", false, "not_checked"), row("ollama", false, "not_checked"), row("devin", false, "not_checked")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");

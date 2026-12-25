@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { buildTestDeps, missingCursorBinaryDeps } from "../helpers/server-deps.js";
+import { missingCursorSdkDeps } from "../helpers/cursor-fake-host.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 
 function parsed(input: object) {
   const result = loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify(input) });
@@ -30,6 +31,7 @@ function fixture(initial: object = {}, portOverride?: number, options?: Paramete
 }
 
 const restart = "level=info event=config_restart_required";
+const ignoredPath = "level=warn event=cursor_binary_path_ignored path=providers.cursor.binaryPath";
 const routePolicy = { clients: ["claude-code"], primary: { profile: "fixture", model: "gpt-6.2-sol", effort: "high" } };
 const profile = { provider: "codex", product: "chatgpt-codex", billing: "subscription", account: "fixture",
   credential: { kind: "native-oauth", authFile: "/synthetic/auth.json" } };
@@ -163,9 +165,20 @@ it("rejects a hot alias that conflicts with a restart-only route", () => {
   assert.deepEqual(lines, []);
 });
 
+it("gives no binaryPath warning for a reload that serve refuses", () => {
+  const { reload, lines } = fixture();
+  // The file is valid, but its redirect names a provider with no block.
+  const refused = reload({ providers: { cursor: { binaryPath: "/unused/fixture" } },
+    modelRedirects: { "claude-opus-5-5": { target: "kimi:kimi-for-coding" } } });
+  assert.deepEqual([refused.ok, refused.ok ? undefined : refused.error], [false, "schema"]);
+  assert.deepEqual(lines, []);
+  assert.equal(reload({ providers: { cursor: { binaryPath: "/unused/fixture" } } }).ok, true);
+  assert.deepEqual(lines, [ignoredPath]);
+});
+
 it("keeps the restart settings after the first Cursor start attempt", async t => {
   const { deps, reload, lines } = fixture({ providers: { cursor: { allowPaidModels: false, maxConcurrentRuns: 1 } } }, 22001,
-    { providerDeps: { cursor: missingCursorBinaryDeps } });
+    { providerDeps: { cursor: missingCursorSdkDeps() } });
   t.after(deps.shutdownProviders);
   assert.ok(deps.recordBoundPort);
   deps.recordBoundPort(22001);
@@ -175,14 +188,14 @@ it("keeps the restart settings after the first Cursor start attempt", async t =>
   const beforeStart = reload(changed);
   assert.equal(beforeStart.ok, true);
   assert.deepEqual(beforeStart.value.config.providers.cursor, parsed(changed).config.providers.cursor);
-  assert.deepEqual(lines, []);
+  assert.deepEqual(lines.splice(0), [ignoredPath]);
 
   const req = new IncomingMessage(new Socket());
   const res = new ServerResponse(req);
   const body = { model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture" }] };
   await deps.providers.cursor.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, "composer-2.5");
   assert.equal(res.statusCode, 503);
-  const startup = "level=warn event=cursor_binary_missing";
+  const startup = "level=warn event=cursor_sdk_missing";
   assert.deepEqual(lines, [startup]);
 
   const auto = reload({ hints: { notEnabled: "Ask about {id}." } });
@@ -203,8 +216,8 @@ it("keeps the restart settings after the first Cursor start attempt", async t =>
   });
   assert.notEqual(on.value.providers.cursor, deps.providers.cursor);
   assert.equal(on.value.providers.cursor.close, deps.providers.cursor.close);
-  assert.deepEqual(lines, [startup, restart, restart]);
+  assert.deepEqual(lines, [startup, restart, restart, ignoredPath]);
   const unchanged = reload({ providers: { cursor: { allowPaidModels: true, maxConcurrentRuns: 1 } } });
   assert.equal(unchanged.ok, true);
-  assert.deepEqual(lines, [startup, restart, restart]);
+  assert.deepEqual(lines, [startup, restart, restart, ignoredPath]);
 });

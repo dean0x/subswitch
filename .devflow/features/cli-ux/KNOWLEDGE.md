@@ -24,7 +24,7 @@ updated: 2026-12-21
 - **KB-INV-11** `modelRedirects` comes only from the user config or a `SUBSWITCH_CONFIG` file. `PROJECT_REFUSED_KEYS` in `src/config.ts` refuses it in a project file. If an enabled rule fails target resolution, `vetConfig` stops `serve`, and doctor fails. The relay skips target resolution for disabled rules.
 - **KB-INV-12** An active redirect makes its target provider `optedIn` for doctor. A missing or broken credential for that target is a failure, not an informational row. An enabled rule that does not resolve is a `redirect:` FAIL row.
 - **KB-INV-13** `npm run probe:redirect` keeps its bounds. `--live` refuses under CI, without a TTY on stdin and stdout, and without the typed cap phrase. The transport sends at most `CODEX_CAP` Codex requests, with no retry and no token refresh, and only after `Probe.identify` accepts the exact parent turn shape.
-- **KB-AP-1** Do not add a second provider block check. For serve, text `doctor` and `models`, require `active` before sign-in file calls, provider commands or host probes. `doctor --json` can read the Kimi file, check Cursor Keychain item attributes and make one Cursor sign-in file `lstat`. It skips Gemini and the Cursor CLI. Only enabled Ollama gets a bounded loopback probe. Enablement stays fixed.
+- **KB-AP-1** Do not add a second provider block check. For serve, text `doctor` and `models`, require `active` before sign-in file calls, provider commands or host probes. `doctor --json` can read the Kimi file, check `CURSOR_API_KEY`, make one `lstat` of the stored Cursor sign-in, and check the files of the Cursor SDK without loading it. It skips Gemini and does not start the Cursor SDK host. Only enabled Ollama gets a bounded loopback probe. Enablement stays fixed.
 - **KB-AP-2** Do not write a "no file call" CLI test without a positive control. Use `recordFsUnder` in `test/helpers/cli-child.ts` and also run the same command with the block, so you see the recorder log the read.
 - **KB-INV-14** `formatPrimary` shows `source (N fallbacks)` and adds `, off` if disabled. The serve banner and doctor list active file targets in order and mark metered targets. Health gives the count and can give the Anthropic state, but never gives primary target IDs. Health and `models --json` report `claudeModel` for named rules, even if off. The banner, doctor and health omit default `triggers`.
 - **KB-INV-15** The doctor restart hint compares file and live summaries after it drops live `state` (`redirectDoctorRows`). A change to `triggers` or `claudeModel` gives the hint. A fallback target list change with the same count gives no hint because health has no primary target IDs.
@@ -407,7 +407,7 @@ A stop signal before commit cancels the handover. The old relay stops after the 
 
 **KB-INV-4, KB-INV-5, KB-AP-1 — The serve banner separates auto, off and configured states.**
 For Kimi and Cursor, auto shows `(auto)` and off shows `(not turned on)`. Neither state shows a host. The Gemini banner uses `(removed)` with zero models and lists any supplied keys as ignored.
-A configured row shows its host or `Cursor CLI`. The Cursor count uses compiled versions that the policy permits.
+A configured row shows its host or `Grok Build SDK`. The Cursor count uses compiled versions that the policy permits.
 Health reports `configured: false` in auto and off mode and does not check the sign-in file.
 Codex and Together always show their hosts.
 

@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DEFAULT_PORT, userConfigPath } from "../../src/config.js";
 import { classifyRelay, readRelayRecord } from "../../src/relay-record.js";
 import { cliChildCommand, cliChildFolders, type CliChildFolders } from "./cli-child.js";
+import type { FakeSdkServeInstall } from "./cursor-fake-sdk.js";
 import { reserveTestPort } from "./test-port.js";
 
 export interface RelayChildOptions {
@@ -16,6 +17,8 @@ export interface RelayChildOptions {
   /** A path below the test home, relative to that home or absolute. */
   readonly recordFsUnder?: string;
   readonly offlineDarwin?: boolean;
+  /** Start the program of this install. The child can start only its SDK host. */
+  readonly install?: Pick<FakeSdkServeInstall, "cli" | "entry">;
   readonly detach?: boolean;
   /** Use the implicit user config and omit --port from the detach launcher. */
   readonly portFromConfig?: boolean;
@@ -153,6 +156,7 @@ export async function startRelayChild(options: RelayChildOptions = {}): Promise<
     const childOptions = {
       env: portFromConfig ? { ...extraEnv, SUBSWITCH_CONFIG: "" } : extraEnv ?? {},
       offlineDarwin: options.offlineDarwin === true,
+      ...(options.install === undefined ? {} : { entry: options.install.cli, allowNodeArgs: [options.install.entry] }),
       ...(options.recordFsUnder === undefined ? {} : { recordFsUnder: resolve(folders.home, options.recordFsUnder) }),
     };
     const command = cliChildCommand(folders, cliArgs, childOptions);

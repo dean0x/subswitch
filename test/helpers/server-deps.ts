@@ -65,10 +65,11 @@ export const refusingProviderDeps = (refused: string[]) => ({
     },
   },
   cursor: {
-    prepare: async (_port: number) => {
-      refused.push("cursor.prepare");
+    createHost: () => {
+      refused.push("cursor.createHost");
       throw new Error("Unexpected Cursor start: inject the Cursor deps");
     },
+    stateDir: "/unused-fixture", clock: { now: () => 0, after: () => () => {} },
   },
   agy: {
     prepare: async () => {
@@ -82,10 +83,6 @@ export const refusingProviderDeps = (refused: string[]) => ({
   } },
   ollama: refusingOllamaDeps(refused),
 } satisfies ProviderDepsById);
-
-export const missingCursorBinaryDeps = {
-  prepare: async () => err("binary_missing"),
-} satisfies ProviderDepsById["cursor"];
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 

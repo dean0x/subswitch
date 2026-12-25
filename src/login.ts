@@ -3,6 +3,8 @@ import type { DevinCommandDeps } from "./devin-runner.js";
 import { runAgyLogin } from "./agy-login.js";
 import type { AgyRunner } from "./agy-runner.js";
 import { apiKeyEnvPresence, isApiKeyFormat, type ApiKeySpec } from "./api-key-reader.js";
+import { runCursorLogin } from "./cursor-login.js";
+import type { CursorHost } from "./cursor-host.js";
 import { isKeychainWriteKey, type KeychainWriteError } from "./api-key-store.js";
 import {
   ACCEPT_TERMS, NOTHING_CHANGED, acceptsTerms, otherServiceConfig, planLoginConfig, readLoginConfig, saveLoginConfig, selectLoginConfigPath,
@@ -19,6 +21,8 @@ export interface LoginDeps extends LoginConfigDeps {
   readonly store: (key: string, spec: ApiKeySpec) => Promise<Result<void, KeychainWriteError>>;
   readonly readBack: (spec: ApiKeySpec) => Promise<string | undefined>;
   readonly checkAgyVersion: (binaryPath: string | undefined) => ReturnType<AgyRunner["checkVersion"]>;
+  /** Give the task an SDK host. The host is gone at the end of the promise. */
+  readonly withCursorHost: <T>(task: (host: Pick<CursorHost, "login">) => Promise<T>) => Promise<T>;
   readonly devin?: DevinCommandDeps;
   readonly write: (line: string) => void;
 }
@@ -103,6 +107,7 @@ const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise
 const LOGIN_PROVIDERS = [
   { name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin },
   { name: "agy", flags: [ACCEPT_TERMS], run: runAgyLogin },
+  { name: "cursor", flags: [], run: runCursorLogin },
   { name: "devin", flags: [ACCEPT_TERMS], run: runDevinLogin },
 ] as const satisfies readonly LoginProvider[];
 

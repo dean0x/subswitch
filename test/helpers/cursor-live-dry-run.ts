@@ -1,87 +1,89 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { TestContext } from "node:test";
-import { main, runCheck } from "../../e2e/gates/cursor-live-check.js";
-import { assistant, claudeReadText, init, liveTool, mcp, result, tool } from "../fixtures/cursor-events.js";
-import { writeFakeCursorAgent } from "./cursor-fake-agent.js";
+import { fileURLToPath } from "node:url";
+import { runCheck, type CheckOptions } from "../../e2e/gates/cursor-live-check.js";
+import { LOOKUP_TOOL } from "../../e2e/gates/cursor-live-scenarios.js";
+import { CHAIN } from "../../e2e/gates/cursor-live-work.js";
+import { installCursorServe, type FakeSdkSendScript } from "./cursor-fake-sdk.js";
+import { writeSignIn } from "./cursor-host-child.js";
 
-export const answered = { failure: null, code: 0, signal: null, answer: "result" };
-export const refusalScenarios = ["auth", "endpoint", "loopback_cap", "claude_cap", "after_stop", "body"] as const;
-type ClientScenario = (typeof refusalScenarios)[number] | "paid-cap" | "invalid-retry";
-type Variant = "builtin" | "builtin-self-exit" | "extra-read" | "read-input" | "read-type" | "read-path" | "read-extra" | "reply-bytes" |
-  "live-usage" | "bad-usage" | ClientScenario;
-/** The plain run's result event: the live usage form of CLI 2026.11.22, or a usage count that the stream refuses. */
-const PLAIN_RESULTS: Readonly<Partial<Record<Variant | "default", object>>> = {
-  "live-usage": { ...result, usage: { ...result.usage, reasoningTokens: 5 } },
-  "bad-usage": { ...result, usage: { ...result.usage, outputTokens: -1 } },
-};
-const isClientScenario = (variant: Variant): variant is ClientScenario =>
-  variant === "paid-cap" || variant === "invalid-retry" || refusalScenarios.some((reason) => reason === variant);
-const READ_INPUTS: Readonly<Partial<Record<Variant, Record<string, unknown>>>> = {
-  "read-input": { file_path: "./package.json", encoding: "utf8" },
-  "read-type": { file_path: "./package.json", limit: "5" },
-  "read-path": { file_path: "/etc/hosts" },
-  "read-extra": { file_path: "./package.json", offset: 1, limit: 2000 },
-};
-const plain = "Reply with the single word ready.";
-const ask = "Call the Read tool of the subswitch_cursor_bridge MCP server once. Set its file_path argument to the absolute path of package.json in Claude Code's working directory. Use no other argument. Use no built-in tool. Return only the name field.";
-export const packageFile = new URL("../../package.json", import.meta.url);
+const pair = (plugin: boolean): FakeSdkSendScript["sends"][number] => [
+  ["sleep", 800], ["counted", "first"], ["read", "first", "alpha", "alpha.txt"],
+  plugin ? ["tool", "first", "lookup", LOOKUP_TOOL, { number: 1 }] : ["read", "first", "beta", "beta.txt"],
+  ["sampleReply"], ["counted", "second"],
+];
+export const sampleScripts: readonly FakeSdkSendScript[] = [
+  { firstPromptIncludes: "First load one tool:", sends: [[
+    ["sleep", 800], ["counted", "search"], ["tool", "search", "load", "ToolSearch", { query: `select:${LOOKUP_TOOL}` }], ["hang"],
+  ], pair(true)] },
+  { sends: [pair(false)] },
+];
 
-export const fixture = async (t: TestContext, variant?: Variant, extraArgs: readonly string[] = []) => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "cursor-live-dry-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const evidence = join(root, "evidence");
-  await mkdir(evidence, { mode: 0o700 });
-  const sessionId = "00000000-0000-4000-8000-000000000002";
-  const builtin = variant === "builtin" || variant === "builtin-self-exit";
-  const binary = await writeFakeCursorAgent(root, { status: { stdout: "Logged in\n" }, runs: {
-    [plain]: { events: builtin ? [init, tool("readToolCall", "fixture-read"),
-      tool("readToolCall", "fixture-read", {}, { error: { errorMessage: "Permission denied" } }), assistant("ready"), result]
-      : [init, assistant("ready"), PLAIN_RESULTS[variant ?? "default"] ?? result],
-      // A real CLI does not end at a tool event. Keep the run open, so the stop and the exit come in a fixed order.
-      ...(variant === "builtin" ? { untilStop: true } : {}),
-      ...(variant === "builtin-self-exit" ? { hold: true } : {}),
-      // Leave a write pending when the gate stops the run. Each line stays below the parser limit.
-      ...(variant === "reply-bytes" ? {
-        hold: true, stdout: `${" ".repeat(1023)}\n`.repeat(1024), termStdout: "\n", traceTermStdout: true,
-      } : {}) },
-    [ask.slice(-128)]: variant === "after_stop" ? { events: [init, assistant("ready")], hold: true } : {
-      sessionId, events: [init,
-        liveTool("mcpToolCall", "fixture-request", mcp("Read", (variant === undefined ? undefined : READ_INPUTS[variant]) ??
-          { file_path: "./package.json" })),
-        ...(variant === "extra-read" ? [liveTool("mcpToolCall", "fixture-extra", mcp("Read", { file_path: "./package.json" }))] : [])], hold: true },
-    [JSON.stringify({ content: claudeReadText(await readFile(packageFile, "utf8")) }).slice(-128)]: {
-      sessionId, events: [init, assistant("subswitch"), result] },
-  } });
-  const lines: string[] = [];
-  const out = (line: string) => {
-    lines.push(line);
-    if (!line.startsWith("Client folder: ")) return;
-    const client = line.slice("Client folder: ".length);
-    assert.deepEqual(readdirSync(client), ["package.json"]);
-    assert.equal(readFileSync(join(client, "package.json"), "utf8"), readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
-    if (variant !== undefined && isClientScenario(variant)) {
-      writeFileSync(join(dirname(client), "cursor-test-scenario"), variant, { mode: 0o600, flag: "wx" });
-    }
-  };
-  const run = () => main(["--dry-run", "--evidence-root", evidence, ...extraArgs], {
-    env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false,
-    ask: async () => assert.fail("The dry run must not ask for the live phrase."),
-    wait: async () => assert.fail("The dry run must not wait for the live cooldown."),
-    clientReady: async () => assert.fail("The dry run must not check the live client."),
-    out, run: (args) => runCheck(args, out, binary),
-  });
-  const report = async (): Promise<unknown> => {
-    const folders = await readdir(evidence);
-    assert.equal(folders.length, 1);
-    const folder = folders[0];
-    assert.ok(folder);
-    return JSON.parse(await readFile(join(evidence, folder, "report.json"), "utf8"));
-  };
-  const trace = async () => (await readFile(join(root, "trace.jsonl"), "utf8")).trim().split("\n")
-    .map((line): { kind: string; cwd: string; stdin?: string; argv?: string[] } => JSON.parse(line));
-  return { run, report, trace, lines };
+type Send = FakeSdkSendScript["sends"][number];
+const WORD = "[a-z]+-[a-f0-9]{8}";
+/** Tool steps, each with its count after its tools end. */
+const steps = (first: number, last: number, make: (id: string) => Send[number], count = "counted"): Send =>
+  Array.from({ length: last - first + 1 }, (_, i) => `step-${first + i}`).flatMap((id): Send => [make(id), ["settle"], [count, id]]);
+export const follow = (first: number, last: number, count?: string): Send => steps(first, last, (id) => ["follow", id, id], count);
+export const chainReply: Send[number] = ["found", `Remember the word (${WORD})\\.`, `(?:^|\\t)The sample word is (${WORD})\\. The next`, `last file\\. The sample word is (${WORD})\\.`];
+const readAlpha: Send = [["read", "first", "read", "alpha.txt"], ["settle"], ["counted", "first"], ["found", `The sample word is (${WORD})\\.`], ["counted", "reply"]];
+/** Good answers of the provider for part 2. The key is the ID of the scenario. */
+export const workSends = {
+  E1: [[...["Read", "Edit", "Write", "Bash"].flatMap((name): Send => [["given", name, name, name], ["settle"], ["counted", name]]),
+    ["found", `"new_string":"(${WORD})"`, "^ *(\\d{3})$"], ["counted", "reply"]]],
+  E2: [[["given", "first", "agent", "Agent"], ["settle"], ["counted", "first"], ["text", "waiting"], ["counted", "reply"]], readAlpha,
+    [["found", `<result>(${WORD})</result>`], ["counted", "last"]]],
+  E3: [[["text", "one\ntwo\nthree\n"], ["hang"]], [["found", `Reply with only the word (${WORD})\\.`], ["counted", "reply"]]],
+  L6: [follow(1, CHAIN.rotated.files), [...follow(CHAIN.rotated.rotateModelSteps + 1, CHAIN.rotated.files), chainReply, ["counted", "reply"]]],
+  L5: [[...follow(1, CHAIN.long.files, "sized"), chainReply, ["sized", "reply"]]],
+  L4: [readAlpha],
+} as const satisfies Readonly<Record<string, readonly Send[]>>;
+type WorkSends = Readonly<Record<keyof typeof workSends, readonly Send[]>>;
+/** The fake SDK takes the first match, so the default is last. */
+export const workScripts = (changed: Partial<WorkSends> = {}): readonly FakeSdkSendScript[] => {
+  const { E1, E2, E3, L6, L5, L4 }: WorkSends = { ...workSends, ...changed };
+  return [
+    { firstPromptIncludes: "Do these four steps", sends: E1 }, { firstPromptIncludes: "Start one subagent", sends: E2 },
+    { firstPromptIncludes: "Write the numbers from one", sends: E3 }, { firstPromptIncludes: `There are ${CHAIN.rotated.files} files`, sends: L6 },
+    { firstPromptIncludes: `There are ${CHAIN.long.files} files`, sends: L5 }, { sends: L4 },
+  ];
 };
+
+type DryRunOptions = Pick<Extract<CheckOptions, { mode: "dry-run" }>, "clock" | "signal" | "part" | "consumeGo"> & {
+  readonly scripts?: readonly FakeSdkSendScript[];
+  readonly sdk?: Readonly<Record<string, unknown>>;
+  readonly client?: Extract<CheckOptions, { mode: "dry-run" }>["client"];
+  readonly parent?: string;
+};
+
+export const fakeClient = (name: string, ...modes: readonly string[]) => ({ command: process.execPath, args: ["--import", import.meta.resolve("tsx"), "--import",
+  import.meta.resolve("./network-guard.mjs"), fileURLToPath(new URL(`../../e2e/gates/${name}.ts`, import.meta.url)), ...modes] });
+
+export async function fixture(options: DryRunOptions = {}) {
+  const { part = 1, clock, signal, consumeGo, client = fakeClient(part === 2 ? "cursor-live-work-client" : "cursor-live-fake-client") } = options;
+  const scratchRoot = await mkdtemp(join(await realpath(options.parent ?? tmpdir()), "cursor-dry-"));
+  const install = installCursorServe();
+  const remove = async () => {
+    try { install.remove(); }
+    finally { await rm(scratchRoot, { recursive: true, force: true }); }
+  };
+  try {
+    writeSignIn(join(scratchRoot, "cache/subswitch/cursor-sdk/home"));
+    install.configure({ ...options.sdk, sendScripts: options.scripts ?? (part === 2 ? workScripts() : sampleScripts) });
+  } catch (error) {
+    await remove();
+    throw error;
+  }
+  const run = () => runCheck({ mode: "dry-run", part, root: dirname(install.roots[0] ?? ""), scratchRoot, evidenceRoot: scratchRoot,
+    client, ...(clock === undefined ? {} : { clock }), ...(signal === undefined ? {} : { signal }),
+    ...(consumeGo === undefined ? {} : { consumeGo }) });
+  const reportText = async () => {
+    const folders = (await readdir(scratchRoot)).filter((name) => name.startsWith("cursor-check-"));
+    const [folder] = folders;
+    assert.ok(folders.length === 1 && folder !== undefined);
+    return readFile(join(scratchRoot, folder, "report.json"), "utf8");
+  };
+  return { scratchRoot, hosts: install.hosts, run, reportText, remove };
+}

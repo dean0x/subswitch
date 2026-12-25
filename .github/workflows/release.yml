@@ -7,26 +7,26 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
-  publish:
-    name: Publish to npm
+  # This job runs the tests and installs the package with its optional packages.
+  # It can not sign in to npm.
+  verify:
+    name: Verify the package
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # No registry-url: setup-node then writes no npm token line to .npmrc.
-      # No npm cache: this job can sign in to npm, so it restores no cached files.
+      # No npm cache: a release restores no cached files.
       - name: Set up Node 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      # This job can sign in to npm, so no dependency runs an install script here.
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
@@ -64,10 +64,42 @@ jobs:
       - name: Smoke test tarball
         run: ./scripts/smoke-tarball.sh
 
+  # This job can sign in to npm. It only builds and publishes: it runs no
+  # install script, no test and no installed package.
+  publish:
+    name: Publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No registry-url: setup-node then writes no npm token line to .npmrc.
+      # No npm cache: this job can sign in to npm, so it restores no cached files.
+      - name: Set up Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # This job can sign in to npm, so no dependency runs an install script here.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build
+        run: npm run build
+
       # npm trusted publishing: npm signs in with the workflow identity (OIDC).
       # The job has no npm token, so the publish can not fall back to one.
       # test/unit/release-workflow.test.ts keeps all workflows token-free.
       # Trusted publishing needs npm 11.5.1 or newer, and Node 22 has npm 10,
       # so this step runs a pinned npm 11 through npx.
+      # The verify job ran the tests, and the step above made dist. With
+      # --ignore-scripts the publish starts no script of the package again.
       - name: Publish
-        run: npx -y npm@11.19.1 publish --provenance --access public
+        run: npx -y npm@11.19.1 publish --ignore-scripts --provenance --access public

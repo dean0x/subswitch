@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { access, chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { err, ok } from "../../src/result.js";
-import { subswitchStateDir } from "../../src/routing/state-dir.js";
+import { checkStateOutsideRepository, subswitchStateDir } from "../../src/routing/state-dir.js";
 
 /** A fresh root with a home folder and a cache folder path in it. Every test names its own folders. */
 async function fixture(t: TestContext) {
@@ -79,4 +79,46 @@ it("fails closed for a relative home and makes no folder", async (t) => {
   t.after(() => process.chdir(previous));
   assert.deepEqual(await subswitchStateDir({}, "relative-home"), err("state_folder_unavailable"));
   await assert.rejects(access(join(root, "relative-home")), { code: "ENOENT" });
+});
+
+for (const kind of ["directory", "worktree file", "state at the root", "alias into a repository", "alias out of a repository"] as const) {
+  it(`refuses state below a git ${kind}, also before the folder exists`, async (t) => {
+    const { root } = await fixture(t);
+    const repo = join(root, "project");
+    const nested = join(repo, "nested");
+    await mkdir(nested, { recursive: true });
+    const marker = join(repo, ".git");
+    if (kind === "worktree file") await writeFile(marker, "gitdir: elsewhere\n");
+    else await mkdir(marker);
+    let parent = repo;
+    if (kind.startsWith("alias")) {
+      parent = kind === "alias into a repository" ? join(root, "alias") : join(repo, "alias");
+      await symlink(kind === "alias into a repository" ? nested : root, parent);
+    }
+    const state = kind === "state at the root" ? repo : join(parent, "cache", "subswitch");
+    assert.deepEqual(checkStateOutsideRepository(state), err("state_in_repository"));
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    assert.deepEqual(checkStateOutsideRepository(state), err("state_in_repository"));
+  });
+}
+
+it("accepts state outside a repository, before and after the folder exists and through an alias", async (t) => {
+  const { root } = await fixture(t);
+  const real = await realpath(root);
+  await symlink(real, join(real, "alias"));
+  for (const state of [join(real, "cache", "subswitch"), join(real, "alias", "cache", "subswitch")]) {
+    assert.deepEqual(checkStateOutsideRepository(state), ok(undefined));
+  }
+  await mkdir(join(real, "cache", "subswitch"), { recursive: true, mode: 0o700 });
+  assert.deepEqual(checkStateOutsideRepository(join(real, "alias", "cache", "subswitch")), ok(undefined));
+});
+
+it("fails closed for a relative path, a file in the path or an ancestor check that can not finish", async (t) => {
+  const { root } = await fixture(t);
+  const deep = join(root, ...Array<string>(130).fill("p"));
+  await mkdir(deep, { recursive: true, mode: 0o700 });
+  await writeFile(join(root, "file"), "x");
+  for (const path of ["relative/cache", "/\0", deep, join(root, "file")]) {
+    assert.deepEqual(checkStateOutsideRepository(path), err("state_folder_unavailable"));
+  }
 });

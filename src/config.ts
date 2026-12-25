@@ -539,6 +539,7 @@ const AbsoluteBinaryPathSchema = z.string().refine((path) => isAbsolute(path) &&
 const CursorProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
   aliases: CursorAliasesSchema,
+  /** The route does not use this key. A config that has it still loads. */
   binaryPath: AbsoluteBinaryPathSchema,
   allowPaidModels: z.boolean().default(false),
   requestTimeoutMs: z.number().int().positive().max(2_147_483_647).default(600_000),
@@ -1029,10 +1030,10 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
   }),
   gemini: () => ({ displayName: "Gemini", active: false, kind: "removed" }),
   cursor: ({ providers: { cursor } }) => ({
-    displayName: "Cursor CLI",
+    displayName: "Grok Build SDK",
     active: cursor.optedIn,
     kind: "cli-signin",
-    loginCommand: "agent login",
+    loginCommand: "subswitch login cursor",
     ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
   }),
   zai: (config) => ({

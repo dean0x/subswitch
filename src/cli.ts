@@ -7,12 +7,11 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
-import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinRunner, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { cursorBinaryPathNotice, displayConfigPath, retiredConfigNotices, cursorPolicy, formatCursorModels, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
+import { checkAgyLoginVersion, liveAgyDoctorDeps, liveApiKeyReaderDeps, liveCursorCommandHost, liveDevinRunner, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
-import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
-import { readCursorModels } from "./cursor-runner.js";
+import { withCursorHost } from "./cursor-command.js";
+import { locateCursorSdk } from "./cursor-sdk-loader.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { noopLogger } from "./logger.js";
 import { runDoctor, makeLiveHttpGet, makeLiveTlsConnect, makeLiveListAgentFiles, makeLiveReadTextFile } from "./doctor.js";
@@ -656,9 +655,6 @@ const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> 
   process.stdout.write(report.value, (error) => process.exit(error ? 1 : 0));
 };
 
-const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
-  cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
-
 const devinCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>) => ({
   stateDir: subswitchStatePath(env, home), runner: (binaryPath: string | undefined) => liveDevinRunner(binaryPath, { home, env }),
 });
@@ -683,7 +679,7 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
       ...(directRequestable(result.config, "zai") ? { zaiKeyReader: keyReaders.zai } : {}),
       kimiStore: { openStore, now },
       ollama: liveOllamaDoctorDeps(),
-      cursorRunner: await prepareCursorCommand(result.config),
+      cursor: { locateSdk: locateCursorSdk, signInState: () => withCursorHost(liveCursorCommandHost(), (host) => host.signInState()) },
       agy: liveAgyDoctorDeps(result.config),
       devin: devinCommandDeps(homedir(), process.env),
       httpGet: makeLiveHttpGet(),
@@ -696,6 +692,8 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
     result.configuredProviders,
   );
   for (const notice of retiredConfigNotices(result)) out(`  ${notice}`);
+  const binaryPathNotice = cursorBinaryPathNotice(result.config);
+  if (binaryPathNotice !== undefined) out(`  ${binaryPathNotice}`);
   const state = await readDoctorState(codexRepairInput(result.config.port)).catch(() => undefined);
   if (state === undefined) return;
   const write = (text: string) => out(redactCredentials(`  Codex configuration: ${text}`));
@@ -760,40 +758,6 @@ const modelsJson = (result: LoadConfigResult): void => {
   out(JSON.stringify(payload));
 };
 
-const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
-  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
-  const state = providerState("cursor", cursor);
-  switch (state.kind) {
-    case "auto": return `${prefix}  →  auto (no block)`;
-    case "off": return `${prefix}  →  turned off (enabled: false)`;
-    case "removed": return `${prefix}  →  removed`;
-    case "configured": break;
-    default: {
-      const exhaustive: never = state;
-      return exhaustive;
-    }
-  }
-  const ready = await liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port });
-  const { allowPaidModels } = cursor;
-  const mode = allowPaidModels ? "paid models allowed" : "base pool only";
-  const summary = `${prefix}  →  ${mode}`;
-  if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;
-  const catalog = await readCursorModels(ready.value.runner);
-  if (!catalog.ok) return `${summary}; model list unknown`;
-
-  const base: string[] = [];
-  const paid: string[] = [];
-  for (const id of catalog.value) {
-    const billing = cursorBillingState(cursorBilling(id));
-    if (billing === "pool") base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
-    else if (billing === "paid-only" && allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
-  }
-  const groups: string[] = [];
-  if (base.length > 0) groups.push(`base pool: ${base.join(", ")}`);
-  if (paid.length > 0) groups.push(`paid: ${paid.join(", ")} (can incur charges)`);
-  return `${summary}; ${groups.length > 0 ? groups.join("; ") : "no eligible models listed"}`;
-};
-
 const models = async (config: Config): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
@@ -821,7 +785,9 @@ const models = async (config: Config): Promise<void> => {
     out(`  ${colorized}`);
   }
   out(formatServeProviderBanner(config, "agy"));
-  out(await cursorModelsLine(config));
+  const listed = providerState("cursor", config.providers.cursor).kind === "configured"
+    ? await withCursorHost(liveCursorCommandHost(), (host) => host.modelList()) : undefined;
+  for (const line of formatCursorModels(config, listed)) out(line);
   if (directRequestable(config, "devin")) {
     out("  Devin families. Subswitch does not know what the account offers.");
     for (const { id } of DEVIN_FAMILIES) out(`  ${DEVIN_MODEL_QUALIFIER}${id}`);
@@ -926,6 +892,7 @@ const main = async (): Promise<void> => {
         validateConfig: config => vetConfig(config, noopLogger).ok,
         serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
         checkAgyVersion: binaryPath => checkAgyLoginVersion(binaryPath, home, process.env),
+        withCursorHost: (task) => withCursorHost(liveCursorCommandHost(), task),
         devin: devinCommandDeps(home, process.env),
       });
       return;

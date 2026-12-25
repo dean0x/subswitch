@@ -38,10 +38,10 @@ import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { cursorBilling, cursorBillingState } from "./cursor-models.js";
-import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
-import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
+import { CURSOR_COMMAND_ERRORS } from "./cursor-errors.js";
+import type { CursorHost, CursorHostFault } from "./cursor-host.js";
+import type { CursorSignInState } from "./cursor-host-connection.js";
+import type { CursorSdkFault, CursorSdkLocation } from "./cursor-sdk-loader.js";
 import { GEMINI_ROUTE_REMOVED_TEXT } from "./provider-opt-in.js";
 import { inspectOllama, type OllamaDoctorDeps } from "./doctor-json.js";
 import { OLLAMA_ERRORS } from "./ollama-errors.js";
@@ -99,20 +99,18 @@ export type DoctorAuthInspection =
       readonly kind: "api-key";
       readonly key: { readonly kind: "present"; readonly source: string } | { readonly kind: "missing" | "malformed" | "aborted" };
     }
-  | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
-
-type CursorStartupFault = Extract<CursorErrorCode, "binary_missing" | "state_folder">;
-const CURSOR_DOCTOR_FAILURE_TEXT = {
-  binary_missing: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.",
-  state_folder: CURSOR_ERRORS.state_folder.text,
-} satisfies Readonly<Record<CursorStartupFault, string>>;
+  | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorSdkFault> };
 
 interface CursorInspection {
-  readonly binaryPath: string;
   readonly version: string;
-  readonly signIn: CursorSignIn;
-  readonly catalog: Result<readonly string[], CursorErrorCode>;
+  readonly signIn: Result<CursorSignInState, CursorHostFault>;
 }
+
+/** The row that shows each host fault. The other faults are faults of the host. */
+const CURSOR_FAULT_LABELS: Readonly<Partial<Record<CursorHostFault, string>>> = {
+  sdk_missing: "cursor SDK:", sdk_incompatible: "cursor SDK:",
+  signed_out: "cursor sign-in:", key_refused: "cursor sign-in:", auth_file_unavailable: "cursor sign-in:", auth_file_unsafe: "cursor sign-in:",
+};
 
 /** The Codex summary as a neutral row. inspectAuthFile and AuthInspection stay Codex's own. */
 const codexAuthRow = (info: AuthInspection): DoctorAuthRow => ({
@@ -201,19 +199,12 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
   }
 };
 
-const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
-
 const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
   if (!slice.optedIn) return { kind: "not-opted-in" };
-  const ready = io.cursorRunner ?? err("binary_missing" as const);
-  if (!ready.ok) return { kind: "cli-signin", check: ready };
-  const { binaryPath, runner } = ready.value;
-  const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
-  const signIn = await readCursorSignIn(runner);
-  const catalog = await readCursorModels(runner);
-  const versionText = version.ok ? version.value.toString("utf8") : "";
-  return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
-    signIn, catalog }) };
+  if (io.cursor === undefined) return { kind: "cli-signin", check: err("sdk_missing") };
+  const sdk = io.cursor.locateSdk();
+  if (!sdk.ok) return { kind: "cli-signin", check: sdk };
+  return { kind: "cli-signin", check: ok({ version: sdk.value.version, signIn: await io.cursor.signInState() }) };
 };
 
 type AgyLayout = ReturnType<AgyRunner["checkLayout"]>;
@@ -437,8 +428,11 @@ export interface DoctorIO {
   readonly zaiKeyReader?: ApiKeyReaderDeps;
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
-  /** One registered runner for the three neutral-folder commands. */
-  readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
+  /** Find the SDK without a load. Then ask one SDK host for the sign-in state. Doctor calls both only for a config with a block. */
+  readonly cursor?: {
+    readonly locateSdk: () => Result<Pick<CursorSdkLocation, "version">, CursorSdkFault>;
+    readonly signInState: CursorHost["signInState"];
+  };
   readonly agy?: AgyDoctorDeps;
   readonly devin?: DevinCommandDeps;
   readonly ollama?: OllamaDoctorDeps;
@@ -736,29 +730,23 @@ export const runDoctor = async (
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
       case "cli-signin": {
-        const { check: result } = inspection;
-        if (!result.ok) return {
-          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_DOCTOR_FAILURE_TEXT[result.error]})`))],
-          failed: true, credentialUsable: false,
+        const { check } = inspection;
+        const faultRow = (fault: CursorHostFault): string =>
+          row(CURSOR_FAULT_LABELS[fault] ?? "cursor host:", failStr(`FAIL (${CURSOR_COMMAND_ERRORS[fault]})`));
+        if (!check.ok) return { lines: [faultRow(check.error)], failed: true, credentialUsable: false };
+        const { version, signIn } = check.value;
+        const signInRow = ({ value }: Extract<typeof signIn, { ok: true }>): string => {
+          switch (value.source) {
+            case "env": return row("cursor sign-in:", `${passStr("CURSOR_API_KEY")} (from this shell; Cursor did not check it)`);
+            case "stored": return row("cursor sign-in:", `${passStr("stored sign-in")} (expires ${new Date(value.expiresAtMs).toISOString()})`);
+            case "signed_out": return faultRow("signed_out");
+          }
         };
-        const { binaryPath, version, signIn, catalog } = result.value;
-        const paid = config.providers.cursor.allowPaidModels;
-        const billing = paid ? "paid-only" : "pool";
-        const count = catalog.ok
-          ? catalog.value.filter((id) => cursorBillingState(cursorBilling(id)) === billing).length
-          : undefined;
-        const modes = paid ? "enabled" : "disabled";
-        const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
-        const statusText = {
-          "signed in": passStr("signed in"),
-          "signed out": failStr("FAIL (signed out)"),
-          unknown: pc.yellow("WARN (unknown)"),
-        }[signIn];
+        const usable = signIn.ok && signIn.value.source !== "signed_out";
         return {
-          lines: [row("cursor.binary:", JSON.stringify(binaryPath)), row("cursor version:", version),
-            row("cursor sign-in:", statusText),
-            row("cursor paid models:", `${modes} (${availability}) — providers.cursor.allowPaidModels`)],
-          failed: signIn === "signed out", credentialUsable: signIn === "signed in",
+          lines: [row("cursor SDK:", version), signIn.ok ? signInRow(signIn) : faultRow(signIn.error),
+            row("cursor paid models:", `${config.providers.cursor.allowPaidModels ? "enabled" : "disabled"} — providers.cursor.allowPaidModels`)],
+          failed: !usable, credentialUsable: usable,
         };
       }
     }

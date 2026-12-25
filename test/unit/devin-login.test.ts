@@ -29,6 +29,7 @@ const fixture = async (t: TestContext, scenario = "leg:plain") => {
       prompts: async () => ({ text: async ({ message }: { message: string }) => { steps.push(message); return answer; }, password: noAccess }),
       store: noAccess, readBack: noAccess, checkAgyVersion: noAccess, validateConfig: () => true, serviceConfigPath: () => undefined,
       write: (line: string) => { lines.push(line); steps.push("out"); },
+      withCursorHost: async () => assert.fail("Unexpected Cursor host"),
       devin: { stateDir, runner: (path: string | undefined) => server.liveDevinRunner(path, { env, home, spawn: (file, args, options) => {
         steps.push(args.join(" "));
         assert.ok(options.cwd.startsWith(`${stateDir}/devin/commands/`));

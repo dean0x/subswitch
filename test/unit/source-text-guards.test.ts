@@ -130,7 +130,7 @@ describe("source-text guards", () => {
       "  for (const name of Object.keys(env)) {",
       "    if (providerKeyEnvNames.has(name.toUpperCase())) Reflect.deleteProperty(env, name);",
       "  }",
-      "    const env = childEnvWithoutTogetherKey(process.env);",
+      "    const env = childEnvWithoutProviderKeys(process.env);",
       '    const home = process.env["HOME"] ?? process.env.HOME;',
       '    env["ANTHROPIC_BASE_URL"] = base;',
     ].join("\n");
@@ -171,6 +171,7 @@ const CHILD_PROCESS_FILES: ReadonlyMap<string, string> = new Map([
   ["server.ts", "the live deps factories build the program runners"],
   ["run-action.ts", "run-action starts the client command that the user names"],
   ["relay-exec.ts", "starts the detached relay and runs launchctl"],
+  ["cursor-program-block.ts", "replaces each start function in the SDK host"],
 ]);
 const CHILD_PROCESS_MODULE = /(["'`])(?:node:)?child_process\1/;
 /** The Kimi file store module, and the name of its maker. Only the live Kimi factory may name it. */
@@ -488,14 +489,11 @@ describe("source-text guards: provider fixtures", () => {
   }
 });
 
-const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.ts$/;
-// The shared exec recorder names the executable, not its fixture data.
+const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.(?:ts|mjs)$/;
 const CURSOR_FIXTURE_MARKER = /FAKE-CURSOR/i;
 const misplacedCursorFixture = (file: string, source: string): boolean =>
-  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(
-    file === "helpers/deny-exec-file.ts" ? source.replace('"fake-cursor-agent"', "") : source);
+  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(source);
 
-const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
 const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
 const SHARED_CLI_FILES = ["cli-binary.ts", "cli-process.ts"];
 const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy|devin)-[^/]+$/;
@@ -582,6 +580,18 @@ it("shared ACP source control catches provider names in identifiers, comments an
   assert.doesNotMatch('const name = "sample";', ACP_PROVIDER_NAME);
 });
 
+/** Flags that make a CLI skip its own checks. No route may use one. */
+const FORBIDDEN_CLI_FLAG = /--(?:force|yolo|approve-mcps)\b/;
+
+it("source names no flag that makes a CLI skip its checks", () => {
+  for (const file of globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR })) assert.doesNotMatch(readSrc(file), FORBIDDEN_CLI_FLAG, file);
+});
+
+it("CLI flag control catches each forbidden flag", () => {
+  for (const flag of ["--force", "--yolo", "--approve-mcps"]) assert.match(`args.push(${JSON.stringify(flag)})`, FORBIDDEN_CLI_FLAG);
+  assert.doesNotMatch('args.push("--forced")', FORBIDDEN_CLI_FLAG);
+});
+
 const FORBIDDEN_DEVIN_FLAG = /--(?:permission-mode|cloud|refusal-fallback|export|agent-type|respect-workspace-trust)(?![\w-])/;
 const FORBIDDEN_DEVIN_MODE = /(["'`])(?:dangerous|bypass|autonomous|accept-edits|yolo)\1/;
 const START_MODE_DECLARATION = /^export const DEVIN_START_MODE = "accept-edits";$/m;
@@ -626,7 +636,7 @@ describe("source-text guards: Devin route", () => {
       "--respect-workspace-trust", "--force-manual-token-flow"]) {
       for (const value of [flag, `${flag}=sample`]) {
         const source = JSON.stringify(value);
-        assert.ok(forbiddenCursorFlag(source) || devinSourceViolations("server.ts", source).length > 0, value);
+        assert.ok(FORBIDDEN_CLI_FLAG.test(source) || devinSourceViolations("server.ts", source).length > 0, value);
       }
     }
     for (const mode of ["dangerous", "bypass", "autonomous", "accept-edits", "yolo"]) {
@@ -704,74 +714,162 @@ describe("source-text guards: Devin route", () => {
   });
 });
 
-const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
-const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
+const CURSOR_PROGRAM_BLOCK = "cursor-program-block.ts";
 const cursorSourceViolations = (file: string, source: string): string[] => {
   const violations: string[] = [];
-  if (/(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
+  if (file !== CURSOR_PROGRAM_BLOCK && /(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
     violations.push("loads node:child_process");
-  }
-  if (file === CURSOR_MCP_ENTRY) {
-    for (const [, , name] of source.matchAll(MODULE_LITERAL_IMPORT)) {
-      if (name === undefined || !CURSOR_MCP_ALLOWED.has(name)) violations.push("loads a module outside the MCP import list");
-    }
-  }
-  if (file !== LIVE_FACTORY_HOME && file !== "cursor-runner.ts" && CURSOR_RUNNER_MAKER.test(source)) {
-    violations.push("builds a Cursor runner outside server.ts");
   }
   return violations;
 };
-const forbiddenCursorFlag = (source: string): boolean => /--(?:force|yolo|approve-mcps)\b/.test(source);
 const liveCheckHasOverride = (source: string): boolean => CLIENT_VARIABLE.test(source);
 
 it("G4: only Cursor-named test files hold marked Cursor fixtures", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
-  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
+  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-sdk-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
   assert.deepEqual(files.filter((file) => misplacedCursorFixture(file, readFileSync(join(TEST_DIR, file), "utf8"))), []);
 });
 
-it("limits Cursor module loads, runner factories and CLI flags in source", () => {
+it("no Cursor module loads node:child_process", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-  for (const file of ["cursor-runner.ts", CURSOR_MCP_ENTRY, LIVE_FACTORY_HOME]) assert.ok(files.includes(file));
-  assert.match(readSrc(LIVE_FACTORY_HOME), CURSOR_RUNNER_MAKER);
-  for (const file of files) {
-    const source = readSrc(file);
-    assert.deepEqual(cursorSourceViolations(file, source), [], file);
-    assert.equal(forbiddenCursorFlag(source), false, file);
-  }
+  for (const file of ["cursor-host.ts", "cursor-sdk-host.ts", "cursor-sdk-run.ts"]) assert.ok(files.includes(file), file);
+  assert.match(readSrc(CURSOR_PROGRAM_BLOCK), CHILD_PROCESS_MODULE);
+  for (const file of files) assert.deepEqual(cursorSourceViolations(file, readSrc(file)), [], file);
 });
 
 it("G4 control: catches a marked Cursor fixture in a shared file", () => {
   assert.equal(misplacedCursorFixture("integration/shared.test.ts", "// fake-cursor fixture"), true);
   assert.equal(misplacedCursorFixture("cursor/shared.test.ts", "FAKE-CURSOR"), true);
-  assert.equal(misplacedCursorFixture("fixtures/cursor-events.ts", "// FAKE-CURSOR"), false);
-  assert.equal(misplacedCursorFixture("helpers/deny-exec-file.ts", '"fake-cursor-agent"'), false);
+  assert.equal(misplacedCursorFixture("fixtures/cursor-sdk-events.ts", "// FAKE-CURSOR"), false);
 });
 
 it("Cursor source control catches child_process loads", () => {
   for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
     'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
     'process.getBuiltinModule("node:child_process");']) {
-    assert.deepEqual(cursorSourceViolations("cursor-runner.ts", sample), ["loads node:child_process"], sample);
+    assert.deepEqual(cursorSourceViolations("cursor-host.ts", sample), ["loads node:child_process"], sample);
   }
 });
 
-it("Cursor MCP control catches each load outside the import list", () => {
-  for (const sample of ['import "./config.js";', 'const deps = await import("./config.js");',
-    'const deps = require("./config.js");', 'export * from "./config.js";', 'import module = require("pkg");']) {
-    assert.notDeepEqual(cursorSourceViolations("cursor-mcp.ts", sample), [], sample);
+const CURSOR_SDK_LOADER = "cursor-sdk-loader.ts";
+const CURSOR_SDK_ERRORS_FILE = "cursor-sdk-errors.ts";
+const CURSOR_FILE = /^cursor-[^/]*\.ts$/;
+const CURSOR_SDK_PACKAGE = /(["'`])@cursor\/sdk(?:\/[^"'`]*)?\1/;
+const ERROR_TEXT = /\.(?:message|stack|cause)\b|\[\s*["'`](?:message|stack|cause)["'`]\s*\]|(?:\bString\(|\$\{)\s*(?:e|err|error|fault|reason)\s*[)}]|\b(?:e|err|error|fault|reason)\.toString\(|\{[^}]*\bmessage\b[^}]*\}\s*=/;
+const FORBIDDEN_SDK_OPTION = /\b(?:force|systemPrompt|CURSOR_HOST_APP_NAME)\b/;
+/** The hosts of the provider. Only the SDK calls them. */
+const PROVIDER_HOST = /\b(?:cursor\.(?:sh|com)|(?:grok|x)\.(?:com|ai))\b/i;
+/** Two fixed texts that name a host: the service of a stored key, which is only compared, and the source of the billing data. */
+const HOST_TEXTS: Readonly<Record<string, string>> = {
+  "cursor-sdk-sign-in.ts": 'const KEY_BACKEND = "https://api2.cursor.sh";',
+  "cursor-models.ts": "url: `https://docs.grok.com/build/agents-window/models/${slug}`",
+};
+const NETWORK_CALL = /\b(?:fetch|WebSocket|EventSource|XMLHttpRequest)\b|(["'`])(?:node:)?(?:https?|http2|tls|dgram|dns(?:\/promises)?|undici)\1/;
+const TYPE_IMPORT = /^import type [^;]*;$/gm;
+/** The program, the sign-in stores and the config names of the Cursor CLI. The SDK route uses none of them. */
+const CURSOR_CLI_NAME = /cursor-agent|agent login|cursor-(?:access|refresh)-token|cursor-user\b|cli-config\.json|CURSOR_CONFIG_DIR|\.?\bcursor(?:\/|["'`]\s*,\s*["'`])(?:auth|mcp|cli)\.json/;
+const START_ARGUMENT = /\bspawn(?:Sync)?\(\s*([^,)]*)/g;
+/** The file name of the SDK host, and the start of a Node child with that entry. */
+const SDK_HOST_START = /cursor-sdk-host\.[jt]s|\(\s*process\.execPath\s*,\s*\[\s*hostEntry\b/g;
+
+const cursorSdkViolations = (file: string, source: string): string[] => {
+  const violations: string[] = [];
+  if (file !== CURSOR_SDK_LOADER && CURSOR_SDK_PACKAGE.test(source)) violations.push("names the SDK package outside the loader");
+  if (file !== LIVE_FACTORY_HOME && source.match(SDK_HOST_START) !== null) violations.push("starts the SDK host outside server.ts");
+  if (PROVIDER_HOST.test(source.replace(HOST_TEXTS[file] ?? "", ""))) violations.push("names a host of the provider");
+  if (CURSOR_CLI_NAME.test(source)) violations.push("names the Cursor CLI or its stores");
+  if (!CURSOR_FILE.test(file)) return violations;
+  if (NETWORK_CALL.test(source.replace(TYPE_IMPORT, ""))) violations.push("makes a network call of its own");
+  const errorText = source.split("\n").filter((line) => ERROR_TEXT.test(line)).length;
+  if (errorText > (file === CURSOR_SDK_ERRORS_FILE ? 1 : 0)) violations.push("reads SDK error text outside the refusal check");
+  if (FORBIDDEN_SDK_OPTION.test(source)) violations.push("uses a forbidden SDK option");
+  if (file === CURSOR_PROGRAM_BLOCK && [...source.matchAll(START_ARGUMENT)].some(([, path]) => path !== "NO_PROGRAM")) {
+    violations.push("starts a path that the caller gives");
   }
-  assert.deepEqual(cursorSourceViolations("cursor-mcp.ts", 'import { open } from "node:fs/promises";'), []);
+  return violations;
+};
+
+it("AC-28: the SDK host source keeps its rules", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  for (const file of ["cursor-sdk-host.ts", "cursor-sdk-run.ts", "cursor-sdk-chats.ts", "cursor-host.ts", "cursor-host-connection.ts", CURSOR_SDK_LOADER, CURSOR_SDK_ERRORS_FILE, CURSOR_PROGRAM_BLOCK]) {
+    assert.ok(files.includes(file) && CURSOR_FILE.test(file), file);
+  }
+  for (const [file, text] of Object.entries(HOST_TEXTS)) assert.equal(readSrc(file).split(text).length, 2, file);
+  assert.match(readSrc(CURSOR_SDK_LOADER), CURSOR_SDK_PACKAGE);
+  assert.match(readSrc(CURSOR_SDK_ERRORS_FILE), ERROR_TEXT);
+  assert.equal([...readSrc(CURSOR_PROGRAM_BLOCK).matchAll(START_ARGUMENT)].length, 2);
+  for (const file of files) assert.deepEqual(cursorSdkViolations(file, readSrc(file)), [], file);
 });
 
-it("Cursor runner control catches factories outside server.ts", () => {
-  assert.notDeepEqual(cursorSourceViolations("cli.ts", "const runner = createCursorRunner(path, folders, io);"), []);
+it("AC-28: server.ts starts the SDK host in one place, with no Node option and only the channel", () => {
+  const server = readSrc(LIVE_FACTORY_HOME);
+  assert.equal(server.match(SDK_HOST_START)?.length, 2);
+  assert.match(server, /=> spawn\(process\.execPath, \[hostEntry\], \{\n    cwd: folders\.cwd, env: cursorHostEnv\(env, folders, modelCatalog\), shell: false, stdio: \["ignore", "ignore", "ignore", "pipe"\],\n  \}\)/);
 });
 
-it("Cursor flag control catches all three forbidden flag literals", () => {
-  for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
-    assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
+it("AC-28 control: catches a start of the SDK host outside server.ts", () => {
+  for (const sample of ['const entry = new URL("./cursor-sdk-host.js", import.meta.url);', 'import "./cursor-sdk-host.js";',
+    "spawn(process.execPath, [hostEntry], options);", "fork(process.execPath, [ hostEntry, port ]);"]) {
+    for (const file of ["cursor-host.ts", "cli.ts", "cursor-login.ts"]) {
+      assert.deepEqual(cursorSdkViolations(file, sample), ["starts the SDK host outside server.ts"], sample);
+    }
+    assert.deepEqual(cursorSdkViolations(LIVE_FACTORY_HOME, sample), []);
   }
+});
+
+it("AC-28 control: catches an SDK load outside the loader", () => {
+  for (const sample of ['import { Agent } from "@cursor/sdk";', "const sdk = await import('@cursor/sdk/sqlite');", 'require("@cursor/sdk/agent");']) {
+    for (const file of ["cursor-sdk-host.ts", "server.ts"]) assert.deepEqual(cursorSdkViolations(file, sample), ["names the SDK package outside the loader"]);
+  }
+});
+
+it("AC-28 control: catches SDK error text outside the one check", () => {
+  const samples = ["write(error.message);", 'log(error["message"]);', "const { message } = error;", "log(String(error));", "log(`${fault}`);", "log(reason.toString());", "log(error.stack);", "throw error.cause;"];
+  for (const sample of samples) assert.deepEqual(cursorSdkViolations("cursor-sdk-run.ts", sample), ["reads SDK error text outside the refusal check"], sample);
+  assert.deepEqual(cursorSdkViolations(CURSOR_SDK_ERRORS_FILE, "a.message;"), []);
+  assert.notDeepEqual(cursorSdkViolations(CURSOR_SDK_ERRORS_FILE, "a.message;\nb.message;"), []);
+});
+
+it("AC-28 control: catches a host name of the provider in each source file", () => {
+  for (const sample of ['const url = "https://api2.cursor.sh";', "// see cursor.com/docs", 'host: "API.X.AI"', "`https://docs.grok.com/${slug}`"]) {
+    for (const file of ["cursor-session.ts", "server.ts"]) assert.deepEqual(cursorSdkViolations(file, sample), ["names a host of the provider"], sample);
+  }
+  for (const [file, text] of Object.entries(HOST_TEXTS)) {
+    assert.deepEqual(cursorSdkViolations(file, text), [], file);
+    assert.deepEqual(cursorSdkViolations(file, `${text}\n${text}`), ["names a host of the provider"], file);
+    assert.deepEqual(cursorSdkViolations("cursor-leg.ts", text), ["names a host of the provider"], file);
+  }
+});
+
+it("AC-28 control: catches a network call of a Cursor module", () => {
+  for (const sample of ["await fetch(url);", "globalThis.fetch(url);", "new WebSocket(url);", 'import { request } from "node:https";',
+    'import { request } from "http";', "const tls = await import('node:tls');", 'import { lookup } from "node:dns/promises";', 'require("undici");']) {
+    for (const file of ["cursor-session.ts", "cursor-sdk-run.ts"]) {
+      assert.deepEqual(cursorSdkViolations(file, sample), ["makes a network call of its own"], sample);
+    }
+  }
+  assert.deepEqual(cursorSdkViolations("cursor-leg.ts", 'import type { ServerResponse } from "node:http";'), []);
+});
+
+it("AC-28 control: catches a name of the Cursor CLI or its stores in each source file", () => {
+  for (const sample of ['["agent", "cursor-agent"]', "Run `agent login`.", 'service: "cursor-access-token"', 'service: "cursor-refresh-token"',
+    'account: "cursor-user"', 'join(home, ".cursor", "cli-config.json")', 'join(home, ".cursor", "auth.json")', '"~/.config/cursor/auth.json"',
+    'join(cwd, ".cursor", "mcp.json")', "env.CURSOR_CONFIG_DIR"]) {
+    for (const file of ["cursor-auth.ts", "doctor-json.ts"]) {
+      assert.deepEqual(cursorSdkViolations(file, sample), ["names the Cursor CLI or its stores"], sample);
+    }
+  }
+  assert.deepEqual(cursorSdkViolations("cursor-auth.ts", 'join(home, ".cursor", "sdk", "auth.json")'), []);
+});
+
+it("AC-28 control: catches the forbidden SDK options and a program path of a caller", () => {
+  for (const sample of ["local: { force: true }", 'systemPrompt: { append: "x" }', 'env.CURSOR_HOST_APP_NAME = "x";']) {
+    for (const file of ["cursor-sdk-chats.ts", "cursor-session.ts"]) assert.deepEqual(cursorSdkViolations(file, sample), ["uses a forbidden SDK option"], sample);
+  }
+  for (const sample of ["spawn(file, [], FIXED)", "spawnSync(...args)", "spawn(NO_PROGRAM, []); spawn(command, [])"]) {
+    assert.deepEqual(cursorSdkViolations(CURSOR_PROGRAM_BLOCK, sample), ["starts a path that the caller gives"], sample);
+  }
+  assert.deepEqual(cursorSourceViolations("cursor-sdk-run.ts", 'import { spawn } from "node:child_process";'), ["loads node:child_process"]);
 });
 
 /** Each src file that a program loads from its entry file. Type-only imports load nothing. */
@@ -900,7 +998,7 @@ describe("source-text guards: agy route", () => {
   });
 
   it("agy passes only the shared allow-listed env to its child", () => {
-    const allowList = readSrc("cursor-runner.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
+    const allowList = readSrc("cli-process.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
     assert.equal(allowList, "/^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/");
     assert.match(readSrc(AGY_RUNNER_FILE), /\bio\.spawn\([^\n]+,\s*\{\s*cwd\s*,\s*env:\s*cliChildEnv\(io\.env,\s*install\.binaryPath\)\s*\}\s*\)/);
   });
@@ -1088,18 +1186,25 @@ it("the smoke script is the only shell script that starts the packaged relay", (
 
 it("the package smoke script isolates each serve and checks repair and normal exit", () => {
   const script = readRepo("scripts/smoke-tarball.sh");
-  const serves = script.replaceAll("\\\n", "").split("\n")
-    .filter((line) => line.endsWith("node_modules/.bin/subswitch serve &"));
-  assert.equal(serves.length, 2);
-  for (const line of serves) {
-    assert.match(line, /(?:^| )CODEX_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
-    assert.match(line, /(?:^| )HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
-    assert.match(line, /(?:^| )XDG_CACHE_HOME="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
-    assert.match(line, /(?:^| )SUBSWITCH_CONFIG="\$\{TMPDIR_INSTALL\}\/[^" ]+" /);
+  const lines = script.replaceAll("\\\n", "").split("\n");
+  const starts = lines.flatMap((line, index) => /"\$\{SUBSWITCH\}" /.test(line) ? [index] : []);
+  assert.deepEqual(starts.map((index) => lines[index]).filter((line) => line?.includes(" serve")), [
+    '"${SUBSWITCH}" serve &', '"${SUBSWITCH}" serve &', 'CURSOR_API_KEY="${CURSOR_FIXTURE_KEY}" "${SUBSWITCH}" serve &',
+  ]);
+  assert.doesNotMatch(script, /\bbin\/subswitch"? (?:serve|doctor|models)\b/);
+  for (const name of ["HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "npm_config_cache"]) {
+    // One export before the first program gives each program the scratch folder.
+    const sets = lines.flatMap((line, index) => new RegExp(`(?:^|\\s)${name}=`).test(line) ? [index] : []);
+    assert.equal(sets.length, 1, name);
+    assert.match(lines[sets[0] ?? -1] ?? "", new RegExp(`^export (?:.* )?${name}="\\$\\{SCRATCH\\}/[^" ]+"`), name);
+    assert.ok((sets[0] ?? Infinity) < (starts[0] ?? -1), name);
   }
+  assert.match(script, /^export SUBSWITCH_CONFIG="\$\{WORK\}\/[^" ]+"$/m);
+  assert.match(script, /^WORK="\$\{SCRATCH\}\/work"$/m);
+  assert.match(script, /^unset CURSOR_API_KEY$/m);
   assert.match(script, /^set -euo pipefail$/m);
   assert.match(script, /local pid="\$\{SERVE_PID\}"[\s\S]*?kill "\$\{pid\}"[\s\S]*?wait "\$\{pid\}"/);
-  assert.match(script, /umask 077[\s\S]*?openai_base_url[\s\S]*?native-codex\/config\.toml/);
+  assert.match(script, /umask 077[\s\S]*?openai_base_url[\s\S]*?"\$\{CODEX_HOME\}\/config\.toml"/);
   assert.match(script, /wait_for_health\n[\s\S]*?subswitch-backup-1[\s\S]*?readFileSync\(copy,[\s\S]*?\/codex\/v1\/responses[\s\S]*?subswitch_codex_client_removed[\s\S]*?\nstop_serve/);
 });
 
@@ -1170,6 +1275,12 @@ describe("source-text guards: live checks", () => {
       assert.match(`env: { ${name}: value }`, CLIENT_VARIABLE_SET);
     });
   }
+});
+
+it("only the three owners of the Cursor session name its lower step limit, so no setting of a user can give it", () => {
+  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
+  assert.deepEqual(files.filter((file) => /rotateModelSteps/i.test(readSrc(file))).sort(), ["cursor-leg.ts", "cursor-session.ts", "server.ts"]);
+  assert.doesNotMatch(readSrc("server.ts"), /rotateModelSteps\s*:/);
 });
 
 // G6: Public text must not hold home paths, workspace IDs or private plan paths.

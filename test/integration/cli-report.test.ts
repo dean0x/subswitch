@@ -28,7 +28,7 @@ const cases = [
     "  together  6 models  → api.together.ai",
     "  kimi      4 models  → api.kimi.ai",
     "  gemini    0 models  (removed)",
-    "  cursor    12 models  → Cursor CLI",
+    "  cursor    12 models  → Grok Build SDK",
     "  zai       3 models  → api.z.ai",
     "  agy       12 models  → agy CLI",
   ]],

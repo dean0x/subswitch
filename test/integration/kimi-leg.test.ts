@@ -615,7 +615,7 @@ describe("Kimi leg: local sign-in stops", () => {
     process.env = { get [TOGETHER_API_KEY_ENV]() { return refuse("Together environment read"); } };
 
     const report = await runDoctorJson(loaded.value, {
-      now: () => 0, platform: "linux", home: undefined,
+      now: () => 0, platform: "linux",
       apiKeys: {
         together: { env: () => "absent", probe: async () => refuse("Together probe") },
         zai: { env: () => "absent", probe: async () => refuse("Z.ai probe") },
@@ -630,8 +630,7 @@ describe("Kimi leg: local sign-in stops", () => {
           return err(kimiErrorCodeOf(cause));
         }
       },
-      probeKeychain: async () => refuse("Keychain probe"),
-      lstat: async () => refuse("lstat"),
+      cursor: { locateSdk: () => err("sdk_missing"), key: () => "absent", stored: () => ok("absent") },
     });
     assert.deepEqual(refused, [], "JSON doctor must use only fixture data");
     assert.ok(report.ok);

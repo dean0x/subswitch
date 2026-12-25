@@ -7,6 +7,8 @@
  * env variables within the limits below. These defaults direct config and state lookups
  * to test folders. They do not restrict file access.
  *
+ * network-guard.mjs refuses each connection of the child that does not stay on this machine.
+ *
  * The preload intercepts the seven named functions in deny-exec-file.ts in this child.
  * It is not a process sandbox. It does not cover the ChildProcess class form,
  * process.execve or grandchildren. The replacements do not preserve util.promisify.custom.
@@ -27,6 +29,7 @@ export const CLI_ENTRY = fileURLToPath(new URL("../../src/cli.ts", import.meta.u
 const BUILT_CLI_ENTRY = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const TSX = import.meta.resolve("tsx");
 const DENY_PRELOAD = new URL("./deny-exec-file.ts", import.meta.url).href;
+const NETWORK_GUARD = new URL("./network-guard.mjs", import.meta.url).href;
 
 /** The variables that only the helper sets. */
 const HELPER_VARIABLES = [
@@ -76,6 +79,8 @@ export interface CliChildOptions {
    * Before you run one test file directly, run `npm run build`. An old dist hides a change in src.
    */
   readonly built?: boolean;
+  /** Start this installed program in place of the source. It is plain JavaScript, as the built program is. */
+  readonly entry?: string;
   /** Select the macOS paths and stub TLS probes. The preload still refuses all exec calls. */
   readonly offlineDarwin?: boolean;
 }
@@ -147,8 +152,10 @@ export const cliChildCommand = (
   }
   const allow = options.allowNodeArgs === undefined ? {} : { SUBSWITCH_TEST_EXEC_ALLOW: JSON.stringify(options.allowNodeArgs) };
   const watch = options.recordFsUnder === undefined ? {} : { SUBSWITCH_TEST_FS_WATCH: recordedFolder(folders, options.recordFsUnder) };
-  const program = options.built === true
-    ? ["--import", plainPreload(), BUILT_CLI_ENTRY] : ["--import", TSX, "--import", DENY_PRELOAD, CLI_ENTRY];
+  const plainEntry = options.entry ?? (options.built === true ? BUILT_CLI_ENTRY : undefined);
+  const program = plainEntry !== undefined
+    ? ["--import", plainPreload(), "--import", NETWORK_GUARD, plainEntry]
+    : ["--import", TSX, "--import", DENY_PRELOAD, "--import", NETWORK_GUARD, CLI_ENTRY];
   return {
     file: process.execPath,
     args: [...program, ...cliArgs],

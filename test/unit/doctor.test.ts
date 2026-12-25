@@ -407,19 +407,19 @@ it("rejects a Z.ai credential for Codex without a file, env or Keychain read", a
   assert.deepEqual([readAuthFile.mock.callCount(), envRead.mock.callCount(), exec.mock.callCount()], [0, 0, 0]);
 });
 
-it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
+it("reports Cursor as not turned on without an auth file, SDK, URL or TLS row", async () => {
   const lines: string[] = [];
   const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
 
   assert.equal(exit, 0);
   assert.match(lines.join("\n"), /cursor auth:\s+not turned on/);
-  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.binary|\.baseUrl| TLS):/);
+  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile| SDK| host|\.baseUrl| TLS):/);
 });
 
-it("fails an opted-in Cursor check without a prepared runner and does not probe a host", async () => {
+it("fails an opted-in Cursor check without an SDK and does not probe a host", async () => {
   const lines: string[] = [];
   const loaded = loadConfig({ env: {}, configPath: "inline-test.json",
-    readFile: () => '{"providers":{"cursor":{"binaryPath":"/fixture/bin/agent"}}}' });
+    readFile: () => '{"providers":{"cursor":{}}}' });
   assert.ok(loaded.ok);
   const { config, configuredProviders } = loaded.value;
   const hosts: string[] = [];
@@ -428,7 +428,7 @@ it("fails an opted-in Cursor check without a prepared runner and does not probe 
   }, configuredProviders);
 
   assert.equal(exit, 1);
-  assert.match(lines.join("\n"), /cursor\.binary:\s+FAIL .*providers\.cursor\.binaryPath/);
+  assert.match(lines.join("\n"), /cursor SDK:\s+FAIL \(The Cursor SDK is missing\. .*reinstall Subswitch with optional dependencies/);
   assert.doesNotMatch(lines.join("\n"), /cursor sign-in:/);
   assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.baseUrl| TLS):/);
   assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);

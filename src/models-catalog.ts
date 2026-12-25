@@ -1,5 +1,5 @@
 import { aliasesByProvider, directProviderState, enumerateDestinations, isRemovedProvider, type Config } from "./config.js";
-import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
+import { CURSOR_ALIAS_QUALIFIER, CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
@@ -128,7 +128,7 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
     if (state.kind === "removed") return { ...row, state: state.kind };
     if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
     if (id === "devin") return { ...row, ...devinRouteReport(devinOn) };
-    if (id === "cursor") return { ...row, allowPaidModels: config.providers.cursor.allowPaidModels };
+    if (id === "cursor") return { ...row, aliasQualifier: CURSOR_ALIAS_QUALIFIER, allowPaidModels: config.providers.cursor.allowPaidModels };
     if (id === "ollama") return { ...row, ...ollamaSnapshotState(formatOllamaAddress(config.providers.ollama.address), ollama ?? err("absent")) };
     return row;
   });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
-  extendAcpHistory, hashAcpHistory, hashHistory, parseAcpRequest, readAcpEnvelope, readAcpHistory, renderAcpHistory,
+  extendAcpHistory, hashAcpHistory, parseAcpRequest, readAcpEnvelope, readAcpHistory, renderAcpHistory,
   renderHistoryLines, splitAcpRequest, systemDigest, toolDigest,
 } from "../../src/acp-history.js";
 import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
@@ -42,15 +42,59 @@ it("keeps the base system and tool digests and uses tool list order", () => {
   assert.deepEqual(toolDigest([...tools].reverse()), ok("c2aa283161b4f214eda4ba3766924381bd32599790d089968163249f93d4abff"));
 });
 
-it("keeps both base history digests, including the empty key for extension", () => {
+it("keeps the base history digest, including the empty key for extension", () => {
   const history = readAcpHistory(messages);
   assert.ok(history.ok);
-  assert.deepEqual(hashHistory(model, messages), ok("cbf1437d1c498a6d5b4602911e477994d9bca105a6a59cdff203b1482ba4b60d"));
   assert.deepEqual(hashAcpHistory(model, history.value), ok(historyHex));
   const empty = hashAcpHistory(model, []);
   assert.ok(empty.ok);
   assert.equal(empty.value, "8efd6552ecb486b5c32484ff3a43c4b70d0c597832ed5a1897873e5ece928161");
   assert.deepEqual(extendAcpHistory(empty.value, history.value), ok(historyHex));
+});
+
+const historyKey = (messages: readonly AnthropicMessage[]) => {
+  const history = readAcpHistory(messages);
+  assert.ok(history.ok);
+  const key = hashAcpHistory(model, history.value);
+  assert.ok(key.ok);
+  return key.value;
+};
+const call = (id: string, name = "lookup", input: object = { key: "value" }) => ({ type: "tool_use", id, name, input });
+const answer = (id: string, content: unknown = "done") => ({ type: "tool_result", tool_use_id: id, content });
+
+it("keeps the history key when cache control moves or thinking goes away", () => {
+  const cache_control = { type: "ephemeral" };
+  const prior = [{ role: "user", content: [{ type: "text", text: "hi", cache_control }] },
+    { role: "assistant", content: [{ type: "thinking", thinking: "hidden" }, { type: "redacted_thinking", data: "hidden" }, call("a")] },
+    { role: "user", content: [answer("a", [{ type: "text", text: "done", cache_control }])] }];
+  const current = [{ role: "user", content: "hi" }, { role: "assistant", content: [{ ...call("a"), cache_control }] },
+    { role: "user", content: [answer("a", [{ type: "text", text: "done" }])] }];
+  assert.equal(historyKey(prior), historyKey(current));
+  assert.notEqual(historyKey(prior), historyKey(current.slice(0, -1)));
+});
+
+it("puts all text, each call field and each result in the history key", () => {
+  const prefix = "a".repeat(16 * 1024);
+  assert.notEqual(historyKey([{ role: "user", content: `${prefix}A` }]), historyKey([{ role: "user", content: `${prefix}B` }]));
+  const round = (use = call("a"), result = answer("a")) =>
+    historyKey([{ role: "assistant", content: [use] }, { role: "user", content: [result] }]);
+  const base = round();
+  for (const other of [round(call("b")), round(call("a", "other")), round(call("a", "lookup", { key: "changed" })),
+    round(call("a"), answer("b")), round(call("a"), answer("a", "other"))]) assert.notEqual(other, base);
+});
+
+it("ignores the key order of tool input, but not its data or its array order", () => {
+  const withInput = (input: object) => historyKey([{ role: "assistant", content: [call("a", "lookup", input)] }]);
+  const base = withInput({ a: [1, 2], z: { a: 1, cache_control: "payload" } });
+  assert.equal(base, withInput({ z: { cache_control: "payload", a: 1 }, a: [1, 2] }));
+  assert.notEqual(base, withInput({ a: [2, 1], z: { a: 1, cache_control: "payload" } }));
+  assert.notEqual(base, withInput({ a: [1, 2], z: { a: 1 } }));
+});
+
+it("gives no history key for a non-finite number", () => {
+  const history = readAcpHistory([{ role: "assistant", content: [call("a", "lookup", { n: Infinity })] }]);
+  assert.ok(history.ok);
+  assert.deepEqual(hashAcpHistory(model, history.value), err("invalid_request"));
 });
 
 it("renders the base JSON line bytes and refuses one byte below their length", () => {
@@ -97,9 +141,15 @@ it("refuses unsupported requirements and invalid request data", () => {
       err(`${type}_unsupported`));
   }
   for (const patch of [{ messages: [] }, { tools: [tools[0], tools[0]] }, { tools: [{ name: "bad/name" }] },
-    { system: [{ type: "image" }] }, { max_tokens: 0 }]) {
+    { system: [{ type: "image" }] }, { tool_choice: { type: "unknown" } },
+    ...[undefined, 0, -1, 1.5, "64"].map((max_tokens) => ({ max_tokens }))]) {
     assert.deepEqual(parseAcpRequest({ ...body, ...patch }), err("invalid_request"));
   }
+});
+
+it("does not put a field that no route supports in the prepared request", () => {
+  const ignored = { temperature: 0.2, top_p: 0.7, top_k: 10, thinking: { type: "enabled", budget_tokens: 16 } };
+  assert.deepEqual(parseAcpRequest({ ...body, ...ignored }), parseAcpRequest(body));
 });
 
 it("limits the aggregate number of request items before schema validation", () => {
@@ -117,6 +167,16 @@ it("uses the supplied ID prefix in the suffix after the last assistant message",
     prefix: messages.slice(0, 2), suffix: messages.slice(2), resultIds: ["toolu_sample_1"], hasResults: true,
   });
   assert.deepEqual(splitAcpRequest(messages, "toolu_other_").resultIds, []);
+});
+
+it("refuses an unknown assistant history block", () => {
+  const message = { role: "assistant", content: [{ type: "server_tool_use", id: "a", name: "lookup", input: {} }] };
+  assert.deepEqual(readAcpHistory([message]), err("invalid_request"));
+});
+
+it("refuses an unknown block in a tool result", () => {
+  const message = { role: "user", content: [answer("a", [{ type: "other_block" }])] };
+  assert.deepEqual(readAcpHistory([message]), err("invalid_request"));
 });
 
 it("refuses unsupported history roles and at-cap tool results", () => {
