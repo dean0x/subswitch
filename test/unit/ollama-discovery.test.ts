@@ -34,7 +34,7 @@ it("reads an exact version reply and checks the floor", () => {
 });
 
 it("projects a verdict from the show tools and trained context at every proven tag", () => {
-  for (const serverVersion of ["0.40.23", "0.40.24", "0.40.25"]) {
+  for (const serverVersion of ["0.40.23", "0.40.24", "0.40.25", "0.40.26"]) {
     const [candidate] = valueOf(tags([row], serverVersion)).rows;
     assert.equal(candidate?.kind, "show");
     const checked = projectOllamaShowEvidence(candidate, 200, json(show));
@@ -298,7 +298,7 @@ it("records the chat chunk shape in the same selected rule set", () => {
     prompt_eval_cached_count: 0, eval_count: 5,
     logprobs: [{ token: "a", logprob: -0.1, top_logprobs: [{ token: "b", logprob: -0.2 }] }],
   };
-  for (const tag of ["0.40.23", "0.40.24", "0.40.25"]) {
+  for (const tag of ["0.40.23", "0.40.24", "0.40.25", "0.40.26"]) {
     const rules = selectOllamaRuleSet(tag);
     assert.ok(rules?.replies?.chat?.safeParse(chunk).success);
     assert.equal(rules.replies.chat.safeParse({ ...chunk, unknown: 1 }).success, false);
@@ -308,7 +308,7 @@ it("records the chat chunk shape in the same selected rule set", () => {
 });
 
 it("does not use a nearby rule set for a newer release or a gap version", () => {
-  for (const serverVersion of ["0.40.26", "0.40.25-rc1"]) {
+  for (const serverVersion of ["0.40.27", "0.40.26-rc1"]) {
     assert.equal(valueOf(parseOllamaVersionReply(json({ version: serverVersion }))), serverVersion);
     const [candidate] = valueOf(tags([row], serverVersion)).rows;
     assert.equal(candidate?.kind, "checked");

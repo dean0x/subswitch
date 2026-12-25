@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- The `ollama:` route accepts Ollama 0.40.26.
+  The evidence is a comparison of the Ollama source text of 0.40.25 and 0.40.26. No live run with 0.40.26 has been done yet.
+
 ## [0.16.0] - 2026-12-25
 
 ### Added

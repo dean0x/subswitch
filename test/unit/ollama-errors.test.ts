@@ -20,7 +20,7 @@ it("classifies each recorded overflow and load failure at each proven version", 
 it("does not apply a recorded error pattern to another runner, version or status", () => {
   for (const { kind, status, body, code } of replies) {
     const fallback = status === 400 ? "request_refused" : "server_error";
-    for (const tag of ["0.22.1", "0.40.22", "0.40.25-rc1", "0.40.26"]) {
+    for (const tag of ["0.22.1", "0.40.22", "0.40.26-rc1", "0.40.27"]) {
       assert.equal(classifyOllamaUpstreamError(status, body, tag, kind), fallback, `${tag} ${body}`);
     }
     for (const other of [undefined, "go", "llama-shift", "llama-no-shift", "mlx"] as const) {

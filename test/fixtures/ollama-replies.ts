@@ -34,7 +34,7 @@ export const ollamaShowReply = {
 // Ollama v0.40.25 server/routes.go:1934-1941; server/show_manifest.go:28-29.
 export const ollamaShowForbidden = '{"error":"ollama cloud is disabled: remote model details are unavailable"}';
 
-// S0 runner reply record. The three supported tags have the same body forms.
+// S0 runner reply record. The four supported tags have the same body forms.
 const chatErrors = [
   { kind: "llama-shift", status: 400, code: "prompt_too_long",
     body: '{"error":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"}' },
@@ -58,9 +58,10 @@ export const ollamaChatErrorReplies = {
   "0.40.23": chatErrors,
   "0.40.24": chatErrors,
   "0.40.25": chatErrors,
+  "0.40.26": chatErrors,
 } as const;
 
-// Ollama v0.40.23-v0.40.25 api/types.go:206-245,655-710. Exercise the local keys.
+// Ollama v0.40.23-v0.40.26 api/types.go:206-245,655-710. Exercise the local keys.
 export const ollamaChatChunk = {
   model: "llama3:latest", created_at: "2026-12-21T12:00:00.123456789Z",
   message: { role: "assistant", content: "" }, done: false,
