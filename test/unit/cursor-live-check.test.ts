@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { GO_FILE, preflightLive, takeGo, type CheckCode } from "../../e2e/gates/cursor-live-check.js";
+import { GO_FILE, preflightLive, runCheck, takeGo, type CheckCode } from "../../e2e/gates/cursor-live-check.js";
 
 const PHRASE = "start the Cursor live check: 8 sends, 40 model calls, cursor:grok-4.7, low effort";
 const DAY = 24 * 60 * 60;
@@ -78,3 +81,62 @@ it("refuses to consume consent after the file changes, even with the same phrase
   assert.equal(takeGo(s.folders.scratchRoot, ready.value), false);
   assert.ok((await readdir(s.folders.scratchRoot)).includes(GO_FILE));
 });
+
+it("refuses a scratch folder that other users can access", async (t) => {
+  const s = await fixture(t);
+  await s.make();
+  await chmod(s.folders.scratchRoot, 0o755);
+  assert.deepEqual(await preflightLive(s.folders, { env: {} }), { ok: false, error: "scratch_root_invalid" });
+});
+
+it("refuses an evidence folder that is a symbolic link", async (t) => {
+  const s = await fixture(t);
+  await s.make();
+  const evidenceRoot = join(s.folders.scratchRoot, "evidence-link");
+  await symlink(s.folders.scratchRoot, evidenceRoot);
+  assert.deepEqual(await preflightLive({ ...s.folders, evidenceRoot }, { env: {} }), { ok: false, error: "evidence_root_invalid" });
+});
+
+it("refuses an install under the current folder", async (t) => {
+  const s = await fixture(t);
+  await s.make();
+  assert.deepEqual(await preflightLive(s.folders, { env: {}, cwd: s.folders.scratchRoot }), { ok: false, error: "cwd_contains_install" });
+});
+
+it("refuses a missing SDK before it consumes the go file", async (t) => {
+  const s = await fixture(t);
+  await s.make();
+  await rm(join(s.folders.root, "dist/cursor-sdk-loader.js"));
+  assert.deepEqual(await preflightLive(s.folders, { env: {} }), { ok: false, error: "sdk_missing" });
+  assert.ok((await readdir(s.folders.scratchRoot)).includes(GO_FILE));
+});
+
+it("refuses a dry run when the located SDK does not match the fixture", async (t) => {
+  const { folders } = await fixture(t);
+  const root = join(folders.scratchRoot, "lib/node_modules/subswitch");
+  await mkdir(join(root, "dist"), { recursive: true, mode: 0o700 });
+  await writeFile(join(root, "dist/other.js"), "throw new Error('Do not load this SDK');\n");
+  await writeFile(join(root, "dist/cursor-sdk-loader.js"), `const { pathToFileURL } = require('node:url');
+exports.locateCursorSdk = () => ({ ok: true, value: { entryUrl: new URL('other.js', pathToFileURL(__filename)) } });\n`);
+  const report = await runCheck({ ...folders, root, mode: "dry-run", client: { command: process.execPath } });
+  assert.deepEqual([report.code, report.success, report.scenarios], ["fake_sdk_required", false, []]);
+  assert.deepEqual((await readdir(folders.scratchRoot)).sort(), ["lib", "npm-cache"]);
+});
+
+const entry = fileURLToPath(new URL("../../e2e/gates/cursor-live-check.ts", import.meta.url));
+const execute = promisify(execFile);
+for (const mode of ["no mode", "double option", "relative path"]) {
+  it(`returns exit 2 and starts no run for ${mode}`, async (t) => {
+    const { folders } = await fixture(t);
+    const { root, scratchRoot, evidenceRoot } = folders;
+    const args = ["--dry-run", "--root", root, "--scratch-root", scratchRoot, "--evidence-root", evidenceRoot, "--client", process.execPath];
+    if (mode === "no mode") args.shift();
+    else if (mode === "double option") args[7] = "--evidence-root";
+    else args[2] = "relative";
+    await assert.rejects(execute(process.execPath, ["--import", import.meta.resolve("tsx"), "--import",
+      import.meta.resolve("../helpers/network-guard.mjs"), entry, ...args], {
+        env: {}, timeout: 4_000, maxBuffer: 8_192, killSignal: "SIGKILL",
+      }), { code: 2, stdout: '{"success":false,"code":"invalid_input"}\n', stderr: "" });
+    assert.deepEqual(await readdir(scratchRoot), ["npm-cache"]);
+  });
+}
