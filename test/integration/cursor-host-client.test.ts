@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { Duplex } from "node:stream";
 import type { CursorHostClock } from "../../src/cursor-host-connection.js";
 import { createFakeHost } from "../helpers/cursor-fake-host.js";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, it, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCursorHost, type CursorHostFault } from "../../src/cursor-host.js";
@@ -171,7 +171,8 @@ it("gives a real host only its env, its entry and the channel", async (t) => {
   assert.deepEqual(rest, { argv: [PROBE], execArgv: [], cwd: join(own, "cwd"), ignored: [true, true, true] });
   // macOS adds one name to each process.
   const names = Object.keys(env).filter((name) => !name.startsWith("LC_") && name !== "__CF_USER_TEXT_ENCODING").sort();
-  assert.deepEqual(names, ["CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON", "HOME", "LANG", "LOGNAME", "NO_OPEN_BROWSER", "PATH", "TMPDIR", "USER"]);
+  assert.deepEqual(names, ["CURSOR_DATA_DIR", "CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON", "HOME", "LANG", "LOGNAME", "NO_OPEN_BROWSER", "PATH", "TMPDIR", "USER"]);
+  assert.equal(dirname(env["CURSOR_DATA_DIR"] ?? ""), join(own, "store"));
   assert.equal(text.includes(HOST_KEY), false);
   await host.stop();
 });
