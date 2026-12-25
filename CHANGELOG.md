@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The `ollama:` route accepts Ollama 0.40.23 and each newer 0.40 release. Release candidates stay refused, and a new line such as 0.41 needs an update of Subswitch.
+  We compared the source text of 0.40.23 to 0.40.26. A newer 0.40 release can act differently, for example cut a long prompt with no error.
+  If Ollama marks a chat reply as remote, the relay now also refuses later chats with that model.
+  The error texts and `subswitch doctor` now tell you when to check for a Subswitch update.
+  No live run with a real Ollama server has been done yet.
+
 ## [0.17.0] - 2026-12-25
 
 ### Added
