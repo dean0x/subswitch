@@ -72,6 +72,27 @@ it("consumes an exact go only once", async (t) => {
   assert.deepEqual(await preflightLive(s.folders, { env: {} }), { ok: false, error: "go_missing" });
 });
 
+const PHRASE_2 = "start the Cursor live check part 2: 18 sends, 110 model calls, cursor models, low effort";
+it("starts each part only with the file and the phrase of that part", async (t) => {
+  const s = await fixture(t);
+  const go2 = join(s.folders.scratchRoot, "cursor-live-part2.go");
+  const start = (part: 1 | 2) => preflightLive({ ...s.folders, part }, { env: {} });
+  await s.make();
+  assert.deepEqual(await start(2), { ok: false, error: "go_missing" });
+  await writeFile(go2, PHRASE, { mode: 0o600 });
+  assert.deepEqual(await start(2), { ok: false, error: "phrase_mismatch" });
+  await rm(s.go);
+  await writeFile(go2, `${PHRASE_2}\n`, { mode: 0o600 });
+  assert.deepEqual(await start(1), { ok: false, error: "go_missing" });
+  await s.make(PHRASE_2);
+  assert.deepEqual(await start(1), { ok: false, error: "go_invalid" });
+  const ready = await start(2);
+  assert.ok(ready.ok);
+  assert.equal(takeGo(s.folders.scratchRoot, ready.value, 1), false);
+  assert.equal(takeGo(s.folders.scratchRoot, ready.value, 2), true);
+  assert.deepEqual(await start(2), { ok: false, error: "go_missing" });
+});
+
 it("refuses to consume consent after the file changes, even with the same phrase", async (t) => {
   const s = await fixture(t);
   await s.make(PHRASE);
@@ -125,13 +146,15 @@ exports.locateCursorSdk = () => ({ ok: true, value: { entryUrl: new URL('other.j
 
 const entry = fileURLToPath(new URL("../../e2e/gates/cursor-live-check.ts", import.meta.url));
 const execute = promisify(execFile);
-for (const mode of ["no mode", "double option", "relative path"]) {
+for (const mode of ["no mode", "double option", "relative path", "an unknown part", "two parts"]) {
   it(`returns exit 2 and starts no run for ${mode}`, async (t) => {
     const { folders } = await fixture(t);
     const { root, scratchRoot, evidenceRoot } = folders;
     const args = ["--dry-run", "--root", root, "--scratch-root", scratchRoot, "--evidence-root", evidenceRoot, "--client", process.execPath];
     if (mode === "no mode") args.shift();
     else if (mode === "double option") args[7] = "--evidence-root";
+    else if (mode === "an unknown part") args.push("--part", "3");
+    else if (mode === "two parts") args.push("--part", "2", "--part", "1");
     else args[2] = "relative";
     await assert.rejects(execute(process.execPath, ["--import", import.meta.resolve("tsx"), "--import",
       import.meta.resolve("../helpers/network-guard.mjs"), entry, ...args], {
