@@ -11,6 +11,7 @@ import { estimateUsage, type AcpUsage, type AcpUsageRecorder } from "./acp-usage
 import type { AcpStartTime, AcpWorkspaces } from "./acp-workspace.js";
 import type { CliProcess } from "./cli-process.js";
 import { SYNTHESIZED_HEADER, SYNTHESIZED_MARKER, toAnthropicErrorBody, toAnthropicErrorSse, type AnthropicError } from "./errors.js";
+import type { AcpStopRecord } from "./acp-profile.js";
 import type { Logger } from "./logger.js";
 import { object } from "./plain-object.js";
 import type { ProviderHandler } from "./provider-handler.js";
@@ -28,7 +29,8 @@ type LegProcess = CliProcess<"process_exited" | "acp_protocol" | "start_failed">
 };
 
 export interface AcpLegRuntime<W extends Workspace, E extends string, H> {
-  readonly runner: { readonly start: (cwd: string, signal: AbortSignal) => Promise<Result<LegProcess, Code<E>>> };
+  readonly runner: { readonly start: (cwd: string, signal: AbortSignal,
+    context: { readonly model: string; readonly workspace: W }) => Promise<AcpSubmitResult<LegError<E>, LegProcess>> };
   readonly workspaces: Pick<AcpWorkspaces<W, string>, "create" | "check" | "markPending" | "markStarted" | "remove">;
   readonly controls: {
     readonly checkControls: (workspace: W, phase: Parameters<Session<E, H>["checkControls"]>[0]) => Promise<Result<void, Code<E>>>;
@@ -51,7 +53,7 @@ export interface AcpReplyLegProfile<E extends string, H, C extends AcpCarry = ne
   readonly messageIdPrefix: string;
   readonly createConversations: (deps: AcpConversationDeps<E, H, C>) => {
     readonly submit: (model: string, body: unknown, reply: AcpConversationReply<E>) => AcpSubmitResult<E>;
-    readonly endHeldBy: (body: unknown) => void;
+    readonly endHeldBy?: (body: unknown) => void;
     readonly close: () => Promise<void>;
   };
   /** By default a repeat uses the first row and its fixed text. */
@@ -66,13 +68,17 @@ type ReplyLegOptions<E extends string, H, C extends AcpCarry> = Omit<AcpConversa
 };
 
 export interface AcpLegProfile<E extends string, H> extends AcpReplyLegProfile<LegError<E>, H> {
-  readonly events: { readonly controlsUnavailable: string };
+  readonly events: { readonly controlsUnavailable: string; readonly reportSkipped?: string };
   readonly limits: { readonly maxHeldCalls: number; readonly holdTimeoutMs: number; readonly startTimeoutMs: number };
   readonly bind: (owner: AcpBridgeOwner<Code<E>> & { readonly process: Pick<LegProcess, "exited"> }) =>
     Result<{ readonly server: McpHttpServer; readonly revoke: () => void }, Code<E>>;
-  readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools">) =>
-    Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel">;
+  readonly createClient: (child: LegProcess, deps: Omit<AcpClientDeps<LegError<E>>, "tools"> & {
+    readonly permissionTools: AcpClientDeps<LegError<E>>["tools"];
+  }) =>
+    Pick<ReturnType<typeof createAcpClient<LegError<E>>>, "open" | "prompt" | "cancel"> & { readonly resolvedModel?: Session<E, H>["resolvedModel"] };
   readonly createRecorder: (stateDir: string, port: number, logger: Pick<Logger, "log">) => Recorder;
+  /** By default a repeat uses the first row and its fixed text. */
+  readonly repeatFailure?: (error: Code<E>, detail: string | undefined) => { readonly error: Code<E>; readonly detail?: string };
 }
 
 interface LegOptions<W extends Workspace, E extends string, H> extends Pick<LegDeps<E, H>, "now" | "onStart"> {
@@ -221,7 +227,7 @@ const startSession = <W extends Workspace, E extends string, H>(
     return err(pending.error.code);
   }
   // The runner checks the version and the verified executable layout before it starts ACP.
-  const process = await runner.start(workspace.cwd, signal);
+  const process = await runner.start(workspace.cwd, signal, { model: context.model, workspace });
   if (!process.ok) {
     settleLifetime(err("start_failed"));
     binding.value.revoke();
@@ -279,7 +285,9 @@ const startSession = <W extends Workspace, E extends string, H>(
       return checked.ok ? result : checked;
     };
     return ok({ bridgeName: workspace.bridgeName, checkControls, prompt,
-      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence });
+      ...(acp.resolvedModel === undefined ? {} : { resolvedModel: acp.resolvedModel }),
+      revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence,
+      ...(child.errorOutputBytes === undefined ? {} : { errorOutputBytes: child.errorOutputBytes }) });
   } finally { signal.removeEventListener("abort", abort); }
 };
 
@@ -327,6 +335,7 @@ ProviderHandler & { close(): Promise<void> } => {
       const ready = await prepare();
       return ready.ok ? ready.value(context) : ready;
     },
+    reportSkip: skipSource => { if (events.reportSkipped !== undefined) logger.log("info", events.reportSkipped, { skipSource }); },
     recordUsage: (sample) => { recorder?.record(sample); probe?.onUsage?.(sample); },
   });
   return {
@@ -345,9 +354,10 @@ export const createAcpReplyLeg = <E extends string, H, C extends AcpCarry = neve
   profile: AcpReplyLegProfile<E, H, C>, { pingIntervalMs, logger, onError, ...deps }: ReplyLegOptions<E, H, C>,
 ): ProviderHandler & { endHeldBy(body: unknown): void; close(): Promise<void> } => {
   const { errors, repeatFailure, createConversations } = profile;
-  const report = (error: E | AcpConversationError): void => {
-    logger.log("warn", errors[error].event);
-    onError?.(error);
+  const report = (error: E | AcpConversationError, stop?: AcpStopRecord): void => {
+    if (stop === undefined) logger.log("warn", errors[error].event);
+    else logger.log("warn", errors[error].event, stop);
+    onError?.(error, stop);
   };
   const conversations = createConversations({ ...deps, report });
   return {
@@ -365,7 +375,7 @@ export const createAcpReplyLeg = <E extends string, H, C extends AcpCarry = neve
       return undefined;
     },
     handleCountTokens: (_req, res, raw) => { respondJson(res, 200, JSON.stringify({ input_tokens: estimateUsage(raw.length).inputTokens })); },
-    endHeldBy: conversations.endHeldBy,
+    endHeldBy: (body) => { conversations.endHeldBy?.(body); },
     close: conversations.close,
   };
 };

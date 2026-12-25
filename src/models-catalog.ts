@@ -1,6 +1,7 @@
 import { aliasesByProvider, directProviderState, enumerateDestinations, isRemovedProvider, type Config } from "./config.js";
 import { CURSOR_ALIAS_QUALIFIER, CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
   resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
+import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
 import { KIMI_DEFAULT_EFFORT, KIMI_EFFORTS } from "./kimi-models.js";
@@ -119,12 +120,14 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
     else list.push(entry);
   }
   const agyOn = directProviderState(config, "agy").requestable;
+  const devinOn = directProviderState(config, "devin").requestable;
   const ollama = directProviderState(config, "ollama").requestable ? snapshot : undefined;
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
     const state = directProviderState(config, id);
     const row = { id, qualifier: `${id}:`, enabled: state.requestable };
     if (state.kind === "removed") return { ...row, state: state.kind };
     if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
+    if (id === "devin") return { ...row, ...devinRouteReport(devinOn) };
     if (id === "cursor") return { ...row, aliasQualifier: CURSOR_ALIAS_QUALIFIER, allowPaidModels: config.providers.cursor.allowPaidModels };
     if (id === "ollama") return { ...row, ...ollamaSnapshotState(formatOllamaAddress(config.providers.ollama.address), ollama ?? err("absent")) };
     return row;
@@ -132,6 +135,12 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
   const families = [
     ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [], agyOn)),
     ...[...cursorRows.values()].map(row => cursorRow(row, table, cursorAliases.get(row.id) ?? [])),
+    ...(devinOn ? DEVIN_FAMILIES.map(({ id, billing }): PickerRow => {
+      const routedName = `${DEVIN_MODEL_QUALIFIER}${id}`;
+      return { provider: "devin", family: id, bareName: null, routedName, modelLine: routedName,
+        resolvedId: table.devinAliases.get(id) ?? id, efforts: [], defaultEffort: null, contextWindow: null,
+        aliases: [], routable: true, retired: false, picker: true, billing };
+    }) : []),
   ];
   const catalog = {
     kind: "models", schemaVersion: 4, subswitchVersion: SUBSWITCH_VERSION, client: "claude-code", providers,

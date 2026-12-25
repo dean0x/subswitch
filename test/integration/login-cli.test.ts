@@ -22,14 +22,15 @@ it("lists login and refuses unknown names, extra arguments and invalid flags wit
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   const help = await runCliChild(folders, ["--help"]);
   assert.equal(help.code, 0);
-  for (const name of ["zai", "agy"]) assert.ok(help.stdout.includes(`  login ${name} [--accept-terms]\n`), name);
+  for (const name of ["zai", "agy", "devin"]) assert.ok(help.stdout.includes(`  login ${name} [--accept-terms]\n`), name);
   assert.ok(help.stdout.includes("  login cursor\n"));
   const refused = [["never-echo-name"], ["zai", "never-echo-extra"], ["zai", "--never-echo-flag"], ["agy", "--never-echo-flag"],
-    ["cursor", "never-echo-extra"], ["cursor", "--accept-terms"]];
+    ["devin", "--never-echo-flag"], ["cursor", "never-echo-extra"], ["cursor", "--accept-terms"]];
   for (const args of refused) {
     const result = await runCliChild(folders, ["login", ...args]);
     assert.equal(result.code, 1);
-    assert.match(result.stderr, /Accepted login commands: subswitch login zai \[--accept-terms\]; subswitch login agy \[--accept-terms\]; subswitch login cursor\./);
+    assert.equal(result.stderr, "subswitch: Accepted login commands: subswitch login zai [--accept-terms]; "
+      + "subswitch login agy [--accept-terms]; subswitch login cursor; subswitch login devin [--accept-terms].\n");
     assert.doesNotMatch(result.stderr + result.stdout, /never-echo/);
   }
   assert.equal(await readFile(folders.configFile, "utf8"), "{}");

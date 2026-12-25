@@ -690,7 +690,7 @@ it("TP-62: reports local status without an auth check or TLS probe to Ollama", a
 });
 
 async function textDoctor(ollama: NonNullable<DoctorIO["ollama"]>, address: string, enabled = true) {
-  const loaded = loadConfig({ configPath: "fixture", globalConfigPath: false, env: {}, readFile: () => "{}" });
+  const loaded = loadConfig({ configPath: "fixture", globalConfigPath: false, env: {}, readFile: () => '{"providers":{"ollama":{}}}' });
   assert.ok(loaded.ok);
   const { config } = loaded.value;
   const endpoint = parseOllamaAddress(address);
@@ -703,7 +703,7 @@ async function textDoctor(ollama: NonNullable<DoctorIO["ollama"]>, address: stri
   return lines.join("\n");
 }
 
-it("shows checked facts and pending models under auto without show or chat", async (t) => {
+it("shows checked facts and pending models without show or chat", async (t) => {
   const invalid = "bad\u0001\u202e\u200bname";
   const names = ["ready", "no-tools", "no-capabilities", "short", "pending", "forbidden", "no-runner", "remote", "a:cloud", "new-key"];
   const models = [...names.map(name => doctorTag(name.includes(":") ? name : `${name}:latest`)), doctorTag(invalid)];
@@ -777,7 +777,7 @@ it("reports Ollama off without file or socket calls", async () => {
 });
 
 it("cannot verify the same runner at an unchecked server version", async (t) => {
-  for (const version of ["0.40.26", "0.41.0"]) {
+  for (const version of ["0.40.27", "0.41.0"]) {
     const fake = await doctorEndpoint(t, (req, res) => res.end(req.url === "/api/version" ? JSON.stringify({ version }) :
       JSON.stringify({ models: [doctorTag()] })));
     const out = await textDoctor({ ...noOllama, connect: createConnection, proveOwner: doctorOwner,
@@ -1224,6 +1224,7 @@ describe("runDoctor — agent model scan", () => {
       byQualified: new Map(),
       byAlias: new Map(),
       cursorAliases: new Map(),
+      devinAliases: new Map(),
       closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];

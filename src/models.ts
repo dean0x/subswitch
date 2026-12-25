@@ -5,6 +5,8 @@ import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, isCursorModelId, resolveCursorM
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { AGY_ERRORS } from "./agy-errors.js";
+import { DEVIN_ERRORS } from "./devin-errors.js";
+import { DEVIN_MODEL_QUALIFIER, isDevinModelId } from "./devin-models.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
@@ -19,7 +21,7 @@ export { DEFAULT_REASONING_EFFORTS, compareGen };
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama", "devin"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -102,6 +104,7 @@ export interface RoutingTable {
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
   /** Unqualified alias keys local to the Cursor namespace. */
   readonly cursorAliases: ReadonlyMap<string, string>;
+  readonly devinAliases: ReadonlyMap<string, string>;
   /** Providers whose qualifier accepts only entries in the qualified lookup. */
   readonly closedQualifiers: ReadonlySet<ProviderId>;
 }
@@ -114,7 +117,7 @@ interface FamilyProviders {
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
-  /** Aliases with a reserved key or target, a foreign closed prefix, or an unlisted Together target. */
+  /** Aliases with a reserved key or target, a `devin:` or foreign closed prefix, or an unlisted Together target. */
   readonly rejectedAliases: readonly { readonly alias: string; readonly target: string }[];
   readonly shadowedAliases: readonly AliasShadow[];
   /**
@@ -554,7 +557,7 @@ const collectAliasDeclarations = (
   const bound = new Set<string>();
 
   for (const provider of PROVIDER_IDS) {
-    if (provider === "cursor" || provider === "agy") continue;
+    if (provider === "cursor" || provider === "agy" || provider === "devin") continue;
     const providerAliases = aliasesByProvider[provider];
     for (const alias of Object.keys(providerAliases)) {
       if (!Object.hasOwn(providerAliases, alias)) continue;
@@ -564,7 +567,7 @@ const collectAliasDeclarations = (
       // A target also creates a routable name and can cover a direct row in the text report.
       const reserved = [alias, target].some(name => {
         const qualifier = closedQualifierIn(closedQualifiers, name);
-        return isReservedAnthropicName(name) || (qualifier !== undefined && qualifier !== provider);
+        return isReservedAnthropicName(name) || name.startsWith(DEVIN_MODEL_QUALIFIER) || (qualifier !== undefined && qualifier !== provider);
       });
       if (!reserved) {
         if (bound.has(alias)) continue; // first provider wins on duplicate keys
@@ -607,7 +610,7 @@ export const buildRoutingTable = (
   aliasesByProvider: AliasesByProvider,
   { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
 ): RoutingTableBuild => {
-  const registry = entries.filter(({ provider }) => provider !== "cursor" && provider !== "agy");
+  const registry = entries.filter(({ provider }) => provider !== "cursor" && provider !== "agy" && provider !== "devin");
   const closedQualifiers = closedQualifiersFor(entries);
   // --- 1. Registry self-check ---
   // Report reserved ids and families. Only qualified lookups expose those names.
@@ -732,15 +735,19 @@ export const buildRoutingTable = (
     if (!byQualified.has(qualified)) byQualified.set(qualified, model);
   }
 
-  const cursorAliases = new Map<string, string>();
-  for (const [alias, target] of Object.entries(aliasesByProvider.cursor)) {
-    if (isReservedAnthropicName(alias) || isReservedAnthropicName(target) ||
-        !isCursorModelId(alias) || !isCursorModelId(target)) {
-      rejectedAliases.push({ alias, target });
-      continue;
+  const qualifiedAliases = (provider: "cursor" | "devin", validId: (name: string) => boolean) => {
+    const aliases = new Map<string, string>();
+    for (const [alias, target] of Object.entries(aliasesByProvider[provider])) {
+      if ([alias, target].some(name => isReservedAnthropicName(name) || !validId(name))) {
+        rejectedAliases.push({ alias, target });
+      } else {
+        aliases.set(alias, target);
+      }
     }
-    cursorAliases.set(alias, target);
-  }
+    return aliases;
+  };
+  const cursorAliases = qualifiedAliases("cursor", isCursorModelId);
+  const devinAliases = qualifiedAliases("devin", isDevinModelId);
 
   // Register bare Cursor claims last. Native claims and legacy aliases keep priority.
   const shadowedCursorFamilies: FamilyProviders[] = [];
@@ -761,7 +768,7 @@ export const buildRoutingTable = (
     }
   }
 
-  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases, closedQualifiers };
+  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases, devinAliases, closedQualifiers };
 
   return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, shadowedCursorFamilies,
     reservedNameEntries, unknownReasoningEfforts };
@@ -773,6 +780,7 @@ export const buildRoutingTable = (
 
 const INVALID_QUALIFIED_MODEL_ERRORS = {
   agy: AGY_ERRORS.bad_id,
+  devin: DEVIN_ERRORS.bad_id,
   cursor: CURSOR_ERRORS.bad_id,
   ollama: { ...OLLAMA_ERRORS.invalid_id, headers: {} },
   together: {
@@ -790,7 +798,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
     if (name !== undefined && splitCursorModelName(name) !== undefined) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
     return INVALID_QUALIFIED_MODEL_ERRORS.together;
   }
-  if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama") {
+  if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama" || provider === "devin") {
     return INVALID_QUALIFIED_MODEL_ERRORS[provider];
   }
   return { ...INVALID_QUALIFIED_MODEL_ERRORS.together, text: `Invalid model id after the ${provider}: qualifier.` };
@@ -831,6 +839,12 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
   if (name.startsWith(AGY_MODEL_QUALIFIER)) {
     const target = table.byQualified.get(name);
     return target === undefined ? { kind: "invalid_qualified", provider: "agy" } : { kind: "resolved", target };
+  }
+
+  if (name.startsWith(DEVIN_MODEL_QUALIFIER)) {
+    const typed = name.slice(DEVIN_MODEL_QUALIFIER.length);
+    if (!isDevinModelId(typed)) return { kind: "invalid_qualified", provider: "devin" };
+    return { kind: "resolved", target: { provider: "devin", id: table.devinAliases.get(typed) ?? typed } };
   }
 
   const ollamaName = ollamaModelNameKind(name);

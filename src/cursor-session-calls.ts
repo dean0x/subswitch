@@ -99,7 +99,7 @@ export const createCursorSessionCalls = <E extends string>(deps: CallDeps<E>) =>
     const disarm = deps.clock.after(deps.holdTimeoutMs, () => {
       close();
       deps.expire();
-      deps.turn.lost(bridge);
+      deps.turn.lost(bridge, true);
     });
     return { event, id, bridge, disarm };
   };

@@ -3,7 +3,8 @@ import { AGY_HEADER_BYTES, AGY_LAYOUTS, AGY_MIN_VERSION, AGY_VERSION_MAX_BYTES, 
 import type { AgyErrorCode } from "./agy-errors.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
 import type { AgyStartTime } from "./agy-workspace.js";
-import { isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, type CliBinaryFs, type CliBinaryStat } from "./cli-binary.js";
+import { isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, supportedCliVersion,
+  type CliBinaryFs, type CliBinaryStat } from "./cli-binary.js";
 import {
   createCliGroupOwner, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup,
 } from "./cli-process.js";
@@ -40,17 +41,6 @@ const checkAgyLayout = (
 
 // Accept one release number. Extra output and pre-release builds are unverified.
 const VERSION = /^(?:agy )?((0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8}))(?:\r?\n)?$/;
-const supportedVersion = (output: Buffer): Result<string, "version_unsupported"> => {
-  const match = VERSION.exec(output.toString("utf8"));
-  const version = match?.[1];
-  if (version === undefined || match?.[0].length !== output.length) return err("version_unsupported");
-  for (const [index, floor] of AGY_MIN_VERSION.entries()) {
-    const part = Number(match[index + 2]);
-    if (part > floor) return ok(version);
-    if (part < floor) return err("version_unsupported");
-  }
-  return ok(version);
-};
 
 type AgyArgv = { readonly kind: "acp" } | { readonly kind: "version" };
 const commandArgs = (form: AgyArgv): Result<readonly string[], "start_failed"> => {
@@ -118,7 +108,7 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
     if (!output.ok) {
       return err(output.error === "process_exited" || output.error === "acp_protocol" ? "version_unsupported" : output.error);
     }
-    const version = supportedVersion(output.value);
+    const version = supportedCliVersion(output.value, VERSION, AGY_MIN_VERSION);
     return version.ok ? ok({ install: install.value, version: version.value }) : version;
   };
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { err } from "../../src/result.js";
-import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, update } from "../helpers/acp-client.js";
+import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, tolerant, update } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
 const rejectAlways = { kind: "reject_always", optionId: "never" };
@@ -28,15 +28,38 @@ it("accepts a quiet update between two prompts", async (t) => {
   assert.equal(f.stopped(), false);
 });
 
-it("answers an unknown method with -32601 and stops", async (t) => {
+for (const when of ["reply", "same read", "during prompt"] as const) {
+  it(`stops on a session check fault at ${when} and keeps its detail`, async (t) => {
+    const notice = update("current_mode_update", { wrong: true });
+    const f = fixture(t, {
+      beforeNew: [notice], afterNew: when === "same read" ? [notice] : [],
+      profile: { ...sample, checkSession: (kind, frame) =>
+        (kind === "reply" ? when === "reply" : frame.wrong === true)
+          ? { error: "sample_error", detail: "Safe session detail." } : undefined },
+    });
+    const opened = await f.open();
+    if (when === "during prompt") {
+      assert.ok(opened.ok);
+      const prompt = f.prompt();
+      f.send(notice);
+      f.finish();
+      assert.deepEqual(await prompt, err("sample_error"));
+    } else assert.deepEqual(opened, err("sample_error"));
+    assert.deepEqual(f.failures, [{ error: "sample_error", detail: "Safe session detail." }]);
+    assert.deepEqual(f.updates, []);
+    assert.equal(f.stopped(), true);
+  });
+}
+
+it("answers an unknown method with -32601 and goes on", async (t) => {
   const f = fixture(t);
   assert.ok((await f.open()).ok);
   const turn = f.prompt();
   f.send({ id: "method", method: "sample/unknown" });
   f.finish();
   assert.deepEqual(f.sent.find(({ id }) => id === "method")?.error, { code: -32601, message: "Method not found" });
-  assert.deepEqual(await turn, err("acp_protocol"));
-  assert.equal(f.stopped(), true);
+  assert.ok((await turn).ok);
+  assert.deepEqual([f.stopped(), f.skips], [false, ["client_method"]]);
 });
 
 it("declines a profile-selected client method without serving it", async (t) => {
@@ -134,6 +157,93 @@ it("rejects an offered tool in a permission request for another session", async 
   assert.ok((await turn).ok);
 });
 
+it("uses the verified name of an earlier report for an ID-only request", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.permission("permission", [allowOnce, rejectOnce]);
+  assert.deepEqual(f.replies("permission"), [selected("yes")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("checks permission kinds, excluded IDs and current tool admission for a reported call", async (t) => {
+  let admit = true;
+  const f = fixture(t, { hooks: { admitPermission: () => admit } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  for (const id of ["one", "two", "three"]) f.send(nameCall(id));
+  f.permission("blocked", [{ ...allowOnce, optionId: "skip" }, rejectOnce], {}, "one");
+  f.permission("always", [allowAlways, rejectOnce], {}, "two");
+  admit = false;
+  f.permission("removed", [allowOnce, rejectOnce], {}, "three");
+  for (const id of ["blocked", "always", "removed"]) assert.deepEqual(f.replies(id), [selected("no")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("stops on an inconsistent name for a known call id", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.send(nameCall("call", { ...named, name: "Write" }));
+  f.finish();
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("bounds the number of known call identities", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  for (let i = 0; i < 4_096; i++) f.send(nameCall(`call-${i}`));
+  assert.equal(f.stopped(), false);
+  f.send(nameCall("overflow"));
+  f.finish();
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("bounds the number of known call identities in permission requests", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  for (let i = 0; i < 4_096; i++) f.permission(`ask-${i}`, [allowOnce, rejectOnce], named, `call-${i}`);
+  assert.equal(f.stopped(), false);
+  f.permission("ask-over", [allowOnce, rejectOnce], named, "overflow");
+  assert.deepEqual(await turn, err("acp_protocol"));
+  assert.deepEqual([f.sources, f.replies("ask-over")], [["identity_limit"], []]);
+});
+
+it("refuses an ID-only request for another session even after a report", async (t) => {
+  const f = fixture(t);
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.permission("permission", [allowOnce, rejectOnce], {}, "call", "other");
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("refuses an ID-only permission before a report at once without a timer", async (t) => {
+  const rejected: (string | undefined)[] = [];
+  const f = fixture(t, { hooks: { onPermissionRejected: (id) => rejected.push(id) } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  const timers = [...f.time.timers.keys()];
+  f.permission("permission", [allowOnce, rejectOnce]);
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  assert.deepEqual(rejected, ["call"]);
+  assert.deepEqual([...f.time.timers.keys()], timers);
+  f.send(nameCall("call"));
+  assert.deepEqual(f.replies("permission"), [selected("no")]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
 it("rejects a late permission before it reports the reason to the conversation", async (t) => {
   const reasons: { id?: string; reason?: string }[] = [];
   const f = fixture(t, { hooks: {
@@ -149,6 +259,111 @@ it("rejects a late permission before it reports the reason to the conversation",
   f.permission("late", [allowOnce, rejectOnce], named, "late");
   assert.deepEqual(f.replies("held"), [selected("yes")]);
   assert.deepEqual(reasons, [{ id: "late", reason: "late_tool_call" }]);
+  f.finish();
+  assert.ok((await turn).ok);
+});
+
+it("charges the inherited agent bytes during the replacement start", async (t) => {
+  const budget = { agentBytes: 980 };
+  const f = fixture(t, { profile: { ...sample, maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
+  assert.deepEqual(await f.open(), err("acp_protocol"));
+  assert.equal(f.stopped(), true);
+});
+
+it("charges the inherited agent bytes on later prompt frames", async (t) => {
+  let budget: { agentBytes: number } | undefined;
+  const f = fixture(t, { profile: { ...sample, maxTurnBytes: 1_000 }, hooks: { agentBudget: () => budget } });
+  assert.ok((await f.open()).ok);
+  budget = { agentBytes: 100 };
+  const turn = f.prompt();
+  f.send(update("usage_update", { pad: "x".repeat(700) }));
+  assert.equal(f.updates.length, 1);
+  assert.ok(budget.agentBytes > 800);
+  f.send(update("usage_update"));
+  assert.equal(f.stopped(), true);
+  assert.deepEqual(await turn, err("acp_protocol"));
+});
+
+for (const [source, act] of [
+  ["line_form", f => f.stdout.write("not JSON\n")],
+  ["reply_id", f => f.send({ id: 99, result: {} })],
+  ["reply_form", f => f.send({ id: f.sent.at(-1)?.id })],
+  ["update_form", f => f.send({ method: "session/update", params: {} })],
+  ["update_session", f => f.send(update("usage_update", {}, "other"))],
+  ["client_method_id", f => f.send({ id: {}, method: "sample/unknown" })],
+  ["identity_changed", f => { f.send(nameCall("call")); f.send(nameCall("call", { ...named, name: "Write" })); }],
+  ["output_error", f => f.stdout.destroy(new Error("sample"))],
+  ["line_size", f => { for (let i = 0; i < 5; i++) f.stdout.write("x".repeat(1024 * 1024)); }],
+  ["prompt_reply", f => f.send({ id: f.sent.at(-1)?.id, result: {} })],
+] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[]) {
+  it(`records the source of a protocol stop: ${source}`, async (t) => {
+    const f = fixture(t);
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    act(f);
+    assert.deepEqual(await turn, err("acp_protocol"));
+    assert.deepEqual(f.sources, [source]);
+  });
+}
+
+const own = { name: "exec", status: "in_progress" };
+const harmless = [
+  ["line_form", f => f.stdout.write("not JSON\n")],
+  ["reply_id", f => f.send({ id: 99, result: {} })],
+  ["update_form", f => f.send({ method: "session/update", params: {} })],
+  ["update_form", f => f.send({ method: "session/update", params: { update: { sessionUpdate: "tool_call_update", toolCallId: "call", ...own, status: "failed" } } })],
+  ["update_session", f => f.send(update("usage_update", {}, "other"))],
+  ["update_session", f => f.send(update("tool_call", { toolCallId: "call", ...named }, "other"))],
+  ["client_method", f => f.send({ id: "method", method: "sample/unknown" })],
+  ["client_method_id", f => f.send({ id: {}, method: "sample/unknown" })],
+  ["identity_changed", f => { f.send(nameCall("call")); f.send(nameCall("call", { ...named, name: "Write" })); }],
+] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[];
+for (const [index, [source, act]] of harmless.entries()) {
+  it(`a tolerant profile records ${source} and goes on (${index})`, async (t) => {
+    const f = fixture(t, { profile: tolerant });
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    act(f);
+    f.finish();
+    assert.ok((await turn).ok);
+    assert.deepEqual([f.skips, f.sources, f.stopped()], [[source], [], false]);
+  });
+}
+
+for (const [source, act] of [
+  ["update_form", f => f.send({ method: "session/update", params: { update: { sessionUpdate: "tool_call", toolCallId: "call", ...own } } })],
+  ["update_form", f => f.send({ method: "session/update", params: { sessionId: "sample-session", update: { toolCallId: "call", ...own } } })],
+  ["update_session", f => f.send(update("tool_call_update", { toolCallId: "call", ...own }, "other"))],
+  ["line_form", f => f.stdout.write('{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call"\n')],
+  ["line_form", f => f.stdout.write('[{"jsonrpc":"2.0","id":1,"method":"terminal/create"}]\n')],
+] as readonly (readonly [string, (f: ReturnType<typeof fixture>) => void])[]) {
+  it(`a tolerant profile stops at ${source} if a tool of the agent can run`, async (t) => {
+    const f = fixture(t, { profile: tolerant });
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    act(f);
+    assert.equal((await turn).ok, false);
+    assert.deepEqual([f.sources, f.skips, f.stopped()], [[source], [], true]);
+  });
+}
+
+for (const [fields, stops] of [[own, true], [{ ...own, status: "failed" }, false], [named, false]] as const) {
+  it(`a tolerant profile ${stops ? "stops at" : "ignores"} a report before the prompt: ${JSON.stringify(fields)}`, async (t) => {
+    const f = fixture(t, { profile: tolerant, afterNew: [update("tool_call_update", { toolCallId: "call", ...fields })] });
+    await f.open();
+    assert.deepEqual([f.failures.map(({ error }) => error), f.skips], stops ? [["builtin_tool_blocked"], []] : [[], ["update_before_prompt"]]);
+  });
+}
+
+it("a tolerant profile gives no permission for an ID that changed its tool", async (t) => {
+  const f = fixture(t, { profile: tolerant, hooks: { admitPermission: () => true } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send(nameCall("call"));
+  f.send(nameCall("call", { ...named, name: "Write" }));
+  f.send(nameCall("call"));
+  f.permission("ask", [allowOnce, rejectOnce], named);
+  assert.deepEqual(f.replies("ask"), [selected("no")]);
   f.finish();
   assert.ok((await turn).ok);
 });

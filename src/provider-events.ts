@@ -1,6 +1,6 @@
 import type { ProviderId } from "./models.js";
 
-type EventScope = ProviderId | "claude" | "anthropic" | "ollama";
+type EventScope = ProviderId | "claude" | "anthropic" | "ollama" | "devin";
 
 /**
  * Log event names for one provider leg, derived from that provider's id.
@@ -203,6 +203,58 @@ export const AGY_EVENTS = {
   usageRecordingDropped: "agy_usage_recording_dropped",
   usageRecordingUnavailable: "agy_usage_recording_unavailable",
 } as const satisfies Readonly<Record<string, `agy_${string}`>>;
+
+export const DEVIN_EVENTS = {
+  termsNoticeMissing: "devin_terms_notice_missing",
+  ...scopedEvents("devin"),
+  acpProtocol: "devin_acp_protocol",
+  badModelId: "devin_bad_model_id",
+  binaryMissing: "devin_binary_missing",
+  builtinToolBlocked: "devin_builtin_tool_blocked",
+  busy: "devin_busy",
+  controlsUnavailable: "devin_controls_unavailable",
+  conversationBusy: "devin_conversation_busy",
+  conversationCap: "devin_conversation_cap",
+  deadlineExceeded: "devin_deadline_exceeded",
+  documentUnsupported: "devin_document_unsupported",
+  evictionPending: "devin_eviction_pending",
+  forcedToolChoice: "devin_forced_tool_choice",
+  hooksUnconfirmed: "devin_hooks_unconfirmed",
+  imageUnsupported: "devin_image_unsupported",
+  invalidRequest: "devin_invalid_request",
+  lateToolCall: "devin_late_tool_call",
+  launcherUnverified: "devin_launcher_unverified",
+  modelUnavailable: "devin_model_unavailable",
+  permissionDenied: "devin_permission_denied",
+  permissionUnanswerable: "devin_permission_unanswerable",
+  processCap: "devin_process_cap",
+  processCheckTimeout: "devin_process_check_timeout",
+  processExited: "devin_process_exited",
+  promptTooLarge: "devin_prompt_too_large",
+  quota: "devin_quota",
+  refusal: "devin_refusal",
+  relayShuttingDown: "devin_relay_shutting_down",
+  reportSkipped: "devin_report_skipped",
+  requestAlreadyFailed: "devin_request_already_failed",
+  resultNotUsed: "devin_result_not_used",
+  holdTimeout: "devin_hold_timeout",
+  serverStopping: "devin_server_stopping",
+  sessionNotFound: "devin_session_not_found",
+  startFailed: "devin_start_failed",
+  stateInRepository: "devin_state_in_repository",
+  stopSequencesUnsupported: "devin_stop_sequences_unsupported",
+  streamIdle: "devin_stream_idle",
+  systemTextChanged: "devin_system_text_changed",
+  toolIdCollision: "devin_tool_id_collision",
+  toolListChanged: "devin_tool_list_changed",
+  toolResultTooLarge: "devin_tool_result_too_large",
+  toolResultsMismatch: "devin_tool_results_mismatch",
+  tooManyToolCalls: "devin_too_many_tool_calls",
+  turnTimeout: "devin_turn_timeout",
+  unavailable: "devin_unavailable",
+  versionUnsupported: "devin_version_unsupported",
+} as const satisfies Readonly<Record<string, `devin_${string}`>>;
+
 /**
  * Kimi leg events: the provider table, plus local request and sign-in events.
  * The type pins each added name to the `kimi_` prefix.

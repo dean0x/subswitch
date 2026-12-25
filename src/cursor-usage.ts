@@ -34,7 +34,7 @@ export const sumCursorUsage = (usage: CursorTokenCounts): number =>
 
 type EngineSample = Parameters<NonNullable<AcpConversationDeps["recordUsage"]>>[0];
 const OUTCOMES = {
-  end_turn: "end_turn", max_tokens: "max_tokens", cancelled: "stopped", refusal: "error", error: "error",
+  end_turn: "end_turn", max_tokens: "max_tokens", cancelled: "stopped", quota: "error", refusal: "error", error: "error",
 } as const satisfies Readonly<Record<EngineSample["outcome"], CursorUsageSample["outcome"]>>;
 
 /** Give a sample of the shared engine the form of the usage file. */

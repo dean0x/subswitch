@@ -22,7 +22,7 @@ import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
 import { homedir } from "node:os";
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { relayFolder } from "../../src/relay-record.js";
 import { CURSOR_SESSION_ERRORS } from "../../src/cursor-errors.js";
 import { textDelta } from "../fixtures/cursor-sdk-events.js";
@@ -780,9 +780,14 @@ describe("buildDeps — SEC-04 host-rejection gate (anthropic.baseUrl)", () => {
 // ---------------------------------------------------------------------------
 
 describe("loadConfig — example config schema sync (PF-010)", () => {
-  it("subswitch.config.example.json parses cleanly against the current schema", () => {
-    const result = loadConfig({ configPath: join(process.cwd(), "subswitch.config.example.json") });
+  it("subswitch.config.example.json parses as a user config and keeps Devin off", async t => {
+    const { home, configFile } = await cliChildFolders();
+    t.after(() => rm(home, { recursive: true, force: true }));
+    // The Devin block is valid in a user file, not in a repository.
+    await writeFile(configFile, await readFile(new URL("../../subswitch.config.example.json", import.meta.url)));
+    const result = loadConfig({ configPath: configFile, env: {} });
     assert.ok(result.ok, `example config must parse: ${!result.ok ? result.error.message : ""}`);
+    assert.deepEqual(result.value.config.providers.devin, { ...defaultConfig().providers.devin, enabled: false });
     // Values spot-check: allowInsecureBaseUrl must be false in the example so
     // users don't accidentally opt in to credential forwarding.
     assert.strictEqual(result.value.config.anthropic.allowInsecureBaseUrl, false, "anthropic.allowInsecureBaseUrl must be false in example");
@@ -796,7 +801,7 @@ describe("loadConfig — example config schema sync (PF-010)", () => {
     );
     assert.deepStrictEqual(result.value.config.modelRedirects["review-with-fallback"], {
       primary: "anthropic",
-      claudeModel: "claude-opus-5-5",
+      claudeModel: "claude-opus-5-6",
       enabled: false,
       fallbacks: [{ target: "codex:gpt-6.2-sol" }],
       triggers: ["limit"],

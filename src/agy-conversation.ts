@@ -21,6 +21,7 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     bridgeTool: agyBridgeTool,
     admitPermission: ({ tool, tools }) => agyAdmitsTool(tool, tools),
     maxTurnCalls: agyMaxTurnCalls(limits.maxHeldCalls),
+    countsAsReportedCall: () => true,
     // A reported failure can describe a tool result with an error or arguments that the agent refuses.
     finalStatus: ({ status }, open, held) => open < held && (status === "failed" || status === "cancelled"),
     usageScope: "prompt",
@@ -30,8 +31,10 @@ export const createAgyConversations = (limits: AcpConversationLimits, deps: AgyC
     usageSource: "engine",
     unmatchedResults: "keep",
     rememberFailure: () => false,
+    finishedCalls: "prompt",
     lostResults: () => "refuse",
     repeat: "non_stream",
+    restartKeepsLimits: false,
     reuseAfterCancel: true,
     classifyEnd: (end) => ok(end),
     keepStartFault: (error) => error !== "relay_shutting_down" && error !== "model_unavailable",

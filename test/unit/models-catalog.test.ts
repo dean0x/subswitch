@@ -12,7 +12,7 @@ import { doctorEvidence } from "../helpers/ollama-doctor.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
 
-const configResult = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => "{}" });
+const configResult = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => '{"providers":{"ollama":{}}}' });
 assert.ok(configResult.ok);
 const { config } = configResult.value;
 const local = (name: string): OllamaSnapshot["rows"][number] => ({

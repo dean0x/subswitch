@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
@@ -12,6 +13,7 @@ import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import { loadConfig, MAX_CONFIG_BYTES } from "../../src/config.js";
+import { probeCursorStoredSignIn } from "../../src/cursor-auth.js";
 import { readDoctorFile } from "../../src/doctor-file-read.js";
 import { runDoctorJson, type DoctorJsonDeps } from "../../src/doctor-json.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
@@ -40,7 +42,8 @@ const setTimer: TogetherKeyReaderDeps["setTimer"] = (expire, ms) => {
 };
 
 const config = (providers: object = {}) => {
-  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }) });
+  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }),
+    checkDevinSource: () => ok(undefined) });
   assert.ok(result.ok);
   return result.value;
 };
@@ -48,8 +51,10 @@ const emptyApiKey = { env: () => "absent", probe: async () => "absent" } satisfi
 const togetherProbe = (probe: DoctorJsonDeps["apiKeys"]["together"]["probe"]): DoctorJsonDeps["apiKeys"] =>
   ({ together: { ...emptyApiKey, probe }, zai: emptyApiKey });
 const noCursor: DoctorJsonDeps["cursor"] = { locateSdk: () => err("sdk_missing"), key: () => "absent", stored: () => ok("absent") };
+const fileError = (code: string) => Object.assign(new Error("fixture"), { code });
+const fail = () => { throw new Error("fixture"); };
 const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
-  now: () => now, platform: "darwin", apiKeys: { together: emptyApiKey, zai: emptyApiKey },
+  now: () => now, home, platform: "darwin", apiKeys: { together: emptyApiKey, zai: emptyApiKey },
   readBoundedFile: async () => ok(undefined), readKimi: async () => err("credential_missing"),
   cursor: noCursor,
   ollama: noOllama,
@@ -117,7 +122,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), cursorRow(false, "unknown"), expected("zai", false, "not_checked"),
     expected("agy", false, "not_checked"),
-    expected("ollama", true, "signed_out"),
+    expected("ollama", false, "not_checked"), expected("devin", false, "not_checked"),
   ] });
 });
 
@@ -232,22 +237,62 @@ test("Cursor reports the key before the stored sign-in, also when off, and does 
   }
 });
 
+test("checks the Cursor SDK sign-in entry once on both platforms, also when the route is off", async () => {
+  for (const platform of ["darwin", "linux"] as const) {
+    for (const [failure, state] of [[undefined, "signed_in"], ["ENOENT", "signed_out"], ["EACCES", "unknown"], ["ENOTDIR", "unknown"]] as const) {
+      for (const enabled of [false, true]) {
+        const paths: string[] = [];
+        const stored = () => probeCursorStoredSignIn(home, (path) => {
+          paths.push(path);
+          if (failure !== undefined) throw fileError(failure);
+        });
+        const deps = defaults({ platform, cursor: { ...noCursor, stored } });
+        assert.deepEqual(await row("cursor", deps, config(enabled ? { cursor: {} } : {})), cursorRow(enabled, state));
+        assert.deepEqual(paths, [join(home, ".cursor", "sdk", "auth.json")]);
+      }
+    }
+  }
+});
+
 test("only the Cursor row has the state of the SDK, and a failed check is unknown", async () => {
-  const fail = () => { throw new Error("fixture"); };
   for (const [locateSdk, sdk] of [[() => ok({ version: "1.6.1" }), "present"], [() => err("sdk_missing"), "absent"],
     [() => err("sdk_incompatible"), "incompatible"], [fail, "unknown"]] as const satisfies readonly (readonly [DoctorJsonDeps["cursor"]["locateSdk"], string])[]) {
     const { providers } = await decode(defaults({ cursor: { ...noCursor, locateSdk } }));
     assert.deepEqual(providers.filter((value) => Object.hasOwn(value, "sdk")), [cursorRow(false, "signed_out", sdk)]);
   }
+});
+
+test("maps Devin presence without an API key read", async t => {
+  const file = { isFile: () => true };
+  const link = { isFile: () => false, isSymbolicLink: () => true };
+  for (const [entry, state] of [["ENOENT", "signed_out"], ["EACCES", "unknown"], [link, "unknown"], [file, "signed_in"]] as const) {
+    await t.test(`TP-36 maps Devin presence for ${state} without an API key read`, async () => {
+      const paths: string[] = [];
+      const deps = defaults({ env: { WINDSURF_API_KEY: randomUUID() }, lstat: async (path) => {
+        paths.push(path);
+        if (typeof entry === "string") throw fileError(entry);
+        return entry;
+      } });
+      assert.deepEqual(await row("devin", deps, config({ devin: { enabled: true } })), expected("devin", true, state));
+      assert.deepEqual(paths, [join(home, ".local", "share", "devin", "credentials.toml")]);
+    });
+  }
+  for (const invalid of [undefined, "relative"]) {
+    const paths: string[] = [];
+    const deps = defaults({ home: invalid, lstat: async (path) => { paths.push(path); return file; } });
+    assert.deepEqual(await row("devin", deps, config({ devin: { enabled: true } })), expected("devin", true, "unknown"));
+    assert.deepEqual(await row("cursor", deps), cursorRow(false, "signed_out"));
+    assert.deepEqual(paths, []);
+  }
   assert.deepEqual(await row("cursor", defaults({ cursor: { ...noCursor, stored: fail } })), cursorRow(false, "unknown"));
 });
 
-test("does not check Ollama when off", async () => {
+for (const [label, providers] of [["off", { ollama: { enabled: false } }], ["not configured", {}]] as const) test(`does not check Ollama when ${label}`, async () => {
   const calls: string[] = [];
   const ollama = { ...noOllama, binaryFs: doctorInstall(true, calls),
     readSnapshot: () => { calls.push("snapshot"); return err("absent" as const); },
     connect: () => { calls.push("connect"); return new net.Socket(); } };
-  assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: { enabled: false } })),
+  assert.deepEqual(await row("ollama", defaults({ ollama }), config(providers)),
     expected("ollama", false, "not_checked"));
   assert.deepEqual(calls, []);
 });
@@ -255,16 +300,16 @@ test("does not check Ollama when off", async () => {
 test("does not start an Ollama check after cancel", async () => {
   const calls: string[] = [];
   const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
-  const result = await runDoctorJson(config(), defaults({ ollama }), AbortSignal.abort());
+  const result = await runDoctorJson(config({ ollama: {} }), defaults({ ollama }), AbortSignal.abort());
   assert.ok(result.ok);
-  assert.deepEqual(JSON.parse(result.value).providers.at(-1), expected("ollama", true, "unknown"));
+  assert.deepEqual((JSON.parse(result.value).providers as ReturnType<typeof expected>[]).find(({ id }) => id === "ollama"), expected("ollama", true, "unknown"));
   assert.deepEqual(calls, []);
 });
 
-test("reports no trusted Ollama binary under auto", async () => {
+test("reports no trusted Ollama binary with an empty Ollama block", async () => {
   const calls: string[] = [];
   const ollama = { ...noOllama, binaryFs: doctorInstall(false, calls) };
-  assert.deepEqual(await row("ollama", defaults({ ollama })), expected("ollama", true, "signed_out"));
+  assert.deepEqual(await row("ollama", defaults({ ollama }), config({ ollama: {} })), expected("ollama", true, "signed_out"));
   assert.ok(calls.length > 0);
 });
 
@@ -284,7 +329,7 @@ test("uses live tags and stored facts with one proof and no show or chat", async
   const calls: string[] = [];
   const ollama = { binaryFs: doctorInstall(false, calls), snapshotDirectory: directory,
     proveOwner: async () => { proofs++; return doctorOwner(); } };
-  const loaded = config();
+  const loaded = config({ ollama: {} });
   const address = parseOllamaAddress(fake.address);
   assert.ok(address.ok);
   const providers = { ...loaded.config.providers, ollama: { ...loaded.config.providers.ollama, address: address.value } };
@@ -371,7 +416,7 @@ for (const end of ["cancel", "deadline"] as const) {
       } };
     const result = await runDoctorJson(config({ ollama: { address: fake.address } }), defaults({ ollama }), cancel.signal);
     assert.ok(result.ok);
-    assert.deepEqual(JSON.parse(result.value).providers.at(-1), expected("ollama", true, "unknown"));
+    assert.deepEqual((JSON.parse(result.value).providers as ReturnType<typeof expected>[]).find(({ id }) => id === "ollama"), expected("ollama", true, "unknown"));
     assert.ok(closed);
     await closed;
     assert.equal(stalled.active(), 0);
@@ -395,7 +440,14 @@ test("deadlines cancel stalled credential probes in parallel and keep the local 
   assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), cursorRow(false, "signed_in"), expected("zai", false, "not_checked"),
-    expected("agy", false, "not_checked"), expected("ollama", true, "signed_out")]);
+    expected("agy", false, "not_checked"), expected("ollama", false, "not_checked"), expected("devin", false, "not_checked")]);
+});
+
+test("returns unknown and cancels a stalled Devin presence check", async () => {
+  const stalled = pendingProbe();
+  const deps = defaults({ lstat: (_path, signal) => stalled.wait(signal) });
+  assert.deepEqual(await row("devin", deps, config({ devin: { enabled: true } })), expected("devin", true, "unknown"));
+  assert.equal(stalled.active(), 0);
 });
 
 test("with Ollama off, JSON doctor does not spawn, write, use the network, or open, read or follow auth.json", async (t) => {

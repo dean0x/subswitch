@@ -1,5 +1,7 @@
 import { isUtf8 } from "node:buffer";
+import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
+import { devinDataHome } from "./devin-runner.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
@@ -49,6 +51,9 @@ export interface DoctorJsonDeps {
   readonly ollama?: OllamaDoctorDeps;
   readonly now: () => number;
   readonly platform: NodeJS.Platform;
+  readonly home?: string | undefined;
+  readonly lstat?: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
+  readonly env?: Readonly<NodeJS.ProcessEnv>;
   readonly apiKeys: { readonly [K in KeyProviderId]: {
     readonly env: () => Presence;
     readonly probe: (signal: AbortSignal) => Promise<Presence>;
@@ -162,6 +167,20 @@ const cursorPresence = ({ key, stored }: DoctorJsonDeps["cursor"]): Presence => 
   return file.ok ? file.value : "unknown";
 };
 
+const filePresence = async (path: string, deps: DoctorJsonDeps, signal: AbortSignal): Promise<Presence> => {
+  const { lstat } = deps;
+  if (lstat === undefined) return "unknown";
+  const presence = await observe(async () => {
+    try {
+      const entry = await lstat(path, signal);
+      return entry.isFile() ? "present" : "unknown";
+    } catch (cause) {
+      return cause instanceof Error && "code" in cause && cause.code === "ENOENT" ? "absent" : "unknown";
+    }
+  }, signal);
+  return presence ?? "unknown";
+};
+
 type Probe = (config: LoadConfigResult["config"], deps: DoctorJsonDeps, enabled: boolean, budget: OllamaHttpBudget) => Promise<SignIn | CursorCheck>;
 
 const apiKeyProbe = (id: KeyProviderId, envWhenOff: boolean): Probe => async (config, deps, enabled, { signal }) => {
@@ -202,6 +221,12 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
   zai: apiKeyProbe("zai", false),
   gemini: async () => signIn("removed"),
   agy: async () => signIn("not_checked"),
+  devin: async (config, deps, _enabled, { signal }) => {
+    if (!directProviderState(config, "devin").requestable) return signIn("not_checked");
+    if (deps.home === undefined || !isAbsolute(deps.home)) return signIn("unknown");
+    const presence = await filePresence(join(devinDataHome(deps.env ?? {}, deps.home), "devin", "credentials.toml"), deps, signal);
+    return signIn(presenceState[presence]);
+  },
   cursor: async (_config, { cursor }, _enabled, { signal }) => {
     const state = await observe(async () => cursorPresence(cursor), signal);
     const sdk = await observe(async () => cursorSdk(cursor), signal);
@@ -209,9 +234,6 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
   },
   ollama: async (config, deps, enabled, budget) => signIn((await inspectOllama(config.providers.ollama, deps.ollama, enabled, budget)).state),
 };
-
-// Auto sign-in checks do not imply that Kimi or Cursor is enabled in the report.
-const diagnosticsInAuto: ReadonlySet<ProviderId> = new Set(["ollama"]);
 
 const withDeadline = async <T>(ms: number, run: (budget: OllamaHttpBudget) => Promise<T>): Promise<T> => {
   const controller = new AbortController();
@@ -235,7 +257,7 @@ export const runDoctorJson = async (
   if (checkedAt === undefined) return err("invalid_clock");
   const providers = await withDeadline(TOTAL_MS, (total) => Promise.all(PROVIDER_IDS.map((id) =>
     withDeadline(PROBE_MS, async (probe) => {
-      const enabled = diagnosticsInAuto.has(id) ? directProviderState(config, id).requestable : id === "codex" || configuredProviders.has(id);
+      const enabled = id === "codex" || configuredProviders.has(id);
       const signals = [total.signal, probe.signal];
       if (cancel !== undefined) signals.push(cancel);
       const budget = { deadline: Math.min(total.deadline, probe.deadline), signal: AbortSignal.any(signals) };

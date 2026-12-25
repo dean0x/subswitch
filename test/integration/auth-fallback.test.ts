@@ -14,7 +14,7 @@ import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, st
   type RecordedRequest, type UpstreamHandler } from "./fake-upstreams.js";
 
 const terra = "gpt-6.1-terra";
-const opus = "claude-opus-5-5";
+const opus = "claude-opus-5-6";
 const sonnet = "claude-sonnet-5";
 const alias = "fixture-model-ALPHA";
 const note = "The switch to Claude did not run because the conversation holds thinking blocks.";
@@ -195,7 +195,7 @@ test("uses only the exact request key for terra and its full ID", async t => {
 });
 
 test("does not borrow an entry through an alias or a redirect", async t => {
-  const redirect = "claude-opus-5-5";
+  const redirect = "claude-opus-5-6";
   const rig = await codexRefusal(t, { authFallbacks: authRows(terra), modelRedirects: { [redirect]: { target: `codex:${terra}` } } });
   for (const [name, model] of [["an alias", alias], ["a redirect", redirect]] as const) {
     await t.test(`does not borrow the keyed target through ${name}`, async () => {

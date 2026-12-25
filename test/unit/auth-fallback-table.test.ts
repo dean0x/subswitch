@@ -107,7 +107,7 @@ test("resolves Claude families only from the built-in catalog at use", () => {
     }
   }`);
   assert.deepEqual(entries.map(([, entry]) => resolveTarget(entry.target)), [
-    "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5",
+    "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5",
   ]);
   assert.equal(resolveTarget({ kind: "catalog", id: "claude-fixture-unlisted" }), undefined);
 });

@@ -77,6 +77,10 @@ export const refusingProviderDeps = (refused: string[]) => ({
       throw new Error("Unexpected agy start: inject the agy deps");
     },
   },
+  devin: { prepare: async () => {
+    refused.push("devin.prepare");
+    throw new Error("Unexpected Devin start: inject the Devin deps");
+  } },
   ollama: refusingOllamaDeps(refused),
 } satisfies ProviderDepsById);
 

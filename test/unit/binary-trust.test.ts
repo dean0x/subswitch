@@ -5,6 +5,7 @@ import {
 } from "../../src/binary-trust.js";
 import { resolveCliBinary, resolveCursorBinary } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
+import * as trust from "../../src/binary-trust.js";
 
 const appPaths = (parent: string) => {
   const bundle = `${parent}/Example.app`;
@@ -356,4 +357,75 @@ it("keeps the Cellar option and the lib option separate", () => {
   const program = { [brewLib.entry]: file };
   assert.deepEqual(resolveTrustedExecutable(brewLib.entry, libFs(program), allowHomebrewCellar), refused);
   assert.deepEqual(resolveTrustedFile(brew.node, cellarFs(), allowHomebrewLib), refused);
+});
+
+const folderLink = "/tools/current";
+const targetBin = "/install/version/bin";
+const targetFile = `${targetBin}/sample`;
+const throughFolder = `${folderLink}/bin/sample`;
+for (const [name, parent, alias, expected] of [
+  ["a relative directory link with dot segments", directory, link, true],
+  ["a group-writable link parent", adminDirectory, link, false],
+  ["a foreign-owned directory link", directory, { ...link, uid: 101 }, false],
+] as const) {
+  it(`checks ${name} before it accepts the final file`, () => {
+    const fs = fsWith({ "/tools": parent, [folderLink]: alias, "/install/version": directory,
+      [targetBin]: directory, [targetFile]: file }, { [throughFolder]: targetFile },
+    { [folderLink]: "../install/./version" });
+    assert.equal(trust.checkExecutableLinks(throughFolder, targetFile, fs), expected);
+  });
+}
+
+for (const hops of [40, 41]) {
+  it(`checks the directory link limit at ${hops} links`, () => {
+    const entries = Object.fromEntries(Array.from({ length: hops }, (_, i) => [`/tools/link${i}`, link]));
+    const targets = Object.fromEntries(Array.from({ length: hops }, (_, i) =>
+      [`/tools/link${i}`, i + 1 === hops ? "/install" : `link${i + 1}`]));
+    const candidate = "/tools/link0/app";
+    const real = "/install/app";
+    const fs = fsWith({ ...entries, [real]: file }, { [candidate]: real }, targets);
+    assert.equal(trust.checkExecutableLinks(candidate, real, fs), hops === 40);
+  });
+}
+
+it("refuses a link walk that ends at a different file than the checked real path", () => {
+  assert.equal(trust.checkExecutableLinks(cliLink, launcher, fsWith({}, { [cliLink]: launcher })), false);
+});
+
+const caskroom = "/opt/homebrew/Caskroom";
+const cask = `${caskroom}/example-cli`;
+const caskFile = `${cask}/program`;
+const caskOptions = { allowHomebrewCaskroom: "example-cli" };
+const caskFs = (overrides: Readonly<Record<string, Entry>> = {}) => fsWith({
+  "/opt": directory, "/opt/homebrew": userDirectory, [caskroom]: adminDirectory, [cask]: userDirectory,
+  [caskFile]: file, [`${caskroom}/sibling`]: file, ...overrides,
+});
+
+it("accepts the standard Caskroom only for the named package", () => {
+  assert.deepEqual(resolveTrustedExecutable(caskFile, caskFs(), caskOptions), ok(caskFile));
+  assert.deepEqual(resolveTrustedExecutable(`${caskroom}/sibling`, caskFs(), caskOptions), refused);
+});
+
+for (const [name, overrides] of Object.entries<Readonly<Record<string, Entry>>>({
+  "foreign owner": { [caskroom]: { ...adminDirectory, uid: 101 } },
+  "wrong group": { [caskroom]: { ...adminDirectory, gid: 20 } },
+  "wrong mode without shared write": { [caskroom]: { ...adminDirectory, mode: 0o755 } },
+  "sticky mode": { [caskroom]: { ...adminDirectory, mode: 0o1775 } },
+  "link": { [caskroom]: link },
+  "shared-write package directory": { [cask]: adminDirectory },
+  "sticky shared-write package directory": { [cask]: { ...adminDirectory, mode: 0o1775 } },
+  "shared-write program": { [caskFile]: { ...file, mode: 0o775 } },
+})) {
+  it(`refuses a Caskroom install with ${name}`, () => {
+    assert.deepEqual(resolveTrustedExecutable(caskFile, caskFs(overrides), caskOptions), refused);
+  });
+}
+
+it("does not admit a Caskroom program for other trust rules", () => {
+  const fs = caskFs();
+  assert.deepEqual(resolveCursorBinary(caskFile, undefined, fs), err("binary_missing"));
+  assert.deepEqual(resolveCliBinary(caskFile, undefined, fs, ["agy"]), refused);
+  assert.deepEqual(resolveTrustedAppCli(caskFile, fs, allowMacApplications), refused);
+  assert.deepEqual(resolveTrustedExecutable(caskFile, fs, allowHomebrewCellar), refused);
+  assert.deepEqual(resolveTrustedFile(caskFile, fs, allowHomebrewLib), refused);
 });

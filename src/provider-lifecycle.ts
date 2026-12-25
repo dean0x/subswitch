@@ -52,9 +52,10 @@ export async function waitForProviderCloses(closes: readonly Promise<void>[]): P
   finally { clearTimeout(timer); }
 }
 
-export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends ProviderSlot = ProviderSlot>(
+export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends ProviderSlot = ProviderSlot,
+  Devin extends ProviderSlot = ProviderSlot>(
   createCursor: SlotFactory<Cursor>, createAgy?: SlotFactory<Agy>,
-  ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">,
+  ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">, createDevin?: SlotFactory<Devin>,
 ) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
@@ -78,6 +79,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   const slots = {
     cursor: makeSlot(createCursor, (close) => Promise.resolve().then(close)),
     agy: makeSlot(createAgy, async (close) => close()),
+    devin: makeSlot(createDevin, async (close) => close()),
   };
 
   const close = (instance: Instance): Promise<void> => {
@@ -92,7 +94,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   };
 
   const replace = (inputs: ProviderInputs, needsCursor = false, needsAgy = false,
-    ollamaConfig?: { readonly enabled: boolean; readonly startTimeoutMs: number },
+    ollamaConfig?: { readonly enabled: boolean; readonly startTimeoutMs: number }, needsDevin = false,
   ): Result<ProviderGeneration, "deferred"> => {
     if (closing !== undefined) return err("deferred");
     const next = new Map<HotProvider, Instance>();
@@ -127,7 +129,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
       retired.add(instance);
       if (instance.users === 0) void close(instance);
     }
-    startNeededSlots(slots, { cursor: needsCursor, agy: needsAgy });
+    startNeededSlots(slots, { cursor: needsCursor, agy: needsAgy, devin: needsDevin });
 
     const instances = [...next.values()];
     return ok({ providers, ...(accepted === undefined ? {} : { ollama: accepted.value }), acquire: () => {
@@ -147,6 +149,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   return {
     get cursor(): Cursor | undefined { return slots.cursor.slot; },
     get agy(): Agy | undefined { return slots.agy.slot; },
+    get devin(): Devin | undefined { return slots.devin.slot; },
     replace,
     activateOllama(recordAvailable = true): void { void ollama?.activate(recordAvailable); },
     disableSweep(): void { sweepEnabled = false; },

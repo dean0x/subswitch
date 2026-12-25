@@ -13,7 +13,8 @@
  * and execFileSync can start this Node binary (process.execPath) with those exact arguments.
  * The preload logs each such call as "allowed <function> <file>". It refuses all other
  * calls to the seven replacements. SUBSWITCH_TEST_CURSOR_FAKE=1 permits only spawn of
- * the fake Cursor executable next to the test log.
+ * the fake Cursor executable next to the test log. SUBSWITCH_TEST_DEVIN_FAKE=1 permits
+ * only spawn of the devin-test-bin executable next to the test log.
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".
@@ -57,8 +58,10 @@ type Denied = (typeof DENIED)[number];
 const ALLOWABLE: ReadonlySet<Denied> = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
 
 const cursorFake = process.env["SUBSWITCH_TEST_CURSOR_FAKE"] === "1" ? join(dirname(log), "fake-cursor-agent") : undefined;
+const devinFake = process.env["SUBSWITCH_TEST_DEVIN_FAKE"] === "1" ? join(dirname(log), "devin-test-bin") : undefined;
 const isAllowed = (name: Denied, file: unknown, args: unknown): boolean => {
   if (cursorFake !== undefined && file === cursorFake && name === "spawn") return true;
+  if (devinFake !== undefined && file === devinFake && name === "spawn") return true;
   return allowArgs !== undefined && ALLOWABLE.has(name) && file === process.execPath && Array.isArray(args) &&
     args.length === allowArgs.length && args.every((arg, index) => arg === allowArgs[index]);
 };

@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { it } from "node:test";
+import { z } from "zod";
 import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
+import { claudeModel, claudeResolver } from "../../src/claude-models.js";
 import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
-import { FileConfigSchema } from "../../src/config.js";
+import { FileConfigSchema, providerState } from "../../src/config.js";
+import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
+import { DEVIN_ERRORS } from "../../src/devin-errors.js";
+import { runDevinLogin } from "../../src/devin-login.js";
+import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js";
+import { makeRealFsDeps } from "../../src/init.js";
+import { ACCEPT_TERMS } from "../../src/login-config.js";
+import { PROVIDER_IDS } from "../../src/models.js";
+import { cliChildFolders } from "../helpers/cli-child.js";
 
 const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
 const section = (heading: string): string => {
@@ -58,9 +69,9 @@ it("documents login and both undo steps without a manual Z.ai setup", () => {
 it("states when Ollama runs and what the local route can check", () => {
   const keys = Object.keys(FileConfigSchema.shape.providers.unwrap().shape.ollama.unwrap().shape);
   assertClaims("## Ollama (local models)", [
-    "The route is on by default. No config block is necessary.",
-    "If no saved model list exists, the relay can start your installed Ollama to read its models.",
-    "Set `providers.ollama.enabled: false` to turn it off.",
+    "The route is off by default. A `providers.ollama` block in the user config turns it on.",
+    "If the route is on and no saved model list exists, the relay can start your installed Ollama to read its models.",
+    "Remove the `providers.ollama` block, or set `providers.ollama.enabled: false` in it:",
     "Subswitch never stops an Ollama server.",
     "Stop the old relay and start it again before you first use an `ollama:` name.",
     "The relay does not check a name on any other path, for example `/v1/complete`, or a name inside a batch body.",
@@ -179,6 +190,134 @@ it("keeps the agy control matrix explicit about the live check", () => {
     ["A", "B", "C", "D", "E", "F", "G"]);
 });
 
+it("states which forms to check and when to review Devin step 2 evidence", () => {
+  const guide = readFileSync(new URL("../../e2e/gates/README.md", import.meta.url), "utf8");
+  const step2 = guide.split("\n## Devin live check\n")[1]?.split("\n## ", 1)[0] ?? "";
+  assert.match(step2, /Prompts 5 to 9 run first\./u);
+  assert.match(step2, /the forms `mcp_list_servers`, `mcp_list_tools` and `direct_name` are unconfirmed/u);
+  assert.match(step2, /`permissionAfterName` counts requests that give only a call ID that the gate already knows\./u);
+  assert.match(step2, /`order\.O4` records `unnamed_call` if the first report has no tool name or input\./u);
+  assert.match(step2, /If `toolEvidence\.started` or `toolEvidence\.failed` is not empty, a person must read the report and decide before the merge\./u);
+});
+
+const devinHeading = "## Devin (per-conversation route)";
+const devinTerms = "### Devin terms and data";
+const devinLimits = "### Devin models and message limits";
+const devinControls = "### Devin tool controls and live status";
+const devinConfig = "### Devin config keys and limits";
+const policy = readFileSync(new URL("../../SECURITY.md", import.meta.url), "utf8")
+  .split("\n## Devin CLI sign-in\n")[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
+const homebrewEffect = "Another admin user of the same Mac can replace the Devin CLI from Homebrew.";
+
+it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
+  assert.equal(providerState("devin", { optedIn: false }).requestable, false);
+  assertClaims(devinHeading, ["The route is off by default.", `subswitch login devin [${ACCEPT_TERMS}]`,
+    "`devin auth login`", "does not check the Devin sign-in", `Devin CLI ${DEVIN_MIN_VERSION.join(".")} or later`,
+    "`providers.devin.enabled` to `true`", "`subswitch doctor` and the relay log show a terms reminder", homebrewEffect]);
+  assertClaims(devinControls, ["remove `providers.devin` or set its `enabled` field to `false`"]);
+  const order = section("### `subswitch doctor --json`").match(/The rows are in this order: (.+?`\))\./)?.[1] ?? "";
+  assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
+});
+
+it("TP-148 and TP-180 keep the README in sync with the login notice", async t => {
+  const { home, configFile } = await cliChildFolders();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const lines: string[] = [];
+  const unexpected = () => assert.fail("The notice must not need a terminal or start Devin");
+  const result = await runDevinLogin(new Set(), {
+    platform: process.platform, cwd: home, env: { SUBSWITCH_CONFIG: configFile }, isTTY: false,
+    fs: makeRealFsDeps({ privateTarget: true }), validateConfig: () => true, serviceConfigPath: () => undefined,
+    prompts: unexpected, store: unexpected, readBack: unexpected, checkAgyVersion: unexpected,
+    withCursorHost: unexpected,
+    write: line => lines.push(line), devin: { stateDir: home, runner: unexpected },
+  });
+  assert.equal(result, 1);
+  const notice = lines[0]?.split("\n") ?? [];
+  assert.ok(notice.length >= 13, "Login must print the complete terms notice before it asks for consent");
+  for (const line of notice) {
+    if (line.startsWith("A new Devin CLI version")) assert.ok(policy.includes(line), `SECURITY: missing ${line}`);
+    else if (line.startsWith("All tool results") || line.startsWith("One message") || line.startsWith("These two times")) {
+      assertClaims(devinLimits, [line]);
+    } else if (line.startsWith("This route is experimental")) {
+      const [first = "", rest = ""] = line.split(". ");
+      for (const text of [section("## Devin (per-conversation route)"), policy]) assert.ok(text.includes(`**${first}.** ${rest}`));
+    } else assertClaims(devinTerms, [line]);
+  }
+  assertClaims(devinTerms, ["2026-11-16", "2026-06-30", '7.2', '"at any time without notice"']);
+});
+
+it("TP-82 and TP-180 state Devin model checks, late results, and configurable limits", () => {
+  const defaults = FileConfigSchema.shape.providers.unwrap().shape.devin.parse({});
+  assert.equal(defaults.holdTimeoutMs, 90_000);
+  assert.equal(FileConfigSchema.shape.providers.unwrap().shape.agy.parse({}).holdTimeoutMs, 150_000);
+  assertClaims(devinLimits, [
+    ...DEVIN_FAMILIES.map(({ id }) => `\`${DEVIN_MODEL_QUALIFIER}${id}\``),
+    "`subswitch models` does not know which models the account offers.",
+    "The refusal fallback model is not known.",
+    "The server list (`mcp_list_servers`) and the tool list (`mcp_list_tools`) do not count toward the message's tool call limit.",
+    `${defaults.streamIdleTimeoutMs / 60_000} minutes without a Devin update`, DEVIN_ERRORS.result_not_used.text,
+    DEVIN_ERRORS.hold_timeout.text,
+  ]);
+  for (const [key, value] of Object.entries(defaults)) {
+    if (typeof value === "number") assertClaims(devinConfig, [`| \`providers.devin.${key}\` | \`${value}\` |`]);
+  }
+  for (const claim of ["No live run tested a block hook that can not run.",
+    "The config permits only `mcp_list_servers` and `mcp_list_tools` without a permission request."]) {
+    assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
+  }
+});
+
+it("states the results and limits of the Devin live runs", () => {
+  const claims = [
+    "Seven runs of the live check sent 40 real prompts in total, the last on 2026-12-24.",
+    "Runs 6 and 7 used the full check (step 2). They did not pass.",
+    "In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.",
+    "The check of one slow tool call passed in run 7.",
+    "No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.",
+    "Six more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.",
+    "The other five, on 2026-12-25, completed the same task with 32 to 39 tool calls, in about 6 minutes each.",
+    "In these five runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.",
+    "In three of them, Devin refused 15 to 33 calls, most of them from replies with two calls. The first text to Devin now asks for one call in each reply.",
+    "Only the last two runs used this text, and Devin refused no call in them.",
+    "No built-in tool reported a start. The check found no change to a test file.",
+    "No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.",
+  ];
+  assertClaims(devinControls, ["The live check is not complete", `The start checks passed on CLI ${DEVIN_FAMILIES[0].cliVersion}`, ...claims]);
+  for (const claim of claims) assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
+});
+
+for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", policy]] as const) {
+  it(`states when a Devin chat stops or continues in ${doc}`, () => {
+    for (const claim of ["If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.",
+      "If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.",
+      "For a tool of Devin itself, this needs a failed report with no input, no output and no file place. The relay can not prove that such a tool did not run.",
+      "If Devin asks for a permission for a tool of its own, or asks the relay for a file or a terminal, the relay refuses and stops the turn.",
+      "A call through the bridge always needs the permissions of Claude Code, also after such a report.",
+      "So Devin can report a call as failed and Claude Code can still run it.", "If Devin then calls the tool again, the action can occur twice.",
+      "This applies to each tool name. Examples are a client tool that the request does not offer,",
+      "A finished call report with no server name does not stop the turn. The session has no other MCP server.",
+      "The limit of 256 tool calls for one message includes the refused calls. A call ID that Devin repeats counts one time."]) {
+      assert.ok(text.includes(claim), `${doc}: missing ${claim}`);
+    }
+  });
+}
+
+it("states what occurs if the Devin server list has input", () => {
+  const claim = "If it has input, the relay ignores the call and the chat continues.";
+  assertClaims("### Devin models and message limits", [claim]);
+  assert.ok(policy.includes(claim));
+});
+
+it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects", () => {
+  for (const claim of [
+    "`--config` selects the private config file", "`--sandbox` applies to shell commands", homebrewEffect,
+    "The watch can see a call after it runs.", "Files outside the private folder can stay on disk.",
+    "After a crash, the folder with the conversation text can stay until the first Devin message on the same port.",
+    "A folder with no started process can stay until you remove it.",
+    "`sessions/cli/` in the private folder", "The real Devin data folder was not checked for new files.",
+  ]) assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
+});
+
 it("states the next-request sign-in rule", () => {
   assertClaims(fallbackHeading, ["The next request can use the new sign-in without a relay restart."]);
   assert.doesNotMatch(section(fallbackHeading), /\b(?:5|60)[ -]?(?:s|seconds?)\b/i, "README: old sign-in delay");
@@ -277,4 +416,38 @@ it("states when Cursor needs a fresh chat and which CLI can stop the relay", () 
     "A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it.",
     "Use the 0.15.0 CLI to stop that relay.",
   ]);
+});
+
+const redirectBlock = z.looseObject({
+  modelRedirects: z.union([
+    z.array(z.looseObject({ source: z.string(), claudeModel: z.string().nullable() })),
+    z.record(z.string(), z.looseObject({ claudeModel: z.string().optional() })),
+  ]).default({}),
+  authFallbacks: z.record(z.string(), z.looseObject({ claudeModel: z.string() })).default({}),
+});
+/** Each Claude name in the rules of one JSON example: reserved sources and `claudeModel` values. */
+const ruleClaudeNames = (json: string): readonly string[] => {
+  const { modelRedirects, authFallbacks } = redirectBlock.parse(JSON.parse(json));
+  const redirects = Array.isArray(modelRedirects)
+    ? modelRedirects.map(({ source, claudeModel }) => [source, claudeModel] as const)
+    : Object.entries(modelRedirects).map(([source, { claudeModel }]) => [source, claudeModel] as const);
+  return [
+    ...redirects.flatMap(([source, model]) => [...(source.startsWith("claude-") ? [source] : []), ...(model ? [model] : [])]),
+    ...Object.values(authFallbacks).map(({ claudeModel }) => claudeModel),
+  ];
+};
+
+it("uses the newest catalog model of a family in each example rule", () => {
+  const blocks = [...readme.matchAll(/^( *)```json\n([\s\S]*?)^\1```/gm)].map(match => match[2] ?? "")
+    .filter(block => /"(?:modelRedirects|authFallbacks)"/.test(block));
+  const example = readFileSync(new URL("../../subswitch.config.example.json", import.meta.url), "utf8");
+  const names = [...blocks, example].map(ruleClaudeNames);
+  assert.ok(blocks.length >= 5, `README: found ${blocks.length} rule examples`);
+  const resolve = claudeResolver({});
+  for (const name of names.flat()) {
+    const id = resolve(name);
+    const model = id === undefined ? undefined : claudeModel(id);
+    assert.ok(model, `${name} is not in the Claude catalog`);
+    assert.equal(id, resolve(model.family), `${name} is not the newest ${model.family} model`);
+  }
 });

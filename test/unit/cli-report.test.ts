@@ -82,11 +82,16 @@ it("reports agy opt-in and counts only the compiled tier model IDs", () => {
 });
 
 it("shows the local model count only while the Ollama route is on", () => {
-  const off = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
-    readFile: () => JSON.stringify({ providers: { ollama: { enabled: false } } }) });
-  assert.ok(off.ok);
-  assert.equal(formatServeProviderBanner(config.value.config, "ollama", 1), "  ollama    1 model  → local");
-  assert.equal(formatServeProviderBanner(off.value.config, "ollama", 1), "  ollama    0 models  (not turned on)");
+  for (const [providers, banner] of [
+    [{ ollama: {} }, "  ollama    1 model  → local"],
+    [{ ollama: { enabled: false } }, "  ollama    0 models  (not turned on)"],
+    [{}, "  ollama    0 models  (not turned on)"],
+  ] as const) {
+    const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
+      readFile: () => JSON.stringify({ providers }) });
+    assert.ok(loaded.ok);
+    assert.equal(formatServeProviderBanner(loaded.value.config, "ollama", 1), banner);
+  }
 });
 
 it("formats one banner line per rule with its resolved target and applicable tag", () => {

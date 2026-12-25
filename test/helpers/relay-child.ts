@@ -11,7 +11,7 @@ import type { FakeSdkServeInstall } from "./cursor-fake-sdk.js";
 import { reserveTestPort } from "./test-port.js";
 
 export interface RelayChildOptions {
-  readonly config?: Readonly<Record<string, unknown>>;
+  readonly config?: Readonly<Record<string, unknown>> | ((folders: CliChildFolders) => Readonly<Record<string, unknown>>);
   readonly env?: Readonly<NodeJS.ProcessEnv> | ((folders: CliChildFolders) => Readonly<NodeJS.ProcessEnv>);
   readonly extraImport?: string;
   /** A path below the test home, relative to that home or absolute. */
@@ -164,7 +164,8 @@ export async function startRelayChild(options: RelayChildOptions = {}): Promise<
     assert.ok(configFile, "Relay test needs an isolated config file");
     if (portFromConfig) await mkdir(dirname(configFile), { recursive: true, mode: 0o700 });
     // The mode applies to new files only. A test can set a different mode in prepare.
-    await writeFile(resolve(command.cwd, configFile), JSON.stringify({ ...options.config, port: otherPort ?? port }), { mode: 0o600 });
+    const config = typeof options.config === "function" ? options.config(folders) : options.config;
+    await writeFile(resolve(command.cwd, configFile), JSON.stringify({ ...config, port: otherPort ?? port }), { mode: 0o600 });
     const args = options.extraImport === undefined ? command.args :
       command.args.toSpliced(-cliArgs.length - 1, 0, "--import", options.extraImport);
     const env = options.detach ? cliChildCommand(folders, cliArgs, { ...childOptions, allowNodeArgs: args }).env : command.env;

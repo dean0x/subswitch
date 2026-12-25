@@ -138,8 +138,8 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
   configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }),
 });
 
-it("requires an explicit block for Together, Z.ai and agy", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "opt-in", ollama: "auto" });
+it("requires an explicit block for Together, Z.ai, agy and Ollama", () => {
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "opt-in", ollama: "opt-in", devin: "explicit" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -180,7 +180,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, false, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, false, false, false]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -724,15 +724,23 @@ describe("Ollama configuration", () => {
     readFile: () => JSON.stringify({ providers: { ollama } }),
   });
 
-  it("defaults to an active local provider without an Ollama block", () => {
+  it("keeps the local provider off without an Ollama block", () => {
     const result = loadSelected(undefined);
     assert.ok(result.ok);
     assert.deepEqual(result.value.config.providers.ollama, {
       address: { host: "127.0.0.1", port: 11434, family: 4 }, optedIn: false,
       requestTimeoutMs: 1_800_000, streamIdleTimeoutMs: 600_000, connectTimeoutMs: 1_000, startTimeoutMs: 30_000,
     });
-    assert.deepEqual(providerConfigFor(result.value.config, "ollama"), { kind: "local", displayName: "Ollama", active: true });
+    assert.deepEqual(providerConfigFor(result.value.config, "ollama"), { kind: "local", displayName: "Ollama", active: false });
+    assert.equal(directRequestable(result.value.config, "ollama"), false);
     assert.deepEqual(aliasesByProvider(result.value.config).ollama, {});
+  });
+
+  it("turns the local provider on with an empty Ollama block", () => {
+    const result = loadSelected({});
+    assert.ok(result.ok);
+    assert.equal(directRequestable(result.value.config, "ollama"), true);
+    assert.equal(providerConfigFor(result.value.config, "ollama").active, true);
   });
 
   it("TP-123: accepts an off flag and address from SUBSWITCH_CONFIG", () => {

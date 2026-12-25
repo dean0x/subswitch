@@ -108,10 +108,12 @@ describe("validClaudeAlias", () => {
 
 /**
  * Independent literal pin of every catalog entry's capabilities (avoids PF-011's
- * self-referential pin): these values come from platform.claude.com (checked 2026-11-18),
+ * self-referential pin): these values come from platform.claude.com (checked 2026-12-25),
  * not from CLAUDE_MODELS, so a wrong or drifted field turns this red.
  */
 const EXPECTED_CAPABILITIES = {
+  "claude-opus-5-6": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
+  "claude-sonnet-5-6": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
   "claude-sonnet-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: true, forcedToolChoice: false },
   "claude-haiku-5-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true },
   "claude-sonnet-5": { maxOutputTokens: 128_000, thinkingAlwaysOn: false, forcedToolChoice: true },
@@ -123,7 +125,7 @@ const EXPECTED_CAPABILITIES = {
 } as const;
 
 describe("CLAUDE_MODELS", () => {
-  it("registers the published Claude catalog including Fable 5.2", () => {
+  it("registers the published Claude catalog including Opus 5.6 and Sonnet 5.6", () => {
     assert.deepEqual(CLAUDE_MODELS.map((model) => model.id).sort(), Object.keys(EXPECTED_CAPABILITIES).sort());
   });
 
@@ -144,13 +146,13 @@ describe("CLAUDE_MODELS", () => {
 });
 
 describe("claudeResolver", () => {
-  it("resolves the opus family to Opus 5.5 while Opus 5 stays reachable by exact id", () => {
+  it("resolves the opus family to Opus 5.6 and keeps older exact IDs", () => {
     const resolve = claudeResolver({});
-    assert.equal(resolve("opus"), "claude-opus-5-5");
-    assert.equal(resolve("claude:opus"), "claude-opus-5-5");
+    assert.equal(resolve("opus"), "claude-opus-5-6");
+    assert.equal(resolve("claude:opus"), "claude-opus-5-6");
     assert.equal(resolve("claude-opus-5-5"), "claude-opus-5-5");
     assert.equal(resolve("claude-opus-5"), "claude-opus-5");
-    assert.equal(resolve("sonnet"), "claude-sonnet-5-5");
+    assert.equal(resolve("sonnet"), "claude-sonnet-5-6");
     assert.equal(resolve("fable"), "claude-fable-5-2");
   });
 
@@ -164,7 +166,7 @@ describe("claudeResolver", () => {
 
   it("routes the latest Sonnet and Haiku by family, qualified family, and exact id", () => {
     const resolve = claudeResolver({});
-    for (const [family, id] of [["sonnet", "claude-sonnet-5-5"], ["haiku", "claude-haiku-5-5"]] as const) {
+    for (const [family, id] of [["sonnet", "claude-sonnet-5-6"], ["haiku", "claude-haiku-5-5"]] as const) {
       for (const name of [family, `claude:${family}`, id, `claude:${id}`])
         assert.equal(resolve(name), id, name);
     }

@@ -48,9 +48,11 @@ const ending = (end: Result<CursorLoginStatus, CursorHostFault>): LoginDeps["wit
 };
 
 it("has one row with no flags, and each row that names the command has the name of the usage text", () => {
-  assert.deepEqual(loginUsage(), ["subswitch login zai [--accept-terms]", "subswitch login agy [--accept-terms]", "subswitch login cursor"]);
+  const commands = loginUsage();
+  assert.deepEqual(commands, ["subswitch login zai [--accept-terms]", "subswitch login agy [--accept-terms]", "subswitch login cursor",
+    "subswitch login devin [--accept-terms]"]);
   for (const args of [["cursor", "--accept-terms"], ["cursor", "x"], ["grok-build"]]) assert.equal(parseLogin(args).ok, false);
-  assert.equal(CURSOR_LOGIN_COMMAND, `\`${loginUsage().at(-1)}\``);
+  assert.equal(CURSOR_LOGIN_COMMAND, `\`${commands.find(command => command.startsWith("subswitch login cursor"))}\``);
   const named = Object.entries(CURSOR_SESSION_ERRORS).filter(([, { text }]) => text.includes("subswitch login"));
   assert.deepEqual(named.map(([code]) => code), ["signed_out", "key_refused", "auth_file_unavailable", "auth_file_unsafe"]);
   for (const text of [...named.map(([, row]) => row.text), ...Object.values(CURSOR_COMMAND_ERRORS)]) {

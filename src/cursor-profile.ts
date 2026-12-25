@@ -44,6 +44,7 @@ export const CURSOR_POLICY: AcpConversationPolicy<never, CursorSessionError> = {
   admitPermission: ({ tool, tools }) => tools?.has(tool) === true,
   // The strictest form: each final status of a held call ends the chat.
   finalStatus: ({ status }, open, held) => open < held && status !== "pending",
+  countsAsReportedCall: (_name, free) => !free, finishedCalls: "prompt", restartKeepsLimits: false,
   usageScope: "prompt", limitScope: "reply", fullSlots: "release_oldest_held", rotation: true, usageSource: "session",
   maxTurnCalls: CURSOR_ENGINE_LIMITS.maxTurnCalls, lostResults: () => "restart", unmatchedResults: "end",
   // An equal request must not send a refused text again.

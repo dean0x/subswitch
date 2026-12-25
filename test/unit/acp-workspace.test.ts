@@ -266,6 +266,20 @@ it("returns at the real sweep deadline even if the group query is still pending"
   assert.deepEqual(await maker.check(workspace), pass());
 });
 
+it("does not sweep other command folders when it prepares a command", async (t) => {
+  const state = await stateFor(t);
+  await prepare(state);
+  const make = () => prepareAcpWorkspaces(state, "commands", profileFor());
+  const first = await make();
+  assert.ok(first.ok, "command folders must not need a port");
+  const workspace = await create(first.value);
+  try {
+    assert.equal(await realpath(join(workspace.root, "..")), join(state, "sample", "commands"));
+    assert.ok((await make()).ok);
+    assert.deepEqual(await first.value.check(workspace), pass());
+  } finally { await first.value.remove(workspace); }
+});
+
 it("sweeps only the chosen provider and port", async (t) => {
   const { state, workspace } = await fixture(t);
   const sibling = join(state, "sample", String(port + 1), workspace.root.slice(portPath(state).length + 1));

@@ -12,6 +12,24 @@ it("keeps only complete nonnegative token counters", () => {
   }
 });
 
+for (const [label, extra, expected] of [
+  ["the ACP cache names", { cachedReadTokens: 4, cachedWriteTokens: 5 }, { cacheReadTokens: 4, cacheWriteTokens: 5 }],
+  ["the record cache names", { cacheReadTokens: 4, cacheWriteTokens: 5 }, { cacheReadTokens: 4, cacheWriteTokens: 5 }],
+  ["both name forms", { cachedReadTokens: 4, cacheReadTokens: 9 }, { cacheReadTokens: 4 }],
+  ["null counts", { cachedReadTokens: null, cachedWriteTokens: null, thoughtTokens: null, totalTokens: null }, {}],
+  ["a null count beside the other name", { cachedReadTokens: null, cacheReadTokens: 9 }, { cacheReadTokens: 9 }],
+  ["invalid counts", { cachedReadTokens: -1, cachedWriteTokens: "5", thoughtTokens: 1.5, totalTokens: 2 ** 60 }, {}],
+  ["thought and total counts", { thoughtTokens: 2, totalTokens: 7 }, { thoughtTokens: 2, totalTokens: 7 }],
+  ["an unknown field", { privateField: "text" }, {}],
+] as const) {
+  it(`reads ${label} for a record`, () => {
+    const counts = readCounts({ inputTokens: 3, outputTokens: 2, ...extra }, true);
+    assert.deepEqual(counts, { inputTokens: 3, outputTokens: 2, ...expected });
+    assert.deepEqual(usageDelta({ inputTokens: 0, outputTokens: 0 }, counts), { inputTokens: 3, outputTokens: 2, source: "acp", ...expected });
+    assert.equal(readCounts({ inputTokens: null, outputTokens: 2, ...extra }, true), undefined);
+  });
+}
+
 it("reports a delta only if both counters did not decrease", () => {
   const base = { inputTokens: 3, outputTokens: 2 };
   assert.deepEqual(usageDelta(base, { inputTokens: 8, outputTokens: 2 }), { inputTokens: 5, outputTokens: 0, source: "acp" });
