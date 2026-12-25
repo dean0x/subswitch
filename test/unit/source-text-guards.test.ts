@@ -753,10 +753,21 @@ it("Cursor source control catches child_process loads", () => {
 
 const CURSOR_SDK_LOADER = "cursor-sdk-loader.ts";
 const CURSOR_SDK_ERRORS_FILE = "cursor-sdk-errors.ts";
-const CURSOR_SDK_FILE = /^cursor-(?:sdk-[^/]*|host(?:-[^/]*)?|program-block)\.ts$/;
+const CURSOR_FILE = /^cursor-[^/]*\.ts$/;
 const CURSOR_SDK_PACKAGE = /(["'`])@cursor\/sdk(?:\/[^"'`]*)?\1/;
 const ERROR_TEXT = /\.(?:message|stack|cause)\b|\[\s*["'`](?:message|stack|cause)["'`]\s*\]|(?:\bString\(|\$\{)\s*(?:e|err|error|fault|reason)\s*[)}]|\b(?:e|err|error|fault|reason)\.toString\(|\{[^}]*\bmessage\b[^}]*\}\s*=/;
 const FORBIDDEN_SDK_OPTION = /\b(?:force|systemPrompt|CURSOR_HOST_APP_NAME)\b/;
+/** The hosts of the provider. Only the SDK calls them. */
+const PROVIDER_HOST = /\b(?:cursor\.(?:sh|com)|(?:grok|x)\.(?:com|ai))\b/i;
+/** Two fixed texts that name a host: the service of a stored key, which is only compared, and the source of the billing data. */
+const HOST_TEXTS: Readonly<Record<string, string>> = {
+  "cursor-sdk-sign-in.ts": 'const KEY_BACKEND = "https://api2.cursor.sh";',
+  "cursor-models.ts": "url: `https://docs.grok.com/build/agents-window/models/${slug}`",
+};
+const NETWORK_CALL = /\b(?:fetch|WebSocket|EventSource|XMLHttpRequest)\b|(["'`])(?:node:)?(?:https?|http2|tls|dgram|dns(?:\/promises)?|undici)\1/;
+const TYPE_IMPORT = /^import type [^;]*;$/gm;
+/** The program, the sign-in stores and the config names of the Cursor CLI. The SDK route uses none of them. */
+const CURSOR_CLI_NAME = /cursor-agent|agent login|cursor-(?:access|refresh)-token|cursor-user\b|cli-config\.json|CURSOR_CONFIG_DIR|\.?\bcursor(?:\/|["'`]\s*,\s*["'`])(?:auth|mcp|cli)\.json/;
 const START_ARGUMENT = /\bspawn(?:Sync)?\(\s*([^,)]*)/g;
 /** The file name of the SDK host, and the start of a Node child with that entry. */
 const SDK_HOST_START = /cursor-sdk-host\.[jt]s|\(\s*process\.execPath\s*,\s*\[\s*hostEntry\b/g;
@@ -765,7 +776,10 @@ const cursorSdkViolations = (file: string, source: string): string[] => {
   const violations: string[] = [];
   if (file !== CURSOR_SDK_LOADER && CURSOR_SDK_PACKAGE.test(source)) violations.push("names the SDK package outside the loader");
   if (file !== LIVE_FACTORY_HOME && source.match(SDK_HOST_START) !== null) violations.push("starts the SDK host outside server.ts");
-  if (!CURSOR_SDK_FILE.test(file)) return violations;
+  if (PROVIDER_HOST.test(source.replace(HOST_TEXTS[file] ?? "", ""))) violations.push("names a host of the provider");
+  if (CURSOR_CLI_NAME.test(source)) violations.push("names the Cursor CLI or its stores");
+  if (!CURSOR_FILE.test(file)) return violations;
+  if (NETWORK_CALL.test(source.replace(TYPE_IMPORT, ""))) violations.push("makes a network call of its own");
   const errorText = source.split("\n").filter((line) => ERROR_TEXT.test(line)).length;
   if (errorText > (file === CURSOR_SDK_ERRORS_FILE ? 1 : 0)) violations.push("reads SDK error text outside the refusal check");
   if (FORBIDDEN_SDK_OPTION.test(source)) violations.push("uses a forbidden SDK option");
@@ -778,8 +792,9 @@ const cursorSdkViolations = (file: string, source: string): string[] => {
 it("AC-28: the SDK host source keeps its rules", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
   for (const file of ["cursor-sdk-host.ts", "cursor-sdk-run.ts", "cursor-sdk-chats.ts", "cursor-host.ts", "cursor-host-connection.ts", CURSOR_SDK_LOADER, CURSOR_SDK_ERRORS_FILE, CURSOR_PROGRAM_BLOCK]) {
-    assert.ok(files.includes(file) && CURSOR_SDK_FILE.test(file), file);
+    assert.ok(files.includes(file) && CURSOR_FILE.test(file), file);
   }
+  for (const [file, text] of Object.entries(HOST_TEXTS)) assert.equal(readSrc(file).split(text).length, 2, file);
   assert.match(readSrc(CURSOR_SDK_LOADER), CURSOR_SDK_PACKAGE);
   assert.match(readSrc(CURSOR_SDK_ERRORS_FILE), ERROR_TEXT);
   assert.equal([...readSrc(CURSOR_PROGRAM_BLOCK).matchAll(START_ARGUMENT)].length, 2);
@@ -815,9 +830,41 @@ it("AC-28 control: catches SDK error text outside the one check", () => {
   assert.notDeepEqual(cursorSdkViolations(CURSOR_SDK_ERRORS_FILE, "a.message;\nb.message;"), []);
 });
 
+it("AC-28 control: catches a host name of the provider in each source file", () => {
+  for (const sample of ['const url = "https://api2.cursor.sh";', "// see cursor.com/docs", 'host: "API.X.AI"', "`https://docs.grok.com/${slug}`"]) {
+    for (const file of ["cursor-session.ts", "server.ts"]) assert.deepEqual(cursorSdkViolations(file, sample), ["names a host of the provider"], sample);
+  }
+  for (const [file, text] of Object.entries(HOST_TEXTS)) {
+    assert.deepEqual(cursorSdkViolations(file, text), [], file);
+    assert.deepEqual(cursorSdkViolations(file, `${text}\n${text}`), ["names a host of the provider"], file);
+    assert.deepEqual(cursorSdkViolations("cursor-leg.ts", text), ["names a host of the provider"], file);
+  }
+});
+
+it("AC-28 control: catches a network call of a Cursor module", () => {
+  for (const sample of ["await fetch(url);", "globalThis.fetch(url);", "new WebSocket(url);", 'import { request } from "node:https";',
+    'import { request } from "http";', "const tls = await import('node:tls');", 'import { lookup } from "node:dns/promises";', 'require("undici");']) {
+    for (const file of ["cursor-session.ts", "cursor-sdk-run.ts"]) {
+      assert.deepEqual(cursorSdkViolations(file, sample), ["makes a network call of its own"], sample);
+    }
+  }
+  assert.deepEqual(cursorSdkViolations("cursor-leg.ts", 'import type { ServerResponse } from "node:http";'), []);
+});
+
+it("AC-28 control: catches a name of the Cursor CLI or its stores in each source file", () => {
+  for (const sample of ['["agent", "cursor-agent"]', "Run `agent login`.", 'service: "cursor-access-token"', 'service: "cursor-refresh-token"',
+    'account: "cursor-user"', 'join(home, ".cursor", "cli-config.json")', 'join(home, ".cursor", "auth.json")', '"~/.config/cursor/auth.json"',
+    'join(cwd, ".cursor", "mcp.json")', "env.CURSOR_CONFIG_DIR"]) {
+    for (const file of ["cursor-auth.ts", "doctor-json.ts"]) {
+      assert.deepEqual(cursorSdkViolations(file, sample), ["names the Cursor CLI or its stores"], sample);
+    }
+  }
+  assert.deepEqual(cursorSdkViolations("cursor-auth.ts", 'join(home, ".cursor", "sdk", "auth.json")'), []);
+});
+
 it("AC-28 control: catches the forbidden SDK options and a program path of a caller", () => {
   for (const sample of ["local: { force: true }", 'systemPrompt: { append: "x" }', 'env.CURSOR_HOST_APP_NAME = "x";']) {
-    assert.deepEqual(cursorSdkViolations("cursor-sdk-chats.ts", sample), ["uses a forbidden SDK option"], sample);
+    for (const file of ["cursor-sdk-chats.ts", "cursor-session.ts"]) assert.deepEqual(cursorSdkViolations(file, sample), ["uses a forbidden SDK option"], sample);
   }
   for (const sample of ["spawn(file, [], FIXED)", "spawnSync(...args)", "spawn(NO_PROGRAM, []); spawn(command, [])"]) {
     assert.deepEqual(cursorSdkViolations(CURSOR_PROGRAM_BLOCK, sample), ["starts a path that the caller gives"], sample);
