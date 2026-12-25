@@ -331,11 +331,11 @@ Runs 6 and 7 used the full check (step 2). They did not pass.
 In both runs, the tool round trip and the cancel check passed. The `edit` check passed only in run 6.
 The check of one slow tool call passed in run 7.
 No live run has passed the check of parallel tool calls or the check of two slow tool calls in sequence.
-Five more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.
-The other four, on 2026-12-25, completed the same task with 32 to 39 tool calls, in about 6 minutes each.
-In these four runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.
+Six more live runs used the real Claude Code with the real Devin. The first one stopped after 3 seconds, and the relay was then corrected.
+The other five, on 2026-12-25, completed the same task with 32 to 39 tool calls, in about 6 minutes each.
+In these five runs, Devin ran its calls one after the other, so a task takes longer. No two calls reached Claude Code together.
 In three of them, Devin refused 15 to 33 calls, most of them from replies with two calls. The first text to Devin now asks for one call in each reply.
-Only the last run used this text, and Devin refused no call.
+Only the last two runs used this text, and Devin refused no call in them.
 No built-in tool reported a start. The check found no change to a test file.
 Live results apply only to what the live run saw. Tests with a simulated CLI are the only evidence for the other controls.
 A new Devin CLI version can change a control before Subswitch tests it.
