@@ -175,7 +175,7 @@ export const guardHost = ({ inner, scenario, budget, words, onFirstSend, onStop 
         const count = modelCalls - before;
         if (count > reserved) stop("model_call_cap");
         // A cancelled run or a run with no count gives nothing back.
-        else if (last.outcome === "completed" && count > 0) budget.release(reserved - count);
+        else if (last.outcome === "completed" && last.counts !== undefined && count > 0) budget.release(reserved - count);
         if (last.counts !== undefined) totals.push(last.counts);
       }
       return last;

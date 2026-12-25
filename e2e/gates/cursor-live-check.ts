@@ -147,7 +147,8 @@ async function locate(root: string): Promise<ReturnType<LoaderModule["locateCurs
   } catch { return err("sdk_missing"); }
 }
 
-function takeGo(scratchRoot: string, expected: GoStat): boolean {
+/** Consume the exact file that passed preflight before the first SDK send. */
+export function takeGo(scratchRoot: string, expected: GoStat): boolean {
   try {
     const path = join(scratchRoot, GO_FILE);
     const used = join(scratchRoot, `${GO_FILE}.used-${randomUUID()}`);

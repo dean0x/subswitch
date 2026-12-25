@@ -210,6 +210,7 @@ class FakeRun {
       try { await lookup(name); } catch ({ code }) { seen = code; }
       this.update({ type: "text-delta", text: `${seen} ` });
     },
+    observeProgram() { globalThis[Symbol.for("subswitch.test.observerProgram")](); },
     async sleep(ms) { await new Promise((resolve) => { setTimeout(resolve, ms); }); },
     /** Go on when a file exists. */
     async file(path) { for (let i = 0; i < 1_000 && !existsSync(path); i++) await new Promise((resolve) => { setTimeout(resolve, 10); }); },
@@ -249,6 +250,7 @@ export class Agent {
       async send(prompt, sendOptions) {
         const { signal, ...rest } = sendOptions;
         record("send", { ...rest, promptBytes: Buffer.byteLength(prompt), signal: signal instanceof AbortSignal });
+        if (typeof settings.sendTrace === "string") appendFileSync(settings.sendTrace, "send\n");
         const script = nextScript(prompt);
         const [first, value] = script[0] ?? [];
         // A step for the time before the run exists.

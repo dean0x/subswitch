@@ -56,11 +56,11 @@ const readResults = (files: ReadonlyMap<string, string>, input: unknown): readon
 };
 const lookupResults = (word: string, input: unknown): readonly string[] =>
   isPlainObject(input) && input["number"] === 1 && Object.keys(input).length === 1 ? [sentence(word)] : [];
-/** A search can find more than one tool. Only the sample tool can go to the model. */
+/** Only the exact search for the sample tool can go to the model. */
 const searchResults = (input: unknown): readonly string[] => {
   if (!isPlainObject(input)) return [];
   const { query, max_results: most = 1, ...rest } = input;
-  return typeof query === "string" && query.length <= 200 && isLineCount(most) && Object.keys(rest).length === 0
+  return query === `select:${LOOKUP_TOOL}` && isLineCount(most) && Object.keys(rest).length === 0
     ? [`Tool found: ${LOOKUP_TOOL}`] : [];
 };
 
