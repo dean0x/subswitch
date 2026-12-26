@@ -14,10 +14,16 @@ You need no `providers.devin` block and no Subswitch command.
 If Subswitch cannot find the CLI, the request gets HTTP 503. If you are not signed in, it gets HTTP 401.
 Each error says what to do.
 
-A local program, or an agent file in a cloned repository, can start Devin with your sign-in.
+With no `providers.devin.binaryPath`, Subswitch looks for `devin` on the `PATH` of the relay.
+Then it looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
+The login service does not use the `PATH` of your shell.
+If Subswitch cannot find the CLI, set `providers.devin.binaryPath` to its absolute path and restart the relay.
+
+A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in.
 The request text then goes to Cognition.
-With no `providers.devin` block, text `subswitch doctor` shows an `agent model:` info row for each agent file that selects Devin.
-That `doctor` looks only at the CLI installation. It starts no Devin process, and the `devin auth:` row does not change the exit code.
+With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
+With no block, `doctor` looks only at the CLI installation. It starts no Devin process, and the `devin auth:` row does not change the exit code.
 To check the version and the sign-in with `doctor`, set `providers.devin.enabled` to `true`.
 To pin the program that runs, set `providers.devin.binaryPath` to its absolute path.
 Your user config can hold the Devin settings in any folder, also when `SUBSWITCH_CONFIG` selects it.
@@ -148,7 +154,7 @@ A prompt can lose its record if the relay cannot put the record in the queue bef
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
 | `providers.devin.enabled` | unset | none | Only `false` turns the route off. |
-| `providers.devin.binaryPath` | `devin` on `PATH` | none | Set an absolute path to the native CLI. |
+| `providers.devin.binaryPath` | `devin` on `PATH` or in an install folder | none | Set an absolute path to the native CLI. Subswitch then checks only this path. |
 | `providers.devin.aliases` | `{}` | none | Map aliases to CLI model IDs. Omit `devin:` from the keys and values. |
 | `providers.devin.termsNotice` | unset | 200 characters | Subswitch accepts it and does not use it. |
 | `providers.devin.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |

@@ -11,6 +11,10 @@ The route is off by default. The live check with a real `agy` sign-in has not pa
 For scripts without a terminal, use `subswitch login agy --accept-terms`. The notice still appears.
 Login checks the installed executable and version, then updates the Subswitch config. It does not check your `agy` sign-in.
 Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
+With no `providers.agy.binaryPath`, Subswitch looks for `agy` on the `PATH` of the relay.
+Then it looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
+The login service does not use the `PATH` of your shell.
+If Subswitch cannot find `agy`, set `providers.agy.binaryPath` to its absolute path and restart the relay.
 Run `subswitch doctor` with the same Node install as the relay.
 If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
 Spaces in these paths can prevent startup.
@@ -126,7 +130,7 @@ Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the b
 | --- | --- | --- | --- |
 | `providers.agy` | absent | none | `subswitch login agy` sets this in the user or explicit config. Without it, the route is off. |
 | `providers.agy.enabled` | unset | none | `false` turns the route off. |
-| `providers.agy.binaryPath` | `agy` on `PATH` | none | An absolute path to the native executable. An unverified install gets a fixed reply. |
+| `providers.agy.binaryPath` | `agy` on `PATH` or in an install folder | none | An absolute path to the native executable. Subswitch then checks only this path. An unverified install gets a fixed reply. |
 | `providers.agy.startTimeoutMs` | `30000` | `120000` | Stop the start if it exceeds the time limit. |
 | `providers.agy.requestTimeoutMs` | `600000` | `3600000` | Limit the whole agent turn, with all tool calls and permission prompts. |
 | `providers.agy.streamIdleTimeoutMs` | `300000` | `900000` | End the turn if `agy` sends no update within the limit. Pause this limit while Claude Code runs a tool. |

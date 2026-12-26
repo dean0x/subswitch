@@ -16,12 +16,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Only `providers.devin.enabled: false` turns the route off. Check your config, because these two cases are on now:
   - You removed the `providers.devin` block to turn the route off. Set `providers.devin.enabled` to `false`.
   - Your `providers.devin` block has no `enabled` key.
-- A local program, or an agent file in a cloned repository, can start Devin with your sign-in. With no `providers.devin` block, text `subswitch doctor` shows the agent files that select Devin. Its Devin check then looks only at the installation and does not change the exit code.
+- A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in. With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its Devin check then looks only at the installation and does not change the exit code.
 - `subswitch login devin` has no step to do. It prints one line and exits 0.
 - Your user config can hold the Devin settings in any folder, also when `SUBSWITCH_CONFIG` selects it.
-- The start banner, the relay log and `subswitch doctor` show no terms or data flow lines for Antigravity, Devin and GLM. The docs page of each provider keeps these facts.
+- The start banner, the relay log and the provider rows of `subswitch doctor` show no terms or data flow lines for Antigravity, Devin and GLM. The docs page of each provider keeps these facts. For a project agent file with a `zai:` model, `doctor` still says that it can send workspace content to your plan.
 - `subswitch doctor --json` checks for a GLM key also with no `providers.zai` block. It does not check with `enabled: false`. The route stays off.
-- When Subswitch cannot find `agy` or the Devin CLI, the error says that it looked on its `PATH` and what to do. The general `agy` error tells you to sign in if you are not signed in.
+- With no `binaryPath`, Subswitch looks for `agy` and the Devin CLI on its `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. The login service can thus find an install in these folders. When Subswitch cannot find a program, the error tells you to set its `binaryPath`. When it does not accept an installation, the error says which install to use and who must own it. The general `agy` error tells you to sign in if you are not signed in.
 - The README is a short overview. The setup, limits, terms and data notes of each provider are in [docs/providers.md](docs/providers.md) and the pages that it links.
 
 ### Fixed

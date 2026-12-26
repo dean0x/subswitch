@@ -198,7 +198,8 @@ It uses the same short loopback probe as `doctor --json`. It never starts Ollama
 
 Use `subswitch doctor --json` for a local report. It uses the config file for this shell, not the config of the active relay.
 It starts no provider CLI, renews no token, writes no file, and does not check the relay port.
-For the `program` field, it looks for `agy` and `devin` at their `binaryPath` or on the `PATH` of this shell.
+For the `program` field, it looks for `agy` and `devin` at their `binaryPath`.
+With no `binaryPath`, it looks on the `PATH` of this shell, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 It makes no network call except to check the local Ollama server when the route is on.
 The Ollama check reads version and tags over one loopback connection, with a one-second deadline that includes the owner check.
 On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local process and socket data.
@@ -353,7 +354,11 @@ Node reads the certificate file at each service start.
 Run install again if those paths or the port change.
 To remove the extra certificate path, run install again with `NODE_EXTRA_CA_CERTS` unset.
 For Together requests, use the [Keychain item](providers/together.md#together-key), not `TOGETHER_API_KEY`.
-The service does not use your shell's `PATH`. For Cursor, set `providers.cursor.binaryPath`
+The service does not use your shell's `PATH`.
+For `agy` and Devin, it also looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+If it cannot find one of them, set `providers.agy.binaryPath` or `providers.devin.binaryPath`
+to the absolute path of the program. Then restart the service.
+For Cursor, set `providers.cursor.binaryPath`
 to the absolute path of the CLI if the service cannot find it.
 
 `subswitch restart` does not restart the installed service. To restart it, run:

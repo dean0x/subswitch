@@ -254,14 +254,16 @@ it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
 });
 
 it("TP-23 states the Devin default, its off switch, its config rule and who can start it", () => {
-  const start = "A local program, or an agent file in a cloned repository, can start Devin with your sign-in.";
+  const start = "A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in.";
+  const scan = "With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.";
+  const unchecked = "It does not check settings files. Check them yourself.";
   const pin = "`providers.devin.binaryPath`";
   for (const claim of ["The route is on by default.", "Only `providers.devin.enabled: false` turns it off.",
     "If you only remove the `providers.devin` block, the route stays on.",
-    "A project config file cannot set `providers.devin`, as for the other providers.", start, pin]) {
+    "A project config file cannot set `providers.devin`, as for the other providers.", start, scan, unchecked, pin]) {
     assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
   }
-  assertClaims(devinHeading, [start, pin, "A project config file cannot set `providers.devin`."]);
+  assertClaims(devinHeading, [start, scan, unchecked, pin, "A project config file cannot set `providers.devin`."]);
   const json = section("### `subswitch doctor --json`");
   for (const value of ["`program`", "`found`", "`not_found`", "`unknown`", "`null`"]) assert.ok(json.includes(value), value);
 });

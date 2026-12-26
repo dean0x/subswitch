@@ -315,9 +315,10 @@ A project config file cannot set `providers.devin`, as for the other providers.
 No environment variable sets a Devin provider key directly. See [Devin setup and terms](docs/providers/devin.md#devin-per-conversation-route).
 
 **Who can start Devin.** Any local process that can reach the relay can use the route.
-A local program, or an agent file in a cloned repository, can start Devin with your sign-in.
+A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in.
 The request text then goes to Cognition.
-With no `providers.devin` block, text `subswitch doctor` shows such agent files in its rows for agent pins.
+With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
 `providers.devin.binaryPath` pins the program that runs.
 
 **Local controls.** The CLI uses a private home and config, a read-only workspace, and its usual data folder for sign-in.
