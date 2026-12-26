@@ -93,11 +93,11 @@ it("looks for the name grok only", async t => {
   assert.deepEqual(findGrok(bin, home), { ok: false, error: "missing_path" });
 });
 
-it("prints the go line and the five prompts without a run", async () => {
+it("prints the go line and both prompts without a run", async () => {
   const lines: string[] = [];
   assert.equal(await runGrokGate(["--print"], { env: {}, out: line => { lines.push(line); } }), 0);
-  assert.equal(lines[0], "start the Grok live check: 5 prompts, 30 model calls");
-  assert.equal(lines.length, 6);
+  assert.equal(lines[0], "start the Grok live check, part 1: at most 3 starts, 4 prompts, 50 model calls");
+  assert.equal(lines.length, 3);
   const { scripts } = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };
   assert.equal(scripts["probe:grok"], "tsx e2e/gates/grok-live-check.ts");
 });

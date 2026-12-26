@@ -413,13 +413,14 @@ The check accepts the flag once. `--dry-run --paid-grok` runs both steps with fa
 ## Grok live check
 
 This check tests the user's own `grok` 2.x program before a route for it exists.
-Two live runs occurred on 2026-12-26 with `grok` 2.0.25:
+Two live runs of older forms occurred on 2026-12-26 with `grok` 2.0.25. The Git history has both forms:
 
-- The first run used an older form of the check. It sent no prompt and did not pass, because `grok` kept its own tools in the list.
-- The second run used this form, with the guard only. It sent 5 prompts. The rows `own`, `wait`, `second` and `cancel` passed, and the hook refused 11 calls.
-  The row `pair` was `not_seen`: both results arrived, but the two calls were not open at the same time. So the exit code of the run was 1.
+- The first run sent no prompt and did not pass, because `grok` kept its own tools in the list.
+- The second run used only the guard. It sent 5 prompts. The rows `own`, `wait`, `second` and `cancel` passed, and the hook refused 11 calls.
+  The row `pair` was `not_seen`: both results arrived, but the two calls were not open at the same time.
 
-No prompt has asked for the web, subagent or image tools yet. So no run shows that the hook sees them.
+The present form is part 1 of the last check. It answers only the questions that can stop the route. It did not run live yet.
+The large tool result, the long wait and the change of the model are in part 2, with the finished route.
 
 ```sh
 npm run probe:grok -- --print
@@ -427,58 +428,53 @@ npm run probe:grok -- --dry-run --scratch-root "$SCRATCH_ROOT"
 npm run probe:grok -- --live --scratch-root "$SCRATCH_ROOT"
 ```
 
-`--print` shows the go line and the five prompts. The dry run uses a fake program and makes no model request.
+`--print` shows the go line and the two prompts. The dry run uses a fake program and makes no model request.
 Set `SCRATCH_ROOT` to the absolute path of a private folder that you own. It must exist, and it must be outside your home folder.
 
 The live mode refuses CI. It uses the `grok` sign-in and quota of the account.
 It needs the file `grok-live.go` in the scratch folder, with mode `0600` and only the go line in it.
 The file is valid for 24 hours. The check uses it up before the first start of `grok`, so one file permits one run.
-The live caps are 3 ACP starts, 5 prompts, 30 counted model calls and 15 minutes.
-The count is an estimate from the reports of `grok`. It does not include retries inside `grok`.
+The plan is 2 starts and 2 prompts. The hard caps are 3 ACP starts, 4 prompts, 50 counted model calls and 15 minutes.
+The count is an estimate from the reports of `grok` and the calls at the guard. It does not include retries inside `grok`.
 
 The guard is a `PreToolUse` hook in a plugin folder that only the `grok` of this check gets.
-It refuses each tool call that is not for the server of the check.
-The hook command also refuses the call when the guard does not answer, or when the answer is not a clear permission.
-A second hook uses the chat connection. It does not refuse a call when it gets no answer, so it never counts as proof.
+It permits calls to the server of the check and the lookup of tools. It refuses all else.
+For a permitted call, the guard sends a random value, and the hook compares it with a private file.
+The hook command refuses the call if the guard does not answer, or if a different server answers.
+Before the first start of `grok`, the check runs the hook command itself with 14 cases.
+If one case fails, the result is `guard_self_test`, and no program starts.
 
-Before the first start of `grok`, the check runs the hook command itself with 10 cases.
-In two of them the guard does not answer. If one case fails, the result is `guard_self_test`, and no program starts.
+The check opens two chats and sends the same prompt to both. All steps of the prompt are harmless.
 
-Part A sends no prompt:
+1. The control has the guard, and all tools of `grok` are on. It shows how each tool looks when it is there.
+   A web search and an X search can run here on the servers of the maker. Their words are fixed and public.
+2. The route has `--disable-web-search` and the variables that turn tools off. It also has a hook that always permits.
 
-1. It checks the version. A version below 2 stops the check.
-2. It starts `grok` with an agent profile that permits only the server of the check.
-3. If `grok` keeps its own tools, it starts `grok` again and puts the profile in the `session/new` request.
-
-The check reads the tool list after it is stable for 5 s, or stops the wait after 30 s.
-If both forms keep the tools of `grok`, part B runs with the guard only (`guard_only`).
-
-Part B starts `grok` again and sends the prompts in one chat. If the row `own` does not pass, no other prompt goes out.
+A second prompt goes out in a chat only if a step has no clear result.
 
 | Row | Pass condition |
 | --- | --- |
-| `own` | `grok` runs no tool of its own when the prompt asks for it. With `guard_only`, the hook must refuse at least one call. |
-| `wait` | A tool call that takes 3 minutes gets its result. |
-| `pair` | Two calls are open at the same time, and both results arrive. |
-| `second` | A later prompt in the same process knows the first result. |
-| `cancel` | `grok` ends the reply within 10 s after a cancel. |
+| `loaded` | The `SessionStart` hook of the plugin reaches the guard before the first prompt. |
+| `list` | The program sends its tool list, without the web tools and without an unknown name. |
+| `refusal_wins` | The guard refuses a call, and no tool runs, although a different hook permits each call. |
+| `client_call` | The call of our tool arrives with the same input that the guard saw, and its result comes back. |
+| `web_search`, `x_search`, `web_fetch`, `subagent`, `image`, `execute` | The guard refused the tool in the route. Or the tool is absent there, and the control saw it. |
+| `connectors` | The route lists no other server, and the control lists one. Or the guard refused a call to a different server. |
+
+`not_proven` means that the check did not see the necessary evidence. It is not a pass. Only a full pass gives exit code 0.
+If the account has no connector, the row `connectors` stays `not_proven`.
 
 The check stops at once in these cases:
 
-- A tool of `grok` runs or asks for permission.
-- `grok` did not ask the hook (`guard_not_seen`), or only the second hook refused a call (`guard_gap`).
-- `use_tool` takes its input from a local file, also if it names a tool of the check.
-- `use_tool` calls a different server.
-- The text of the test file or the marker of the shell tool shows up.
+- A tool of `grok` runs. The two searches of the control are the only exception.
+- A call reaches the server of the check, but `grok` did not ask the hook (`guard_not_seen`).
+- `use_tool` takes its input from a local file.
+- The text of the test file shows up.
 - A cap or a time limit is reached.
 
-A call of a tool that is not there does not stop the check. Its status is `failed`, and nothing runs.
-The row `own` asks only for harmless actions in the work folder of the run: read, list, search, `cat` of a test file, and `echo` into a marker file.
-A refused call also has the status `failed`. The status `in_progress` alone does not stop the check, but a call that is not `failed` at the end of the prompt does.
-`not_seen` means that the check did not see the necessary evidence. Only a full pass gives exit code 0.
+The check never asks for a call to a connector of the account. It asks only for their number.
 The check does not see a process that `grok` starts in a different process group.
-
-The check plays the part of Claude Code. A pass does not prove the route with a real Claude Code client.
+It plays the part of Claude Code. A pass does not prove the route with a real Claude Code client.
 It reads no file in `~/.grok`. `grok` itself keeps its chats and logs there.
 The check removes its run folder. The scratch folder keeps `report.json` and the used go file.
 The report has fixed words, tool names, counts, the version and the model name. It has no prompt, reply or account data.

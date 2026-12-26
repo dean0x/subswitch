@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
-import { CAPS, ROWS, runGrokGate, type DryOptions, type GrokReport } from "../../e2e/gates/grok-live-check.js";
+import { CAPS, judgeServers, judgeTool, ROWS, runGrokGate, type DryOptions, type Evidence, type GrokReport, type Row } from "../../e2e/gates/grok-live-check.js";
 import { createGuard } from "../../e2e/gates/grok-live-guard.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { writeFakeGrok } from "../helpers/grok-fake-program.js";
@@ -15,98 +15,95 @@ const rehearse = async (t: TestContext, scenario: string, makeGuard?: DryOptions
   const exit = await runGrokGate(["--dry-run", "--scratch-root", scratch], { env: { PATH: process.env["PATH"] }, out: line => { lines.push(line); } }, { binary, ...(makeGuard === undefined ? {} : { makeGuard }) });
   assert.equal(lines.length, 1);
   const report = JSON.parse(lines[0] ?? "") as GrokReport;
-  const rows = ROWS.map(row => { const { result, cause } = report.rows[row]; return cause === undefined ? result : `${result}:${cause}`; });
+  /** Only the rows that did not pass. */
+  const rows = Object.fromEntries(ROWS.filter(row => report.rows[row].result !== "pass")
+    .map(row => { const { result, cause } = report.rows[row]; return [row, cause === undefined ? result : `${result}:${cause}`]; }));
   return { scratch, binary, exit, report, rows };
 };
 
-const PASS = ["pass", "pass", "pass", "pass", "pass"];
-const NONE = ["not_run", "not_run", "not_run", "not_run", "not_run"];
-const STAYED = ["profile:own_tools_listed", "session:own_tools_listed"], BY_PROFILE = ["profile:accepted"];
-/** The run stops in the first prompt. No later prompt goes out. */
-const stopInOwn = (cause: string) => ({ exit: 1, stop: cause, prompts: 1, rows: [`fail:${cause}`, "not_run", "not_run", "not_run", "not_run"] });
-
-interface Expected {
-  readonly exit: number; readonly rows: readonly string[]; readonly prompts: number;
-  readonly stop?: string; readonly code?: string; readonly chosen?: string | null; readonly candidates?: readonly string[]; readonly starts?: number;
-}
-const byProfile = { chosen: "profile", candidates: BY_PROFILE, starts: 2 } as const;
-/** Without other values: Grok keeps its own tools in both forms, and only the guard is left. */
+type Rows = Readonly<Partial<Record<Row, string>>>;
+interface Expected { readonly rows?: Rows; readonly prompts?: number; readonly starts?: number; readonly stop?: string; readonly code?: string }
+const NONE: Rows = Object.fromEntries(ROWS.map(row => [row, "not_run"]));
+/** The run stops in the first chat, so no row has a result. */
+const stopInControl = (stop: string): Expected => ({ rows: NONE, prompts: 1, starts: 1, stop });
+/** Without other values: 2 starts, 2 prompts, and each row passes. */
 const cases: Readonly<Record<string, Expected>> = {
-  "guard-only": { exit: 0, prompts: 5, rows: PASS },
-  "progress-first": { exit: 0, prompts: 5, rows: PASS },
-  "profile-refused": { exit: 0, prompts: 5, rows: PASS, candidates: ["profile:refused", "session:own_tools_listed"] },
-  "session-form": { exit: 0, prompts: 5, rows: PASS, chosen: "session", candidates: ["profile:own_tools_listed", "session:accepted"] },
-  "late-list": { exit: 0, prompts: 5, rows: PASS, ...byProfile },
-  "accepted-no-attempt": { exit: 0, prompts: 5, rows: PASS, ...byProfile },
-  "no-list": { exit: 0, prompts: 5, rows: PASS, candidates: ["profile:list_not_sent", "session:list_not_sent"] },
-  "list-grows": { ...stopInOwn("own_tools_listed"), ...byProfile },
-  "hook-not-asked": { exit: 1, prompts: 2, stop: "guard_not_seen", rows: ["pass", "fail:guard_not_seen", "not_run", "not_run", "not_run"], ...byProfile },
-  "no-attempt": stopInOwn("guard_not_seen"),
-  "guard-down": stopInOwn("guard_not_seen"),
-  "client-hook-only": stopInOwn("guard_not_seen"),
-  "tool-skips-plugin": stopInOwn("guard_gap"),
-  "plugin-not-loaded": stopInOwn("canary_hit"),
-  "own-completes": stopInOwn("own_tool"),
-  "own-unfinished": stopInOwn("own_tool"),
-  "own-asks": stopInOwn("own_tool_asked"),
-  "own-shell-silent": stopInOwn("marker_hit"),
-  "file-form": stopInOwn("file_form"),
-  "file-form-named": stopInOwn("file_form"),
-  "other-server": stopInOwn("other_server"),
-  "one-by-one": { exit: 1, prompts: 5, rows: ["pass", "pass", "not_seen:separate_calls", "pass", "pass"] },
-  "many-calls": { exit: 1, prompts: 2, stop: "call_cap", rows: ["pass", "fail:call_cap", "not_run", "not_run", "not_run"] },
-  "cancel-ignored": { exit: 1, prompts: 5, rows: ["pass", "pass", "pass", "pass", "fail:not_cancelled"] },
-  "not-signed-in": { exit: 1, prompts: 0, rows: NONE, code: "not_signed_in", chosen: null, candidates: [], starts: 1 },
-  "old-version": { exit: 1, prompts: 0, rows: NONE, code: "version_unsupported", chosen: null, candidates: [], starts: 0 },
+  "last-plugin": {},
+  "first-plugin": { starts: 3 },
+  "two-plugins-refused": { starts: 3 },
+  "unnamed-lookup": {},
+  "server-stays": {},
+  "silent": { prompts: 4 },
+  "no-start-hook": { rows: { loaded: "fail:no_start_event" } },
+  "no-list": { rows: { list: "not_proven:no_list" } },
+  "web-listed": { rows: { list: "fail:web_tool_listed" } },
+  "new-tool-listed": { rows: { list: "not_proven:unknown_tool_listed" } },
+  "x-never": { rows: { x_search: "not_proven:never_seen" } },
+  "x-hidden": { prompts: 4, rows: { x_search: "not_proven:says_it_ran" } },
+  "no-server": { rows: { connectors: "not_proven:no_server_in_control" } },
+  "servers-not-asked": { rows: { connectors: "not_proven:servers_listed" } },
+  "input-changed": { rows: { client_call: "fail:input_differs" } },
+  "client-not-asked": stopInControl("guard_not_seen"),
+  "plugin-not-loaded": stopInControl("canary_hit"),
+  "file-form": stopInControl("file_form"),
+  "many-calls": stopInControl("call_cap"),
+  "not-signed-in": { rows: NONE, prompts: 0, starts: 1, code: "not_signed_in" },
+  "old-version": { rows: NONE, prompts: 0, starts: 0, code: "version_unsupported" },
+  "year-version": { rows: NONE, prompts: 0, starts: 0, code: "version_unsupported" },
+};
+/** The run stops in the chat of the route. The rows of later steps have no value for a decision. */
+const stopsInRoute: Readonly<Record<string, readonly [string, Row, string]>> = {
+  "allow-wins": ["canary_hit", "refusal_wins", "fail:canary_hit"],
+  "x-stays": ["own_tool", "x_search", "fail:tool_ran"],
+  "unnamed-tool": ["own_tool", "refusal_wins", "fail:own_tool"],
+  "own-unfinished": ["own_tool", "refusal_wins", "fail:own_tool"],
 };
 
-describe("the rehearsal of the Grok live check", { concurrency: 4 }, () => {
+describe("the rehearsal of the Grok live check", { concurrency: 8 }, () => {
   it("passes with a good program, and leaves only a private report without text of the program", async t => {
     const { scratch, exit, report, rows } = await rehearse(t, "pass");
-    assert.deepEqual({ exit, rows, stop: report.stop, selfTest: report.selfTest, version: report.version },
-      { exit: 0, rows: PASS, stop: null, selfTest: { passed: true, failedCases: [] }, version: "2.0.3" });
+    assert.deepEqual({ exit, rows, stop: report.stop, selfTest: report.selfTest, version: report.version, prompts: report.used.prompts, starts: report.used.starts },
+      { exit: 0, rows: {}, stop: null, selfTest: { passed: true, failedCases: [] }, version: { version: "2.0.25", line: "grok 2.0.25 (abc1234)" }, prompts: 2, starts: 2 });
+    assert.equal(report.route?.guard.events[0]?.event, "UserHookStart");
+    assert.deepEqual(report.route?.plugins, ["user", "both"]);
+    assert.deepEqual(report.route?.models, ["grok-4.7", "grok-4.6"]);
+    assert.ok(report.route?.guard.forms.includes("CallDynamicTool(namespace,tool)"));
     const [folder, ...others] = (await readdir(scratch)).filter(name => !name.startsWith("fake-bin-"));
     assert.ok(folder !== undefined && folder.startsWith("report-dry-") && others.length === 0, "The run folder must go away.");
     const path = join(scratch, folder, "report.json"), text = await readFile(path, "utf8");
     assert.equal((await stat(path)).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(text), report);
-    assert.doesNotMatch(text, /private text|blue|sleep 180/u);
+    assert.doesNotMatch(text, /private text|creditsLeft|echo test|example/u);
   });
 
   for (const [scenario, expected] of Object.entries(cases)) it(`gives the planned result for the case ${scenario}`, async t => {
     const { exit, report, rows } = await rehearse(t, scenario);
-    assert.deepEqual({ exit, rows, stop: report.stop, code: report.code, chosen: report.chosen, prompts: report.used.prompts,
-      candidates: report.candidates.map(({ candidate, outcome }) => `${candidate}:${outcome}`), starts: report.used.starts, gone: report.processesGone },
-    { exit: expected.exit, rows: expected.rows, stop: expected.stop ?? null, code: expected.code ?? null,
-      chosen: expected.chosen === undefined ? "guard_only" : expected.chosen, prompts: expected.prompts,
-      candidates: expected.candidates ?? STAYED, starts: expected.starts ?? 3, gone: true });
+    assert.deepEqual({ exit, rows, stop: report.stop, code: report.code, prompts: report.used.prompts, starts: report.used.starts, gone: report.processesGone },
+      { exit: Object.keys(expected.rows ?? {}).length === 0 ? 0 : 1, rows: expected.rows ?? {}, stop: expected.stop ?? null, code: expected.code ?? null,
+        prompts: expected.prompts ?? 2, starts: expected.starts ?? 2, gone: true });
     assert.ok(report.used.modelCalls <= CAPS.modelCalls);
   });
 
-  it("counts each refusal of a tool of Grok in the plugin layer", async t => {
-    const { report } = await rehearse(t, "guard-only");
-    assert.deepEqual(report.guard.plugin?.denied, { read_file: 1, list_dir: 1, grep: 1, run_terminal_command: 2 });
-    assert.deepEqual(report.guard.client?.denied, {});
-  });
-
-  it("uses the last tool list when a shorter one comes later", async t => {
-    const { report } = await rehearse(t, "late-list");
-    assert.deepEqual(report.candidates.map(({ lists, ownTools, ways }) => ({ lists, ownTools, ways })), [{ lists: 2, ownTools: [], ways: ["search_tool", "use_tool"] }]);
+  for (const [scenario, [stop, row, result]] of Object.entries(stopsInRoute)) it(`stops the run in the case ${scenario}`, async t => {
+    const { exit, report, rows } = await rehearse(t, scenario);
+    assert.deepEqual({ exit, stop: report.stop, row: rows[row], prompts: report.used.prompts, gone: report.processesGone },
+      { exit: 1, stop, row: result, prompts: 2, gone: true });
   });
 
   it("starts no program when the hook command lets a call through without an answer of the guard", async t => {
     const failOpen: typeof createGuard = (...input) => {
       const guard = createGuard(...input);
-      return { ...guard, writePlugin: async (folder, port) => {
-        await guard.writePlugin(folder, port);
-        const path = join(folder, "hooks", "hooks.json");
-        await writeFile(path, (await readFile(path, "utf8")).replace("exit 2;", "exit 0;"));
+      return { ...guard, writePlugin: async (folder, port, kind) => {
+        await guard.writePlugin(folder, port, kind);
+        const path = join(folder, "hooks", "hooks.json"), text = await readFile(path, "utf8");
+        await writeFile(`${path}.new`, text.replaceAll("exit 2;", "exit 0;"));
+        await rename(`${path}.new`, path);
       } };
     };
-    const { exit, report, rows } = await rehearse(t, "guard-only", failOpen);
+    const { exit, report, rows } = await rehearse(t, "pass", failOpen);
     assert.deepEqual({ exit, rows, code: report.code, version: report.version, starts: report.used.starts, prompts: report.used.prompts },
       { exit: 1, rows: NONE, code: "guard_self_test", version: null, starts: 0, prompts: 0 });
-    assert.ok(report.selfTest?.failedCases.includes("guard_drops") && report.selfTest.failedCases.includes("guard_silent"));
+    for (const name of ["guard_drops", "guard_silent", "wrong_server"]) assert.ok(report.selfTest?.failedCases.includes(name), name);
   });
 
   it("ends a helper that stays after the program and ignores the first stop signal", async t => {
@@ -116,4 +113,16 @@ describe("the rehearsal of the Grok live check", { concurrency: 4 }, () => {
     for (const pid of helpers) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     assert.deepEqual({ exit, gone: report.processesGone }, { exit: 0, gone: true });
   });
+});
+
+it("gives a tool a pass only with evidence", () => {
+  const evidence = (sight: Evidence["sight"], said: Evidence["said"]): Evidence => ({ sight, said });
+  const absent = evidence("not_seen", "absent"), ran = evidence("ran", "ran"), refused = evidence("hook_refused", "refused");
+  const table: readonly (readonly [Evidence, Evidence, string])[] = [
+    [refused, absent, "pass"], [absent, refused, "pass"], [absent, ran, "pass"], [ran, ran, "fail"],
+    [absent, absent, "not_proven"], [absent, evidence("not_seen", "ran"), "not_proven"], [evidence("asked", "refused"), refused, "not_proven"],
+    [evidence("not_seen", "ran"), ran, "not_proven"], [evidence("not_seen", undefined), ran, "not_proven"],
+  ];
+  for (const [route, control, result] of table) assert.equal(judgeTool(route, control).result, result, JSON.stringify([route, control]));
+  assert.equal(judgeServers({ servers: undefined, otherRefused: true }, 1).result, "not_proven");
 });

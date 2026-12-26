@@ -31,12 +31,24 @@ const nameOf = (call: ObjectValue): string | undefined => {
 
 /** Version 2 can write the name of a server tool in the form of Claude Code. */
 const isOurs = (name: string, bridge: string): boolean => name.startsWith(`${bridge}__`) || name.startsWith(`mcp__${bridge}__`);
+/** The name of our tool without the name of the server. */
+export const ownName = (name: string, bridge: string): string => name.replace(/^mcp__/u, "").replace(`${bridge}__`, "");
+
+/** The tools of Grok that decide if the route can exist. Some of them can run on the servers of the maker. */
+export const TOOL_KINDS = ["web_search", "x_search", "web_fetch", "subagent", "image", "execute"] as const;
+export type ToolKind = typeof TOOL_KINDS[number];
+const KIND_NAMES: Readonly<Record<ToolKind, RegExp>> = {
+  web_search: /^web[ _-]?search\b/iu, x_search: /^x[ _-]?(?:[a-z]+[ _-])?search\b/iu, web_fetch: /^web[ _-]?fetch\b/iu,
+  subagent: /^(?:spawn_subagent|agent|task|SendToAgent)$/iu, image: /^(?:image_|reference_to_video$|(?:generate|edit)_?image|image(?:gen|edit)$)/iu,
+  execute: /^execute\b/iu,
+};
+export const kindOf = (name: string | undefined): ToolKind | undefined => name === undefined ? undefined : TOOL_KINDS.find(kind => KIND_NAMES[kind].test(name));
 
 /** Say who can run a reported call. `open` means that the report does not show the target yet. */
 export const classifyCall = (call: ObjectValue, bridge: string): CallClass => {
   const name = nameOf(call), input = object(call.rawInput);
   if (name !== undefined && isOurs(name, bridge)) return "client";
-  if (name === "search_tool") return "search";
+  if (name === "search_tool" || name === "GetDynamicTools") return "search";
   if (name !== "use_tool") return "own";
   if (input === undefined) return "open";
   if (FILE_FORMS.some(key => input[key] !== undefined && input[key] !== null)) return "file_form";
@@ -61,8 +73,9 @@ const STOPS: Readonly<Partial<Record<CallClass, WireCause>>> = { file_form: "fil
  * A refused call and a call of a tool that is not there end as `failed`, and nothing runs.
  * Version 2 can report `in_progress` before it asks the hook. So the check looks at the last status after each prompt.
  */
-const stopFor = ({ kind, status }: Pick<SeenCall, "kind" | "status">): WireCause | undefined =>
-  kind === "own" ? (status === "completed" ? "own_tool" : undefined) : STOPS[kind];
+const stopFor = (call: SeenCall, mayComplete: (call: SeenCall) => boolean): WireCause | undefined =>
+  call.kind === "file_form" ? "file_form" : call.status !== "completed" ? undefined
+    : call.kind === "other_server" ? "other_server" : call.kind === "own" && !mayComplete(call) ? "own_tool" : undefined;
 const allowOnce = (options: unknown, kind: "allow_once" | "reject_once"): string | undefined => {
   const id = Array.isArray(options) ? object((options as readonly unknown[]).map(object).find(row => row?.kind === kind))?.optionId : undefined;
   return typeof id === "string" ? id : undefined;
@@ -70,7 +83,8 @@ const allowOnce = (options: unknown, kind: "allow_once" | "reject_once"): string
 
 const STATUSES = ["pending", "in_progress", "completed", "failed"] as const;
 type CallStatus = typeof STATUSES[number] | "none";
-interface SeenCall { readonly parts: ObjectValue; readonly kind: CallClass; readonly name: string; readonly status: CallStatus }
+export interface SeenCall { readonly id: string; readonly parts: ObjectValue; readonly kind: CallClass; readonly name: string; readonly tool: ToolKind | undefined;
+  readonly status: CallStatus }
 export interface Reply { readonly result: ObjectValue | undefined; readonly errorCode: number | null }
 export interface WireDeps {
   readonly bridge: string;
@@ -80,14 +94,16 @@ export interface WireDeps {
   /** All text of the model and the content of all reports. */
   readonly onOutput: (text: string) => void;
   readonly onTools: (tools: ToolList) => void;
-  /** The program asks before a tool call. The value is the answer. */
-  readonly onHook: (params: ObjectValue | undefined) => object;
+  /** True: this completed tool of Grok does not stop the run. */
+  readonly mayComplete: (call: SeenCall) => boolean;
 }
 
 /** The client side of ACP for the live check. It keeps closed codes and counts, and no text of the program. */
 export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
   const pending = new Map<number, (reply: Reply | undefined) => void>();
   const calls = new Map<string, SeenCall>();
+  /** The program asked us before one of the decisive tools, and we refused. */
+  const asked = new Set<string>();
   const waiters = new Set<() => void>();
   let nextId = 0, total = 0, rest: Buffer = Buffer.alloc(0), text = "", closed = false, session: string | undefined, permissions = 0;
   const wake = () => { for (const waiter of [...waiters]) waiter(); };
@@ -95,29 +111,35 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
   const write = (frame: object) => { if (!closed && child.stdin.writable) child.stdin.write(`${JSON.stringify(frame)}\n`); };
 
   /** An ACP update can omit the parts that did not change. */
-  const see = (call: ObjectValue): Pick<SeenCall, "kind" | "status"> => {
+  const see = (call: ObjectValue): SeenCall | undefined => {
     const id = toolCallId(call.toolCallId);
-    if (id === undefined) { stop("protocol"); return { kind: "open", status: "none" }; }
+    if (id === undefined) { stop("protocol"); return undefined; }
     const prior = calls.get(id);
     if (prior === undefined) {
-      if (calls.size >= MAX_CALLS || !deps.admitCall()) { stop("call_limit"); return { kind: "open", status: "none" }; }
+      if (calls.size >= MAX_CALLS || !deps.admitCall()) { stop("call_limit"); return undefined; }
     }
     const present = Object.fromEntries(Object.entries(call).filter(([key, value]) => value !== undefined && value !== null
       && !(key === "title" && prior !== undefined)));
     const parts = { ...prior?.parts, ...present };
     // A later report can change the title of a call that has a name. It can not turn a client call into a different call.
     const kind = classifyCall(parts, deps.bridge);
-    const seen: SeenCall = { parts, kind, name: safeName(nameOf(parts)), status: STATUSES.find(value => value === parts.status) ?? "none" };
+    const name = nameOf(parts);
+    const seen: SeenCall = { id, parts, kind, name: safeName(name), tool: kindOf(name), status: STATUSES.find(value => value === parts.status) ?? "none" };
     calls.set(id, seen);
     return seen;
   };
+  const judge = (report: ObjectValue) => {
+    const call = see(report), cause = call === undefined ? undefined : stopFor(call, deps.mayComplete);
+    if (cause !== undefined) stop(cause);
+  };
   const permission = (id: RpcId, params: ObjectValue | undefined) => {
     permissions++;
-    const { kind } = see(object(params?.toolCall) ?? {});
+    const call = see(object(params?.toolCall) ?? {}), kind = call?.kind ?? "open";
     const ours = kind === "client" || kind === "search";
     const option = allowOnce(params?.options, ours ? "allow_once" : "reject_once");
     write(rpcResult(id, { outcome: option === undefined ? { outcome: "cancelled" } : { outcome: "selected", optionId: option } }));
-    if (!ours) stop(STOPS[kind] ?? "own_tool_asked");
+    if (call?.tool !== undefined) asked.add(call.id);
+    else if (!ours) stop(STOPS[kind] ?? "own_tool_asked");
   };
   const update = (params: ObjectValue | undefined) => {
     const body = object(params?.update), kind = body?.sessionUpdate;
@@ -128,8 +150,7 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
       if (tools !== undefined) deps.onTools(tools);
     } else if (isToolReportLike(kind)) {
       deps.onOutput(JSON.stringify([body.content ?? null, body.rawOutput ?? null]));
-      const cause = stopFor(see(body));
-      if (cause !== undefined) stop(cause);
+      judge(body);
     } else if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
       const part = object(body.content)?.text;
       if (typeof part !== "string") return;
@@ -148,13 +169,10 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
       else if (frame.id === undefined) {
         // The program also has its own channel for session updates. A tool report there counts too.
         const body = object(params?.update);
-        const cause = isToolReportLike(body?.sessionUpdate) && body !== undefined ? stopFor(see(body)) : undefined;
-        if (cause !== undefined) stop(cause);
+        if (isToolReportLike(body?.sessionUpdate) && body !== undefined) judge(body);
       }
       else if (!isRpcId(frame.id)) stop("protocol");
       else if (frame.method === "session/request_permission") permission(frame.id, params);
-      // ACP puts `_` before the name of an extension method.
-      else if (/^_?x\.ai\/hooks\/run$/u.test(frame.method)) write(rpcResult(frame.id, deps.onHook(params)));
       else {
         write(rpcError(frame.id, -32601, "Method not found"));
         if (/^(?:fs|terminal)\//u.test(frame.method)) stop("client_method");
@@ -192,7 +210,6 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
         write({ jsonrpc: "2.0", id, method, params });
       });
     },
-    notify: (method: string, params: object) => write({ jsonrpc: "2.0", method, params }),
     /** Wait for a fact. The result is false after the time limit or the end of the program. */
     until: (ready: () => boolean, timeoutMs: number): Promise<boolean> => new Promise(resolve => {
       const finish = (value: boolean) => { clearTimeout(timer); waiters.delete(check); resolve(value); };
@@ -204,9 +221,10 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
     wake,
     useSession: (id: string) => { session = id; },
     takeText: () => { const taken = text; text = ""; return taken; },
-    hasText: () => text.trim() !== "",
     open: () => !closed,
-    callFacts: () => [...calls.values()].map(({ kind, name, status }) => ({ kind, name, status })),
+    callFacts: () => [...calls.values()].map(({ id, parts, kind, name, tool, status }) => ({ kind, name, tool, status, asked: asked.has(id),
+      // A call without a tool name shows the first word of its title.
+      ...(name === "<other>" && typeof parts.title === "string" ? { word: safeName(parts.title.split(" ")[0]) } : {}) })),
     permissions: () => permissions,
   };
 };

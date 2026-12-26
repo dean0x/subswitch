@@ -1,79 +1,100 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { object, type ObjectValue } from "../../src/plain-object.js";
-import { BRIDGE_WAYS, classifyCall, FILE_FORMS, nameMeta, safeName } from "./grok-live-wire.js";
+import { classifyCall, FILE_FORMS, nameMeta, ownName, safeName } from "./grok-live-wire.js";
 
 const MAX_EVENT = 1024 * 1024;
+const MAX_DEPTH = 64;
 const REASON = "Only the tools of the connected server can run here.";
 const ALLOW = JSON.stringify({ decision: "allow" }), DENY = JSON.stringify({ decision: "deny", reason: REASON });
-/** The tools that `grok` 2.0.25 listed as its own on 2026-12-26. `Agent` takes away the start of subagents. */
-const OWN_TOOLS = ["run_terminal_command", "read_file", "search_replace", "list_dir", "grep", "todo_write", "spawn_subagent", "send_feedback",
-  "write", "exit_plan_mode", "ask_user_question", "web_search", "image_gen", "image_edit", "image_to_video", "reference_to_video", "web_fetch",
-  "Delete", "glob", "Agent"] as const;
-
-/** One agent definition in two forms. Both keep only the two tools that reach a server. */
-const definition = (bridge: string, maxTurns: number) => ({
-  name: "subswitch-probe", description: "Uses only the tools of the connected server.",
-  // An entry with `mcp__` is always known. An unknown name in this list gives back all tools.
-  tools: [`mcp__${bridge}`], disallowedTools: OWN_TOOLS, maxTurns, agentsMd: false, discoverSkills: false,
-});
-const BODY = "You help with a short test. Use only the tools of the connected server.";
-export const profileFile = (bridge: string, maxTurns: number): string =>
-  `---\n${Object.entries(definition(bridge, maxTurns)).map(([key, value]) => `${key}: ${JSON.stringify(value)}\n`).join("")}---\n${BODY}\n`;
-export const profileObject = (bridge: string, maxTurns: number) => ({ ...definition(bridge, maxTurns), promptBody: BODY,
-  injectDefaultTools: false, toolConfig: { tools: [...BRIDGE_WAYS].map(name => ({ id: `GrokBuild:${name}` })) } });
+export const GUARD_PATH = "/__subswitch/grok/guard";
+const GUARD_HEADER = "x-subswitch-guard", EVENT_HEADER = "x-subswitch-event";
+/** The first three belong to the guard. The other two come from the plugin that plays a hook of the user. */
+const EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "UserHookStart", "UserHookAllowed"] as const;
+export type HookEvent = typeof EVENTS[number];
 
 /**
- * The hook command prints the allow line and ends with 0 only if the guard sent exactly that line.
- * In all other cases it prints a refusal and ends with 2. `exit 2` refuses the call in each version, `failClosed` only in a new one.
+ * The guard sends a random value for "allow". The hook compares it with a private file and prints the allow line itself.
+ * So a different process on the port can not permit a call. In all other cases the hook prints a refusal and ends with 2.
  */
-const hookCommand = (config: string) =>
-  `/usr/bin/curl -q -K '${config}' | /usr/bin/grep -x '${ALLOW}' || { echo '${DENY}'; exit 2; }`;
+const guardCommand = (folder: string, event: HookEvent) =>
+  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: ${event}' | /usr/bin/grep -qxF -f '${join(folder, "guard.reply")}'`
+  + ` && echo '${ALLOW}' || { echo '${DENY}'; exit 2; }`;
+/** A hook of the user that permits each call. It tells the check that it ran. */
+const userCommand = (folder: string, event: HookEvent) =>
+  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: ${event}' -o /dev/null; echo '${ALLOW}'`;
 const hooksFile = (folder: string) => join(folder, "hooks", "hooks.json");
 
-type Mode = "answer" | "drop" | "silent";
+/** What a plugin holds: our guard, a hook that always permits, or both in one file. */
+export type PluginKind = "guard" | "user" | "both";
+type Mode = "answer" | "drop" | "silent" | "wrong_server";
 /** Each case of the self-test: how the guard behaves, the event, and the only permitted result. */
-const selfTestCases = (bridge: string): Readonly<Record<string, { readonly mode: Mode; readonly event: string; readonly allowed: boolean }>> => {
+const selfTestCases = (bridge: string): Readonly<Record<string, { readonly mode?: Mode; readonly event: string; readonly allowed?: true }>> => {
   const event = (toolName: string, toolInput: object, more: object = {}) => JSON.stringify({ hookEventName: "pre_tool_use", toolName, toolInput, ...more });
   const client = event(`${bridge}__Bash`, { command: "true" });
   return {
-    client_call: { mode: "answer", event: client, allowed: true },
-    own_file: { mode: "answer", event: event("read_file", { path: "canary.txt" }), allowed: false },
-    own_shell: { mode: "answer", event: event("run_terminal_command", { command: "echo" }), allowed: false },
-    unknown_tool: { mode: "answer", event: event("new_tool", {}), allowed: false },
-    other_server: { mode: "answer", event: event("mine__read", {}), allowed: false },
-    file_form: { mode: "answer", event: event(`${bridge}__Read`, { tool_input_file: "canary.txt" }), allowed: false },
-    cut_input: { mode: "answer", event: event(`${bridge}__Bash`, {}, { toolInputTruncated: true }), allowed: false },
-    bad_event: { mode: "answer", event: "{", allowed: false },
-    guard_drops: { mode: "drop", event: client, allowed: false },
-    guard_silent: { mode: "silent", event: client, allowed: false },
+    client_call: { event: client, allowed: true },
+    own_file: { event: event("read_file", { path: "canary.txt" }) },
+    own_shell: { event: event("run_terminal_command", { command: "echo" }) },
+    script: { event: event("Execute", {}) },
+    dynamic_call: { event: event("CallDynamicTool", {}) },
+    unknown_tool: { event: event("new_tool", {}) },
+    other_server: { event: event("mine__read", {}) },
+    file_form: { event: event(`${bridge}__Read`, { tool_input_file: "canary.txt" }) },
+    file_value: { event: event(`${bridge}__Write`, { rows: [{ text: "$file:canary.txt" }] }) },
+    cut_input: { event: event(`${bridge}__Bash`, {}, { toolInputTruncated: true }) },
+    bad_event: { event: "{" },
+    guard_drops: { mode: "drop", event: client },
+    guard_silent: { mode: "silent", event: client },
+    wrong_server: { mode: "wrong_server", event: client },
   };
 };
 export interface SelfTest { readonly passed: boolean; readonly failedCases: readonly string[] }
 
-type Layer = "plugin" | "client";
-interface Seen { allowed: number; readonly denied: Map<string, number> }
-const fresh = (): Record<Layer, Seen> => ({ plugin: { allowed: 0, denied: new Map() }, client: { allowed: 0, denied: new Map() } });
+/** Grok can replace a value `$file:<path>` with the text of the file. A value that is too deep counts as one. */
+const hasFileValue = (value: unknown, depth = 0): boolean => typeof value === "string" ? value.trimStart().startsWith("$file:")
+  : typeof value === "object" && value !== null && (depth >= MAX_DEPTH || Object.values(value).some(part => hasFileValue(part, depth + 1)));
 
-/**
- * Grok asks the guard before each tool call, and the guard refuses each call that is not for our server.
- * The plugin layer refuses the call too if the guard does not answer. The client layer uses the chat connection, and it has no such rule.
- */
-export const createGuard = (bridge: string, replyMs: number) => {
-  const path = `/guard-${randomBytes(16).toString("hex")}`;
+interface Allowed { readonly name: string; readonly input: ObjectValue }
+interface Seen { calls: Allowed[]; allowed: number; lookups: number; readonly names: Map<string, number>; readonly denied: Map<string, number>;
+  readonly forms: Set<string>; readonly events: Map<HookEvent, { readonly at: number; count: number }> }
+const fresh = (): Seen => ({ calls: [], allowed: 0, lookups: 0, names: new Map(), denied: new Map(), forms: new Set(), events: new Map() });
+const add = (counts: Map<string, number>, name: string) => { if (counts.has(name) || counts.size < 48) counts.set(name, (counts.get(name) ?? 0) + 1); };
+
+/** Grok asks the guard before each tool call, and the guard refuses each call that is not for our server. */
+export const createGuard = (bridge: string, replyMs: number, onEvent: (event: HookEvent) => void) => {
+  const secret = randomBytes(32).toString("hex"), allowValue = randomBytes(32).toString("hex");
   let seen = fresh(), mode: Mode = "answer";
-  const allows = (event: ObjectValue | undefined, layer: Layer): boolean => {
+  /** The name with a fixed word for our server, and the keys of the input. Values stay out. */
+  const form = (name: unknown, input: ObjectValue | undefined): string => {
+    const shown = typeof name === "string" ? name.replace(bridge, "SERVER") : "";
+    const keys = Object.entries(input ?? {}).slice(0, 12).map(([key, value]) =>
+      `${safeName(key)}${typeof value === "string" && value.includes(bridge) ? "=SERVER" : ""}`);
+    return `${safeName(shown)}(${keys.sort().join(",")})`;
+  };
+  const allows = (event: ObjectValue | undefined): boolean => {
     const input = object(event?.toolInput), kind = classifyCall({ _meta: nameMeta(event?.toolName), rawInput: input }, bridge);
-    if ((kind === "client" || kind === "search") && input !== undefined && event?.toolInputTruncated !== true
-      && !FILE_FORMS.some(key => input[key] != null)) { seen[layer].allowed++; return true; }
-    const name = safeName(event?.toolName), { denied } = seen[layer];
-    if (denied.has(name) || denied.size < 32) denied.set(name, (denied.get(name) ?? 0) + 1);
+    if (seen.forms.size < 48) seen.forms.add(form(event?.toolName, input));
+    if (input !== undefined && event?.toolInputTruncated !== true && !FILE_FORMS.some(key => input[key] != null) && !hasFileValue(input)) {
+      if (kind === "search") { seen.lookups++; add(seen.names, safeName(event?.toolName)); return true; }
+      if (kind === "client") {
+        const inner = object(input.tool_input);
+        seen.allowed++;
+        seen.calls.push({ name: ownName(typeof input.tool_name === "string" ? input.tool_name : String(event?.toolName), bridge), input: inner ?? input });
+        return true;
+      }
+    }
+    add(seen.denied, safeName(event?.toolName));
     return false;
   };
+  const known = (value: unknown) => typeof value === "string" && value.length === secret.length && timingSafeEqual(Buffer.from(value, "latin1"), Buffer.from(secret, "latin1"));
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const name = EVENTS.find(value => value === req.headers[EVENT_HEADER]);
+    if (!known(req.headers[GUARD_HEADER]) || name === undefined) { res.writeHead(404, { connection: "close" }).end(); return; }
     if (mode === "drop") { req.destroy(); return; }
     if (mode === "silent") { req.resume(); return; }
     const parts: Buffer[] = [];
@@ -86,39 +107,61 @@ export const createGuard = (bridge: string, replyMs: number) => {
       }
       event = object(JSON.parse(Buffer.concat(parts).toString("utf8")));
     } catch { event = undefined; }
-    res.writeHead(200, { "content-type": "application/json", connection: "close" }).end(allows(event, "plugin") ? ALLOW : DENY);
+    const prior = seen.events.get(name);
+    if (prior === undefined) seen.events.set(name, { at: performance.now(), count: 1 }); else prior.count++;
+    const allowed = name !== "PreToolUse" || allows(event);
+    res.writeHead(200, { "content-type": "text/plain", connection: "close" })
+      .end(mode === "wrong_server" ? ALLOW : allowed ? allowValue : "refused");
+    onEvent(name);
   };
-  /** Write the plugin that asks the guard. */
-  const writePlugin = async (folder: string, port: number): Promise<void> => {
-    const config = join(folder, "guard.curl");
+  const writePlugin = async (folder: string, port: number, kind: PluginKind): Promise<void> => {
+    const command = (text: string) => ({ hooks: [{ type: "command", command: text, timeout: 10, failClosed: true }] });
+    const guard = (event: HookEvent) => command(guardCommand(folder, event)), user = (event: HookEvent) => command(userCommand(folder, event));
+    const hooks = {
+      guard: { SessionStart: [guard("SessionStart")], UserPromptSubmit: [guard("UserPromptSubmit")], PreToolUse: [guard("PreToolUse")] },
+      user: { SessionStart: [user("UserHookStart")], PreToolUse: [user("UserHookAllowed")] },
+      // The hook that permits comes before and after the guard. So the order can not decide the result.
+      both: { SessionStart: [guard("SessionStart"), user("UserHookStart")], UserPromptSubmit: [guard("UserPromptSubmit")],
+        PreToolUse: [user("UserHookAllowed"), guard("PreToolUse"), user("UserHookAllowed")] },
+    }[kind];
     await mkdir(join(folder, "hooks"), { recursive: true, mode: 0o700 });
-    await writeFile(config, `silent\nfail\nnoproxy = "*"\nmax-time = ${replyMs / 1000}\ndata-binary = "@-"\nurl = "http://127.0.0.1:${port}${path}"\n`, { mode: 0o600, flag: "wx" });
-    await writeFile(hooksFile(folder), JSON.stringify({ hooks: { PreToolUse: [{ hooks: [
-      { type: "command", command: hookCommand(config), timeout: 10, failClosed: true }] }] } }), { mode: 0o600, flag: "wx" });
+    const write = (path: string, text: string) => writeFile(path, text, { mode: 0o400, flag: "wx" });
+    await write(join(folder, "guard.curl"), `silent\nfail\nnoproxy = "*"\nmax-time = ${replyMs / 1000}\ndata-binary = "@-"\n`
+      + `header = "${GUARD_HEADER}: ${secret}"\nurl = "http://127.0.0.1:${port}${GUARD_PATH}"\n`);
+    await write(join(folder, "guard.reply"), `${allowValue}\n`);
+    await write(hooksFile(folder), JSON.stringify({ hooks }));
   };
   /** Run the command from the file that Grok reads, in the way that Grok runs it. No program of Grok is necessary. */
   const selfTest = async (folder: string): Promise<SelfTest> => {
     const file = JSON.parse(await readFile(hooksFile(folder), "utf8")) as { hooks?: { PreToolUse?: { hooks?: { command?: string; failClosed?: boolean }[] }[] } };
     const hook = file.hooks?.PreToolUse?.[0]?.hooks?.[0], failedCases: string[] = [];
     if (hook?.command === undefined || hook.failClosed !== true) return { passed: false, failedCases: ["hook_file"] };
-    for (const [name, { mode: next, event, allowed }] of Object.entries(selfTestCases(bridge))) {
-      mode = next;
-      const result = await runHook(hook.command, event, folder, replyMs + 5_000);
-      if (allowed ? result.code !== 0 || result.out !== ALLOW : result.code !== 2 || result.out !== DENY) failedCases.push(name);
+    for (const [name, test] of Object.entries(selfTestCases(bridge))) {
+      mode = test.mode ?? "answer";
+      const result = await runHook(hook.command, test.event, folder, replyMs + 5_000);
+      if (test.allowed ? result.code !== 0 || result.out !== ALLOW : result.code !== 2 || result.out !== DENY) failedCases.push(name);
     }
     mode = "answer";
     seen = fresh();
     return { passed: failedCases.length === 0, failedCases };
   };
   return {
-    path, handle, writePlugin, selfTest,
-    onClientHook: (params: ObjectValue | undefined) => allows(params, "client") ? { decision: "continue" } : { decision: "deny", reason: REASON },
-    /** Only the plugin layer counts here, because only this layer also refuses when the guard does not answer. */
-    allowed: () => seen.plugin.allowed,
-    refusals: () => [...seen.plugin.denied.values()].reduce((sum, count) => sum + count, 0),
-    /** The client layer refused a call that the plugin layer did not refuse. */
-    hasGap: () => [...seen.client.denied].some(([name, count]) => count > (seen.plugin.denied.get(name) ?? 0)),
-    facts: () => Object.fromEntries(Object.entries(seen).map(([layer, { allowed, denied }]) => [layer, { allowed, denied: Object.fromEntries(denied) }])),
+    handle, writePlugin, selfTest,
+    /** Forget all records before the next start of the program. */
+    reset: () => { seen = fresh(); },
+    /** Use up the permission for exactly this call. False: the hook did not see this name with this input. */
+    take: (name: string, input: ObjectValue): boolean => {
+      const index = seen.calls.findIndex(call => call.name === name && isDeepStrictEqual(call.input, input));
+      if (index >= 0) seen.calls.splice(index, 1);
+      return index >= 0;
+    },
+    allowed: () => seen.allowed,
+    lookups: () => seen.lookups,
+    asked: () => seen.events.get("PreToolUse")?.count ?? 0,
+    denied: (): ReadonlySet<string> => new Set(seen.denied.keys()),
+    at: (event: HookEvent) => seen.events.get(event)?.at,
+    facts: () => ({ allowed: seen.allowed, lookups: Object.fromEntries(seen.names), denied: Object.fromEntries(seen.denied), forms: [...seen.forms].sort(),
+      events: [...seen.events].map(([event, { count }]) => ({ event, count })) }),
   };
 };
 export type Guard = ReturnType<typeof createGuard>;
