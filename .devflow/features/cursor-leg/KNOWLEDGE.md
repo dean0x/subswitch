@@ -99,7 +99,7 @@ Wiring is in `src/server.ts`: `resolveLiveCursor`, `liveCursorDeps`, `liveCursor
 
 ### Binary and env
 
-`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. Its mode must permit only the owner to write. The user or root must own each folder in the resolved path. A folder with group or world write access must have the sticky bit.
+`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. The user or root must own each folder in the resolved path. Only the owner can have write access to the file and these folders. A folder with the sticky bit is an exception. On Linux, group write is also accepted for a file or folder that the user owns, if its group is the private group of the user (`privateGroupOf` in `src/binary-trust.ts`). World write stays refused.
 
 For the standard versioned launcher, the resolver also checks the bundled `node` and `index.js`. The bundled `node` must be executable. A failure gives `binary_missing`. Server code calls the resolver only after the opt-in gate.
 

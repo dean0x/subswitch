@@ -90,6 +90,31 @@ another loopback port keeps working: the gate stops the cross-site case, not
 local development. For the same reason, the gate does not stop a local process: any
 process on the machine can send a Together request that spends your Together key.
 
+## Program write access
+
+Before Subswitch starts `agy`, the Devin CLI or the Cursor CLI, it checks the program and the folders above it.
+For `agy`, it also checks Node and the Subswitch hook file.
+You or root must own them, and other users must not have write access.
+A folder above them with the sticky bit is an exception.
+The [Homebrew programs](#homebrew-programs) section gives the macOS exception.
+
+On Linux, many systems give each user a private group. With umask 0002, this group can write to your new files.
+Subswitch accepts this group write access only if all these conditions are true:
+
+- You are not root, and you own the file or folder.
+- Users outside its group cannot write to it.
+- Its group is your primary group in `/etc/passwd`.
+- `/etc/group` has one entry for this group. The entry has your user name, and it lists no other member.
+- No other user in `/etc/passwd` has this primary group.
+
+If Subswitch cannot read one of these two files, or a line in it is not clear, it refuses the group write access.
+Subswitch reads these files again at each check.
+
+**Limit.** Subswitch reads only `/etc/passwd` and `/etc/group`.
+It cannot see users from a network directory who have the same primary group.
+
+This rule does not apply to sign-in files, config files or state folders.
+
 ## Homebrew programs
 
 On macOS, Homebrew lets each admin user write to its shared folders.

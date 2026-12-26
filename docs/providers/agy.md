@@ -18,6 +18,8 @@ If Subswitch cannot find `agy`, set `providers.agy.binaryPath` to its absolute p
 Run `subswitch doctor` with the same Node install as the relay.
 If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
 Spaces in these paths can prevent startup.
+You or root must own `agy`, Node, Subswitch and the folders above them. Other users must not have write access.
+On Linux, your private group can have write access. See [Program write access](../../SECURITY.md#program-write-access).
 Node from Homebrew works, and so does Subswitch in the global npm folder of Homebrew, such as `/opt/homebrew/lib/node_modules`.
 Homebrew must have its standard location and folder permissions.
 Another admin user of the same Mac can replace these programs. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
