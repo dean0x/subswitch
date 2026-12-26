@@ -75,23 +75,23 @@ describe("CLI", { concurrency: 3 }, () => {
       assert.ok(result.stdout.includes("models"), "help output must mention the models command");
     });
 
-    // The README's CLI reference block is the published contract for these flags.
+    // The CLI reference block of docs/cli.md is the published contract for these flags.
     // Substring checks let it drift silently once already — it documented
     // --codex-model/--codex-models for a release after both were deleted.
-    it("--help output is byte-identical to the README CLI reference block", async () => {
+    it("--help output is byte-identical to the CLI reference block of docs/cli.md", async () => {
       const result = await runCli(["--help"]);
       assert.equal(result.exitCode, 0);
 
-      const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
+      const page = await readFile(new URL("../../docs/cli.md", import.meta.url), "utf8");
       const marker = "subswitch — local subscription-routing proxy for Claude Code";
-      const start = readme.indexOf("```\n" + marker);
-      assert.ok(start >= 0, "README must contain a fenced CLI reference block");
+      const start = page.indexOf("```\n" + marker);
+      assert.ok(start >= 0, "docs/cli.md must contain a fenced CLI reference block");
       const bodyStart = start + 4;
-      const end = readme.indexOf("```", bodyStart);
-      assert.ok(end > bodyStart, "README CLI reference block must be closed");
+      const end = page.indexOf("```", bodyStart);
+      assert.ok(end > bodyStart, "The CLI reference block of docs/cli.md must be closed");
 
-      const readmeBlock = readme.slice(bodyStart, end);
-      assert.equal(result.stdout, readmeBlock, "USAGE and the README CLI block must stay byte-identical");
+      const pageBlock = page.slice(bodyStart, end);
+      assert.equal(result.stdout, pageBlock, "USAGE and the CLI block of docs/cli.md must stay byte-identical");
       assert.match(result.stdout, /^      --detach +\S/m);
       assert.match(result.stdout, /^  stop +\S/m);
       assert.match(result.stdout, /^Flags \(stop\):\n      --port <n> +\S[^\n]*\n      --by <label> +\S/m);

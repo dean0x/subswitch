@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { globSync, readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
 import { claudeModel, claudeResolver } from "../../src/claude-models.js";
@@ -16,15 +17,53 @@ import { ACCEPT_TERMS } from "../../src/login-config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 import { cliChildFolders } from "../helpers/cli-child.js";
 
-const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+const REPO = new URL("../../", import.meta.url);
+const readPage = (page: string): string => readFileSync(new URL(page, REPO), "utf8");
+/** The README and each docs page, for the checks that apply to all user docs. */
+const userDocs = ["README.md", ...globSync("docs/**/*.md", { cwd: fileURLToPath(REPO) })].map(readPage).join("\n");
+/** The page that must hold each section. */
+const SECTION_PAGES: Readonly<Record<string, string>> = {
+  "## Model redirect": "docs/redirects.md",
+  "### Use Anthropic first, with model fallback": "docs/redirects.md",
+  "### Switch to Claude when a provider sign-in fails": "docs/redirects.md",
+  "## Removed Gemini route": "docs/providers.md",
+  "### Pictures on the Codex route": "docs/providers/codex.md",
+  "### Token counting on the Codex leg": "docs/providers/codex.md",
+  "## Kimi Code (Kimi CLI sign-in)": "docs/providers/kimi.md",
+  "## Cursor (CLI)": "docs/providers/grok.md",
+  "### Cursor models": "docs/providers/grok.md",
+  "### Cursor requests and recovery": "docs/providers/grok.md",
+  "## Z.ai (GLM Coding Plan)": "docs/providers/zai.md",
+  "### Together key": "docs/providers/together.md",
+  "## Ollama (local models)": "docs/providers/ollama.md",
+  "## agy (per-turn route)": "docs/providers/agy.md",
+  "### agy terms and data": "docs/providers/agy.md",
+  "### agy models and turn limits": "docs/providers/agy.md",
+  "### agy tool controls and live status": "docs/providers/agy.md",
+  "### agy config keys and limits": "docs/providers/agy.md",
+  "## Devin (per-conversation route)": "docs/providers/devin.md",
+  "### Devin terms and data": "docs/providers/devin.md",
+  "### Devin models and message limits": "docs/providers/devin.md",
+  "### Devin tool controls and live status": "docs/providers/devin.md",
+  "### Devin config keys and limits": "docs/providers/devin.md",
+  "## Configuration": "docs/configuration.md",
+  "### Config reference": "docs/configuration.md",
+  "### Routable set and aliases": "docs/models.md",
+  "### `subswitch models --json`": "docs/models.md",
+  "### CLI reference": "docs/cli.md",
+  "### `subswitch doctor --json`": "docs/cli.md",
+  "### Restart a relay": "docs/cli.md",
+};
 const section = (heading: string): string => {
-  const body = readme.split(`\n${heading}\n`)[1]?.split(/\n#{2,3} /, 1)[0];
-  assert.ok(body, `README: missing section ${heading}`);
+  const page = SECTION_PAGES[heading];
+  assert.ok(page, `No page is set for section ${heading}`);
+  const body = readPage(page).split(`\n${heading}\n`)[1]?.split(/\n#{2,3} /, 1)[0];
+  assert.ok(body, `${page}: missing section ${heading}`);
   return body.replace(/\s+/g, " ");
 };
 const assertClaims = (heading: string, claims: readonly string[]): void => {
   const text = section(heading);
-  for (const claim of claims) assert.ok(text.includes(claim), `README ${heading}: missing ${claim}`);
+  for (const claim of claims) assert.ok(text.includes(claim), `${SECTION_PAGES[heading]} ${heading}: missing ${claim}`);
 };
 
 const fallbackHeading = "### Switch to Claude when a provider sign-in fails";
@@ -51,7 +90,7 @@ it("directs Z.ai and Ollama catalog users to schema 4, not the legacy model repo
   assertClaims("### `subswitch models --json`", [
     "For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.",
   ]);
-  assert.doesNotMatch(readme, /Schema 1 `providers\[\]\.id`[^\n]*`(?:zai|ollama)`/);
+  assert.doesNotMatch(userDocs, /Schema 1 `providers\[\]\.id`[^\n]*`(?:zai|ollama)`/);
 });
 
 it("documents login and both undo steps without a manual Z.ai setup", () => {
@@ -63,7 +102,7 @@ it("documents login and both undo steps without a manual Z.ai setup", () => {
     "Delete the `Subswitch Z.ai Coding Plan key` item from macOS Keychain Access if you stored a key there.",
   ]);
   assert.doesNotMatch(section(zaiHeading), /security add-generic-password|SUBSWITCH_ZAI_API_KEY\s*=/);
-  assert.doesNotMatch(readme, /"(?:providers\.)?zai"\s*:\s*\{/);
+  assert.doesNotMatch(userDocs, /"(?:providers\.)?zai"\s*:\s*\{/);
 });
 
 it("states when Ollama runs and what the local route can check", () => {
@@ -106,7 +145,7 @@ it("states where pictures go and the limits that the Codex route applies", () =>
   ]);
   assertClaims("### Token counting on the Codex leg", [`${count(HIGH_DETAIL_IMAGE_TOKENS)} tokens for each picture`]);
   for (const heading of ["## Model redirect", "### Use Anthropic first, with model fallback"]) {
-    assertClaims(heading, ["pictures from earlier Claude turns", "(#pictures-on-the-codex-route)"]);
+    assertClaims(heading, ["pictures from earlier Claude turns", "(providers/codex.md#pictures-on-the-codex-route)"]);
   }
 });
 
@@ -175,7 +214,7 @@ it("keeps agy setup and undo instructions without a hand-written block", () => {
     "`subswitch login agy --accept-terms`",
     "remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.",
   ]);
-  assert.equal(hasHandwrittenAgyBlock(readme), false);
+  assert.equal(hasHandwrittenAgyBlock(userDocs), false);
   for (const sample of [
     '```json\n{ "providers": { "agy": { "enabled": true } } }\n```',
     "providers:\n  agy:\n    enabled: true",
@@ -219,7 +258,7 @@ it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
   assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
 });
 
-it("TP-148 and TP-180 keep the README in sync with the login notice", async t => {
+it("TP-148 and TP-180 keep the Devin page in sync with the login notice", async t => {
   const { home, configFile } = await cliChildFolders();
   t.after(() => rm(home, { recursive: true, force: true }));
   const lines: string[] = [];
@@ -285,7 +324,7 @@ it("states the results and limits of the Devin live runs", () => {
   for (const claim of claims) assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
 });
 
-for (const [doc, text] of [["README", section(devinControls)], ["SECURITY", policy]] as const) {
+for (const [doc, text] of [["the Devin page", section(devinControls)], ["SECURITY", policy]] as const) {
   it(`states when a Devin chat stops or continues in ${doc}`, () => {
     for (const claim of ["If a tool of Devin itself starts, runs or gives output, the relay stops the turn. It does the same for a call to a different MCP server.",
       "If a call is refused, or failed before it started, only that call is lost and the chat continues. This applies to each tool name.",
@@ -319,7 +358,7 @@ it("TP-99, TP-100 and TP-152 state the accepted flags and residual local effects
 
 it("states the next-request sign-in rule", () => {
   assertClaims(fallbackHeading, ["The next request can use the new sign-in without a relay restart."]);
-  assert.doesNotMatch(section(fallbackHeading), /\b(?:5|60)[ -]?(?:s|seconds?)\b/i, "README: old sign-in delay");
+  assert.doesNotMatch(section(fallbackHeading), /\b(?:5|60)[ -]?(?:s|seconds?)\b/i, "docs/redirects.md: old sign-in delay");
 });
 
 it("lists each provider sign-in command", () => {
@@ -437,11 +476,11 @@ const ruleClaudeNames = (json: string): readonly string[] => {
 };
 
 it("uses the newest catalog model of a family in each example rule", () => {
-  const blocks = [...readme.matchAll(/^( *)```json\n([\s\S]*?)^\1```/gm)].map(match => match[2] ?? "")
+  const blocks = [...userDocs.matchAll(/^( *)```json\n([\s\S]*?)^\1```/gm)].map(match => match[2] ?? "")
     .filter(block => /"(?:modelRedirects|authFallbacks)"/.test(block));
   const example = readFileSync(new URL("../../subswitch.config.example.json", import.meta.url), "utf8");
   const names = [...blocks, example].map(ruleClaudeNames);
-  assert.ok(blocks.length >= 5, `README: found ${blocks.length} rule examples`);
+  assert.ok(blocks.length >= 5, `User docs: found ${blocks.length} rule examples`);
   const resolve = claudeResolver({});
   for (const name of names.flat()) {
     const id = resolve(name);
