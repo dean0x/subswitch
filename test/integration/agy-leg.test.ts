@@ -585,7 +585,7 @@ it("uses the fixed agy error before headers and never copies the untrusted error
   const reply = await fixture.post(agyRequest("hello", false));
   assert.equal(reply.status, 502);
   assert.equal(reply.headers.get("x-should-retry"), "false");
-  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "agy ended the turn with an error." } });
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "agy ended the turn with an error. If you are not signed in, sign in to agy, then try again." } });
 });
 
 for (const signInErrorAt of ["initialize", "session/new", "session/prompt"] as const) {

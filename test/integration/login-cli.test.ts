@@ -97,7 +97,7 @@ it("prints the notice but requires explicit consent with pipes", async (t) => {
 
   const control = await runCliChild(folders, ["login", "agy", "--accept-terms"], options);
   assert.equal(control.code, 1);
-  assert.match(control.stdout, /Install the Antigravity CLI first/);
+  assert.match(control.stdout, /could not find agy on its PATH\. Install the Antigravity CLI\./);
   assert.deepEqual(await readExecLog(folders), ["preload", "preload", `fs.lstatSync ${folders.configHome}`, `fs.openSync ${config}`]);
   assert.equal(await readFile(config, "utf8"), "{}");
 });

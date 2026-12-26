@@ -33,8 +33,10 @@ it("gives a fixed sign-in hint and no CLI detail in a turn failure", () => {
   assert.partialDeepStrictEqual(AGY_ERRORS, {
     agy_not_signed_in: { status: 401, type: "authentication_error",
       text: "agy is not signed in. Sign in to agy, then try again." },
-    agy_error: { status: 502, type: "api_error", text: "agy ended the turn with an error." },
-    binary_missing: { status: 503, type: "api_error", text: "Subswitch could not find agy. Install the Antigravity CLI first." },
+    agy_error: { status: 502, type: "api_error", headers: { "x-should-retry": "false" },
+      text: "agy ended the turn with an error. If you are not signed in, sign in to agy, then try again." },
+    binary_missing: { status: 503, type: "api_error", headers: { "x-should-retry": "false" },
+      text: "Subswitch could not find agy on its PATH. Install the Antigravity CLI. If it is installed, restart the relay from a new terminal." },
     start_failed: { status: 503, type: "api_error",
       text: "Subswitch could not start agy. Subswitch can try again after 30 seconds." },
   });

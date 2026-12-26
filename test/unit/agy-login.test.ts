@@ -84,7 +84,7 @@ it("starts no check without a terminal and does not read the config", async (t) 
 it("refuses a missing agy without an opt-in", async (t) => {
   const f = await fixture(t);
   assert.equal(await f.run(true, { checkAgyVersion: async () => err("binary_missing") }), 1);
-  assert.match(f.lines[1] ?? "", /Install the Antigravity CLI first/);
+  assert.match(f.lines[1] ?? "", /could not find agy on its PATH\. Install the Antigravity CLI\./);
   assert.equal(await readFile(f.configFile, "utf8"), "{}");
 });
 
