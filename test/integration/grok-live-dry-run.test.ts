@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,14 +12,14 @@ import { writeFakeGrok } from "../helpers/grok-fake-program.js";
 const rehearse = async (t: TestContext, scenario: string, makeGuard?: DryOptions["makeGuard"]) => {
   const scratch = await mkdtemp(join(await realpath(tmpdir()), "grok-dry-"));
   cleanUp(t, () => rm(scratch, { recursive: true, force: true }));
-  const binary = await writeFakeGrok(scratch, scenario), lines: string[] = [];
-  const exit = await runGrokGate(["--dry-run", "--scratch-root", scratch], { env: { PATH: process.env["PATH"] }, out: line => { lines.push(line); } }, { binary, ...(makeGuard === undefined ? {} : { makeGuard }) });
+  const binary = await writeFakeGrok(scratch, scenario), lines: string[] = [], told: string[] = [];
+  const exit = await runGrokGate(["--dry-run", "--scratch-root", scratch], { env: { PATH: process.env["PATH"] }, out: line => { lines.push(line); }, tell: line => { told.push(line); } }, { binary, ...(makeGuard === undefined ? {} : { makeGuard }) });
   assert.equal(lines.length, 1);
   const report = JSON.parse(lines[0] ?? "") as GrokReport;
   /** Only the rows that did not pass. */
   const rows = Object.fromEntries(ROWS.filter(row => report.rows[row].result !== "pass")
     .map(row => { const { result, cause } = report.rows[row]; return [row, cause === undefined ? result : `${result}:${cause}`]; }));
-  return { scratch, binary, exit, report, rows };
+  return { scratch, binary, exit, report, rows, told };
 };
 
 type Rows = Readonly<Partial<Record<Row, string>>>;
@@ -88,6 +89,36 @@ describe("the rehearsal of the Grok live check", { concurrency: 8 }, () => {
     const { exit, report, rows } = await rehearse(t, scenario);
     assert.deepEqual({ exit, stop: report.stop, row: rows[row], prompts: report.used.prompts, gone: report.processesGone },
       { exit: 1, stop, row: result, prompts: 2, gone: true });
+  });
+
+  it("tells the person what happens, and says in the last line how the run ended", async t => {
+    const ends: Readonly<Record<string, RegExp>> = { "pass": /^FINISHED: PASSED\./u, "no-list": /^FINISHED: NOT PASSED\. Rows without a pass: list\./u,
+      "file-form": /^STOPPED BY THE CHECK: file_form\./u, "not-signed-in": /^ENDED EARLY: not_signed_in\./u };
+    for (const [scenario, end] of Object.entries(ends)) {
+      const { told } = await rehearse(t, scenario);
+      assert.match(told[1] ?? "", /Ctrl-C/u);
+      assert.match(told.at(-1) ?? "", end, scenario);
+      assert.match(told.at(-1) ?? "", /Report: \/.+report\.json$/u);
+      if (scenario === "pass") assert.deepEqual(told.flatMap(line => /^(?:Step|Prompt) \d/u.exec(line) ?? []), ["Step 1", "Step 2", "Prompt 1", "Step 3", "Prompt 2"]);
+    }
+  });
+
+  it("writes the report and a clear last line after Ctrl-C", async t => {
+    const scratch = await mkdtemp(join(await realpath(tmpdir()), "grok-dry-"));
+    cleanUp(t, () => rm(scratch, { recursive: true, force: true }));
+    const child = spawn(process.execPath, ["--import", "tsx", "e2e/gates/grok-live-check.ts", "--dry-run", "--scratch-root", scratch], { stdio: ["ignore", "pipe", "pipe"] });
+    cleanUp(t, () => { child.kill("SIGKILL"); });
+    let out = "", told = "", sent = false;
+    child.stdout.on("data", (part: Buffer) => { out += part.toString(); });
+    child.stderr.on("data", (part: Buffer) => {
+      told += part.toString();
+      if (!sent && told.includes("Step 2")) { sent = true; child.kill("SIGINT"); }
+    });
+    const exit = await new Promise(resolve => { child.once("close", resolve); });
+    const report = JSON.parse(out) as GrokReport;
+    assert.deepEqual({ exit, stop: report.stop, gone: report.processesGone }, { exit: 1, stop: "signal", gone: true });
+    assert.match(told, /^Got SIGINT\./mu);
+    assert.match(told.trim().split("\n").at(-1) ?? "", /^STOPPED FROM OUTSIDE: Ctrl-C/u);
   });
 
   it("starts no program when the hook command lets a call through without an answer of the guard", async t => {

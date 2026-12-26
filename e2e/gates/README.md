@@ -434,6 +434,8 @@ Set `SCRATCH_ROOT` to the absolute path of a private folder that you own. It mus
 The live mode refuses CI. It uses the `grok` sign-in and quota of the account.
 It needs the file `grok-live.go` in the scratch folder, with mode `0600` and only the go line in it.
 The file is valid for 24 hours. The check uses it up before the first start of `grok`, so one file permits one run.
+While the check runs, it writes plain status lines to stderr. The last line says how the run ended.
+Ctrl-C or a closed window ends the run and uses up the go file.
 The plan is 2 starts and 2 prompts. The hard caps are 3 ACP starts, 4 prompts, 50 counted model calls and 15 minutes.
 The count is an estimate from the reports of `grok` and the calls at the guard. It does not include retries inside `grok`.
 

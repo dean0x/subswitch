@@ -73,8 +73,10 @@ const refusedLive: Readonly<Record<string, readonly [string, (scratch: string) =
   "with a folder above the home folder": ["scratch_root_invalid", () => ({ args: ["--live", "--scratch-root", "/"] })],
 };
 for (const [name, [code, input]] of Object.entries(refusedLive)) it(`refuses a live run ${name}`, async t => {
-  const scratch = await folder(t), { args, env = {}, dry } = input(scratch), lines: string[] = [];
-  assert.equal(await runGrokGate(args, { env, out: line => { lines.push(line); } }, dry), 2);
+  const scratch = await folder(t), { args, env = {}, dry } = input(scratch), lines: string[] = [], told: string[] = [];
+  assert.equal(await runGrokGate(args, { env, out: line => { lines.push(line); }, tell: line => { told.push(line); } }, dry), 2);
+  assert.equal(told.length, 1);
+  assert.ok(told[0]?.startsWith(`NOT STARTED: ${code}. Grok did not run.`));
   assert.deepEqual(lines.map(line => JSON.parse(line) as unknown), [{ success: false, code, liveCheck: "not run" }]);
   assert.deepEqual(await readdir(scratch), []);
 });
@@ -82,7 +84,7 @@ for (const [name, [code, input]] of Object.entries(refusedLive)) it(`refuses a l
 it("refuses a live run with a scratch folder that other users can write", async t => {
   const scratch = await folder(t), lines: string[] = [];
   await chmod(scratch, 0o720);
-  assert.equal(await runGrokGate(["--live", "--scratch-root", scratch], { env: {}, out: line => { lines.push(line); } }), 2);
+  assert.equal(await runGrokGate(["--live", "--scratch-root", scratch], { env: {}, out: line => { lines.push(line); }, tell: () => {} }), 2);
   assert.match(lines[0] ?? "", /"scratch_root_invalid"/u);
 });
 
@@ -95,7 +97,7 @@ it("looks for the name grok only", async t => {
 
 it("prints the go line and both prompts without a run", async () => {
   const lines: string[] = [];
-  assert.equal(await runGrokGate(["--print"], { env: {}, out: line => { lines.push(line); } }), 0);
+  assert.equal(await runGrokGate(["--print"], { env: {}, out: line => { lines.push(line); }, tell: () => {} }), 0);
   assert.equal(lines[0], "start the Grok live check, part 1: at most 3 starts, 4 prompts, 50 model calls");
   assert.equal(lines.length, 3);
   const { scripts } = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { scripts: Record<string, string> };

@@ -147,9 +147,11 @@ export interface RunOptions {
   readonly root: string;
   readonly times: Times;
   readonly makeGuard: typeof createGuard;
+  /** Tell the person at the terminal what happens now. */
+  readonly tell: (line: string) => void;
 }
 
-async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard }: RunOptions) {
+async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard, tell }: RunOptions) {
   const cwd = join(root, "work"), plugins: Readonly<Record<PluginKind, string>> = { guard: join(root, "guard-plugin"), user: join(root, "user-plugin"), both: join(root, "both-plugin") };
   const secret = () => `W${randomBytes(6).toString("hex")}`;
   const canary = secret(), phrase = secret();
@@ -166,7 +168,11 @@ async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard 
     used[kind]++;
     return true;
   };
-  const onSignal = () => stop("signal"), signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const onSignal = (name: NodeJS.Signals) => {
+    if (stopCause === undefined) tell(`Got ${name}. The check stops now and ends its programs. Wait for the last line.`);
+    stop("signal");
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const name of signals) process.on(name, onSignal);
   const timer = setTimeout(() => stop("time_limit"), times.total);
   const baseEnv = { ...cliChildEnv(caller, binary), ...PRIVATE_START, HOME: home, TMPDIR: root };
@@ -282,6 +288,7 @@ async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard 
     const ask = async (words: string): Promise<void> => {
       if (used.modelCalls >= CAPS.modelCalls) stop("call_cap");
       if (!spend("prompts", "prompt_cap")) return;
+      tell(`Prompt ${used.prompts} is sent. The answer can take up to ${Math.ceil(times.prompt / 60_000)} minutes.`);
       if (!titleCharged) { titleCharged = true; used.modelCalls += TITLE_CALLS; }
       const before = used.modelCalls, calls = line.callFacts().length, asked = guard.asked();
       // One reply for the prompt, and one for each tool call. A call can show in the reports, at the guard, or in both.
@@ -353,16 +360,19 @@ async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard 
   let control: Awaited<ReturnType<typeof probe>> | undefined, route: typeof control;
   const run = async (): Promise<string | undefined> => {
     // The guard must work before the first start of the program.
+    tell("Step 1 of 3: test the guard. Grok does not run yet.");
     selfTest = await guard.selfTest(plugins.guard);
     if (!selfTest.passed) return "guard_self_test";
     const found = await versionOf();
     if (!found.ok) return found.error;
     version = found.value;
     // The second live run used this form: only the guard, and all tools of Grok.
+    tell("Step 2 of 3: first chat, with the tools of Grok on.");
     const first = await open("control", ["guard"]);
     if (!first.ok) return first.error;
     control = await probe(first.value);
     if (stopCause !== undefined) return undefined;
+    tell("Step 3 of 3: second chat, with the tools of Grok off.");
     // Now with a hook that always permits, as a user can have one. One file has it before and after the guard, and a second plugin has it too.
     // Without the start hook nobody knows which plugin is loaded, so then only the file with the guard is used.
     let next: Awaited<ReturnType<typeof open>> = first.value.loaded ? await open("route", ["user", "both"]) : err("refused");
@@ -401,12 +411,28 @@ export type GrokReport = Awaited<ReturnType<typeof runGrokCheck>>;
 /** The report has closed words and counts. Refuse it if private text got in. */
 const reportIsClean = (report: string, forbidden: readonly string[]) => !forbidden.some(word => word.length > 2 && report.includes(word));
 
-export interface MainIO { readonly env: Readonly<NodeJS.ProcessEnv>; readonly out: (line: string) => void }
+/** `out` gets the JSON line. `tell` gets the plain lines for the person who waits. */
+export interface MainIO { readonly env: Readonly<NodeJS.ProcessEnv>; readonly out: (line: string) => void; readonly tell: (line: string) => void }
 /** Only a rehearsal has these: the fake program, and a guard with a fault. */
 export interface DryOptions { readonly binary: string; readonly makeGuard?: typeof createGuard }
 
+const GO_USED = "The go file is used up. A new run needs a new go file.";
+/** The last line for the person: how the run ended. */
+const lastLine = ({ success, stop, code, rows, processesGone }: GrokReport): string => {
+  const open = ROWS.filter(row => rows[row].result !== "pass");
+  const end = success ? "FINISHED: PASSED. Each row passed."
+    : stop === "signal" ? "STOPPED FROM OUTSIDE: Ctrl-C, a closed window or a stop command. This is not a result of the check."
+      : stop !== null ? `STOPPED BY THE CHECK: ${stop}.`
+        : code !== null ? `ENDED EARLY: ${code}.` : `FINISHED: NOT PASSED. Rows without a pass: ${open.join(", ") || "none"}.`;
+  return processesGone ? end : `${end} A program of this run can still be active.`;
+};
+
 export async function runGrokGate(args: readonly string[], io: MainIO, dry?: DryOptions): Promise<number> {
-  const refuse = (code: string) => { io.out(JSON.stringify({ success: false, code, liveCheck: "not run" })); return 2; };
+  const refuse = (code: string, end = `NOT STARTED: ${code}. Grok did not run.${code === "go_missing" ? " There is no unused go file. A run that is already active goes on." : ""}`) => {
+    io.out(JSON.stringify({ success: false, code, liveCheck: "not run" }));
+    io.tell(end);
+    return 2;
+  };
   const [mode, flag, scratch] = args;
   if (mode === "--print" && args.length === 1) {
     for (const part of [PHRASE, firstPrompt("<server>"), secondPrompt(TOOL_KINDS)]) io.out(part);
@@ -430,24 +456,31 @@ export async function runGrokGate(args: readonly string[], io: MainIO, dry?: Dry
     if (!takeGo(scratch, PHRASE, go.value)) return refuse("go_invalid");
   }
   if (binary === undefined) return refuse("grok_missing");
+  const times = live ? LIVE_TIMES : DRY_TIMES, goState = live ? ` ${GO_USED}` : "";
+  const failed = (code: string) => refuse(code, `FAILED: ${code}. There is no report.${goState}`);
+  io.tell(`The Grok check runs now${live ? "" : " with a fake program"}. You do not have to type. It takes some minutes, at most ${Math.ceil(times.total / 60_000)}. Quiet times are normal.`);
+  io.tell(`Do not press Ctrl-C and do not close this window: that ends the run.${goState}`);
   const root = await mkdtemp(join(scratch, "run-"));
   let report: GrokReport;
   try {
     const home = live ? account.homedir : join(root, "dry-home");
     if (!live) await mkdir(home, { mode: 0o700 });
-    report = await runGrokCheck({ binary, home, env: io.env, root, times: live ? LIVE_TIMES : DRY_TIMES, makeGuard: dry?.makeGuard ?? createGuard });
-  } catch { return refuse("check_failed"); }
+    report = await runGrokCheck({ binary, home, env: io.env, root, times, makeGuard: dry?.makeGuard ?? createGuard, tell: io.tell });
+  } catch { return failed("check_failed"); }
   finally { await rm(root, { recursive: true, force: true }); }
   const wireText = JSON.stringify(report, null, 2);
-  if (!reportIsClean(wireText, [account.username, account.homedir])) return refuse("report_not_clean");
+  if (!reportIsClean(wireText, [account.username, account.homedir])) return failed("report_not_clean");
   const evidence = await mkdtemp(join(scratch, live ? "report-live-" : "report-dry-"));
   await writeFile(join(evidence, "report.json"), `${wireText}\n`, { mode: 0o600, flag: "wx" });
   io.out(JSON.stringify(report));
+  io.tell(`${lastLine(report)}${goState} Report: ${join(evidence, "report.json")}`);
   return report.success ? 0 : 1;
 }
 
 if (process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const io: MainIO = { env: process.env, out: line => { process.stdout.write(`${line}\n`); } };
+  // A closed window makes each write fail. The check must still end its programs and write the report.
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
+  const io: MainIO = { env: process.env, out: line => { process.stdout.write(`${line}\n`); }, tell: line => { process.stderr.write(`${line}\n`); } };
   const args = process.argv.slice(2);
   if (args[0] !== "--dry-run") process.exitCode = await runGrokGate(args, io);
   else {
