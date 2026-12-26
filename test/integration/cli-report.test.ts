@@ -12,7 +12,7 @@ const cases = [
     "  gemini    0 models  (removed)",
     "  cursor    4 models  (auto)",
     "  zai       3 models  (not turned on)",
-    "  agy       0 models  (not turned on)",
+    "  agy       12 models  (auto)",
     "  devin     7 models  (auto)",
   ]],
   ["off", { providers: {
@@ -44,15 +44,15 @@ for (const [mode, config, expected] of cases) {
     t.after(relay.cleanup);
     await relay.waitFor("run `subswitch doctor`");
     const rows = relay.stderr.split("\n");
-    const enabled = mode === "configured";
+    const enabled = mode === "configured", on = mode !== "off";
     const health = await fetch(`http://127.0.0.1:${relay.port}/__subswitch/health`);
     assert.equal(health.status, 200);
     const body = await health.json() as { providers: { id: string }[] };
     assert.deepEqual(body.providers.find(({ id }) => id === "agy"), {
-      id: "agy", configured: enabled, modelCount: enabled ? 12 : 0, state: enabled ? "on" : "off",
+      id: "agy", configured: enabled, modelCount: on ? 12 : 0, state: on ? "on" : "off",
     });
     assert.deepEqual(body.providers.find(({ id }) => id === "devin"), {
-      id: "devin", configured: enabled, modelCount: mode === "off" ? 0 : 7, state: mode === "off" ? "off" : "on",
+      id: "devin", configured: enabled, modelCount: on ? 7 : 0, state: on ? "on" : "off",
     });
     assert.equal((await classifyRelay(relay.port, { home: relay.folders.home })).kind, "verified");
     assert.equal(rows.some(row => /^  zai terms:/.test(row)), false);
@@ -64,7 +64,7 @@ for (const [mode, config, expected] of cases) {
     const folders = await cliChildFolders();
     t.after(() => rm(folders.home, { recursive: true, force: true }));
     await writeFile(folders.configFile, JSON.stringify(config));
-    const enabled = mode === "configured";
+    const enabled = mode !== "off";
     const options = { offlineDarwin: true, env: { NO_COLOR: "1", PATH: "" } };
     const text = await runCliChild(folders, ["models"], options);
     assert.equal(text.code, 0, text.stderr);

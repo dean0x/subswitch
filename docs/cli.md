@@ -84,7 +84,7 @@ Commands:
             --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
   init      Interactive setup for Claude Code
   login zai [--accept-terms]
-  login agy [--accept-terms]
+  login agy
   login devin
             Turn on a provider and set up its sign-in
   models    Show model aliases and checked local Ollama models
@@ -213,7 +213,7 @@ With `enabled: false`, the row reports `not_checked`. It checks only the environ
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi, Cursor and Devin can serve direct requests in auto mode even when this field is `false`. |
+| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi, Cursor, `agy` and Devin can serve direct requests in auto mode even when this field is `false`. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -255,6 +255,8 @@ The `agy` row has `state: "not_checked"`. It does not check the sign-in.
 The Devin row reports `not_checked` when off. When on, it checks for a regular sign-in file without opening it.
 Its `expiresAt` is `null` and its `renewable` is `false`.
 For Devin with a `providers.devin` block, the text doctor checks the CLI version and calls `devin auth status`.
+With no block, it looks only at the installation.
+For `agy` with a `providers.agy` block, the text doctor checks the version and the local start requirements.
 With no block, it looks only at the installation.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 

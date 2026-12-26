@@ -10,7 +10,6 @@ import { DEVIN_SYSTEM_FILE, inspectDevin, inspectDevinLayout } from "./devin-sig
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
-import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
 import {
@@ -85,6 +84,7 @@ export type DoctorAuthInspection =
   | { readonly kind: "not-opted-in" }
   | { readonly kind: "acp-cli"; readonly check: AgyInspection }
   | { readonly kind: "agy-off" }
+  | { readonly kind: "agy-auto"; readonly layout: AgyLayout }
   | { readonly kind: "devin-off" }
   | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
   | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>> }
@@ -254,11 +254,12 @@ const checkAgyStart = async (deps: AgyDoctorDeps): Promise<AgyInspection> => {
 };
 
 const inspectAgy = async (slice: ProviderConfigs["agy"], io: DoctorIO): Promise<DoctorAuthInspection> => {
-  if (!providerState("agy", slice).requestable) return { kind: "agy-off" };
-  if (io.agy === undefined) {
-    const missing = err("binary_missing" as const);
-    return { kind: "acp-cli", check: { layout: missing, selfCheck: missing } };
-  }
+  const { kind, requestable } = providerState("agy", slice);
+  if (!requestable) return { kind: "agy-off" };
+  const missing = err("binary_missing" as const);
+  // Auto mode is not a choice of the user. Look at the install only.
+  if (kind === "auto") return { kind: "agy-auto", layout: io.agy?.runner.checkLayout() ?? missing };
+  if (io.agy === undefined) return { kind: "acp-cli", check: { layout: missing, selfCheck: missing } };
   return { kind: "acp-cli", check: await checkAgyStart(io.agy) };
 };
 
@@ -679,9 +680,14 @@ export const runDoctor = async (
         return { lines, failed: false, credentialUsable: false };
       }
       case "agy-off": return {
-        lines: [row("agy auth:", pc.dim("not turned on") + ` (run \`${AGY_LOGIN_COMMAND}\`)`)],
+        lines: [row("agy auth:", pc.dim("not turned on") + " (set `providers.agy.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
+      case "agy-auto": {
+        const { layout } = inspection;
+        const found = layout.ok ? "program found; sign-in not checked" : AGY_ERRORS[layout.error].text;
+        return { lines: [row("agy auth:", `${pc.dim("auto (no block)")}; ${found}`)], failed: false, credentialUsable: false };
+      }
       case "acp-cli": {
         const { layout, version, selfCheck } = inspection.check;
         let status = passStr("OK (local checks only)");
@@ -698,7 +704,7 @@ export const runDoctor = async (
             row("agy version:", version ?? "unavailable"),
             row("agy sign-in:", "not checked"),
             row("agy start self-check:", status),
-            row("agy tool prevention:", "live check not done"),
+            row("agy tool prevention:", "not proven for every tool class"),
             ...AGY_CONTROL_MATRIX.map(({ id, toolClass, status }) => row("", `${id}. ${toolClass}: ${status}`)),
           ],
           failed: !selfCheck.ok, credentialUsable: false,

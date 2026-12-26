@@ -65,7 +65,7 @@ it("shows no available Gemini models and lists only the supplied ignored keys", 
     "  gemini    0 models  (removed); ignored keys: providers.gemini.streamIdleTimeoutMs, providers.gemini.enabled");
 });
 
-it("reports agy opt-in and counts only the compiled tier model IDs", () => {
+it("reports the agy route state and counts only the compiled tier model IDs", () => {
   const tierCount = GEMINI_TIERS.reduce((count, { efforts }) => count + 1 + Object.keys(efforts).length, 0);
   for (const enabled of [false, true]) {
     const loaded = loadConfig({ configPath: "fixture.json", env: {}, globalConfigPath: false,

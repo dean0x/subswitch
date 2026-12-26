@@ -126,7 +126,7 @@ It does not replace the missing source with defaults.
 | `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
 | `providers.kimi` | Provider settings for Kimi |
 | `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](providers/grok.md#cursor-configuration) |
-| `providers.agy` opt-in state | Removal or `enabled: false` turns off the `agy` route. |
+| `providers.agy.enabled` | Route state. Only `enabled: false` turns off the `agy` route. |
 | `providers.ollama` except `address` | On or off and time limits for the local route |
 | `providers.devin.enabled` and `aliases` | Route state and aliases. Only `enabled: false` turns off the `devin` route. |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |

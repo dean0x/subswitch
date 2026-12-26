@@ -924,7 +924,7 @@ export const PROVIDER_ADMISSION = {
   gemini: "removed",
   cursor: "auto",
   zai: "opt-in",
-  agy: "opt-in",
+  agy: "auto",
   ollama: "opt-in",
   devin: "auto",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;

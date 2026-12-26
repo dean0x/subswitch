@@ -8,7 +8,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinCommandDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { liveAgyDoctorDeps, liveDevinCommandDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -919,7 +919,6 @@ const main = async (): Promise<void> => {
         prompts: () => makeClackPrompts({ cancelOnEof: true }), fs: makeRealFsDeps({ privateTarget: true }), write: out,
         validateConfig: config => vetConfig(config, noopLogger).ok,
         serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
-        checkAgyVersion: binaryPath => checkAgyLoginVersion(binaryPath, home, process.env),
       });
       return;
     }

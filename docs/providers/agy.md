@@ -3,18 +3,30 @@
 ## agy (per-turn route)
 
 The `agy:` route uses your own unmodified Antigravity CLI from Claude Code.
-The route is off by default. The live check with a real `agy` sign-in has not passed yet. Treat the route as experimental until that check passes.
+**This route is experimental.** The route is on by default.
+Read [agy terms and data](#agy-terms-and-data) before you use it.
 
-1. Sign in to `agy` with the Antigravity CLI.
-2. Run `subswitch login agy` and accept the terms notice.
+1. Install the native Antigravity CLI with the installer of Antigravity. Use `agy` 1.6.1 or later.
+2. Sign in to `agy` with the Antigravity CLI.
 
-For scripts without a terminal, use `subswitch login agy --accept-terms`. The notice still appears.
-Login checks the installed executable and version, then updates the Subswitch config. It does not check your `agy` sign-in.
-Use a supported native install of `agy` 1.6.1 or later. Subswitch does not start unverified layouts.
+You need no `providers.agy` block and no Subswitch command.
+`subswitch login agy` has no step to do. It prints one line and does not check your `agy` sign-in.
+Subswitch does not start unverified layouts.
+For now, the route needs the installer of Antigravity, because it does not accept the start script of the Homebrew cask `antigravity-cli`.
 With no `providers.agy.binaryPath`, Subswitch looks for `agy` on the `PATH` of the relay.
 Then it looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 The login service does not use the `PATH` of your shell.
 If Subswitch cannot find `agy`, set `providers.agy.binaryPath` to its absolute path and restart the relay.
+
+A local program, or an agent file or settings file in a cloned repository, can start `agy` with your sign-in.
+The request text then goes to Google.
+With no `providers.agy` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
+With no block, `doctor` looks only at the `agy` installation. It starts no `agy` process, and the `agy auth:` row does not change the exit code.
+To check the version and the local start requirements with `doctor`, set `providers.agy.enabled` to `true`.
+To pin the program that runs, set `providers.agy.binaryPath` to its absolute path.
+A project config file cannot set `providers.agy`.
+
 Run `subswitch doctor` with the same Node install as the relay.
 If it reports `hook_path_unsafe`, check the paths to Node, Subswitch and the private state folder.
 Spaces in these paths can prevent startup.
@@ -25,7 +37,7 @@ Homebrew must have its standard location and folder permissions.
 Another admin user of the same Mac can replace these programs. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 If `agy` reports the ACP sign-in error during a turn, the route returns `agy_not_signed_in`.
 If `agy` reports the failure in another form, the route can return `agy_error` instead.
-To turn the route off, remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.
+To turn the route off, set `providers.agy.enabled` to `false`. If you only remove `providers.agy`, the route stays on.
 
 ### agy terms and data
 
@@ -140,7 +152,7 @@ Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the b
 
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
-| `providers.agy` | absent | none | `subswitch login agy` sets this in the user or explicit config. Without it, the route is off. |
+| `providers.agy` | absent | none | Optional settings in the user or explicit config. Without it, the route is on. |
 | `providers.agy.enabled` | unset | none | `false` turns the route off. |
 | `providers.agy.binaryPath` | `agy` on `PATH` or in an install folder | none | An absolute path to the native executable. Subswitch then checks only this path. An unverified install gets a fixed reply. |
 | `providers.agy.startTimeoutMs` | `30000` | `120000` | Stop the start if it exceeds the time limit. |

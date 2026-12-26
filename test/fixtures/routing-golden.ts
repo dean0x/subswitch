@@ -141,7 +141,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 
   doctorOff: `1
   cursor auth:        not turned on (add a "providers.cursor" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)
-  agy auth:           not turned on (run \`subswitch login agy\`)`,
+  agy auth:           not turned on (set \`providers.agy.enabled\` to \`true\`)`,
 
   doctorJsonOff: `{"id":"cursor","enabled":false,"state":"unknown","expiresAt":null,"renewable":false}
 {"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false,"program":null}`,
@@ -156,7 +156,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   agy version:        <version>
   agy sign-in:        not checked
   agy start self-check: OK (local checks only)
-  agy tool prevention: live check not done
+  agy tool prevention: not proven for every tool class
                       A. Built-ins with a permission request: unknown
                       B. Built-ins without a permission request: unknown
                       C. Built-ins approved by user rules: unknown
@@ -195,7 +195,7 @@ keep-alive: timeout=300
 transfer-encoding: chunked
 x-subswitch-synthesized: 1
 
-{"type":"error","error":{"type":"invalid_request_error","message":"agy is not turned on. Run \`subswitch login agy\`."}}`,
+{"type":"error","error":{"type":"invalid_request_error","message":"agy is not turned on. Set \`providers.agy.enabled\` to \`true\`."}}`,
 
   agyBadId: `400 Bad Request
 connection: keep-alive

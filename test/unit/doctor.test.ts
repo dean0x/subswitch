@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
+import { AGY_ERRORS } from "../../src/agy-errors.js";
 import type { AgyRunner } from "../../src/agy-runner.js";
 import { prepareAgyWorkspaces, type AgyWorkspaceFault } from "../../src/agy-workspace.js";
 import { listenServer } from "../../src/server.js";
@@ -267,7 +268,7 @@ it("reports the agy start checks without checking sign-in or claiming live proof
   assert.match(report, /^  agy sign-in:\s+not checked$/m);
   assert.doesNotMatch(report, /agy terms|agy data flow|antigravity\.google\/terms|prompts go to Google/);
   assert.match(report, /^  agy start self-check:\s+OK \(local checks only\)$/m);
-  assert.match(report, /^  agy tool prevention:\s+live check not done$/m);
+  assert.match(report, /^  agy tool prevention:\s+not proven for every tool class$/m);
   assert.deepEqual(lines.filter(line => /^\s*[A-G]\. /.test(line)).map(line => line.trim()), [
     "A. Built-ins with a permission request: unknown",
     "B. Built-ins without a permission request: unknown",
@@ -319,8 +320,8 @@ it("reports the missing agy hook and does not check the version", async (t) => {
   assert.deepEqual(calls, ["layout"]);
 });
 
-for (const [providers, enabled] of [[{}, false], [{ agy: { enabled: false } }, false], [{ agy: {} }, true]] as const) {
-  it(`reports an agy pin against the declared route: ${JSON.stringify(providers)}`, async () => {
+for (const [providers, state] of [[{}, "auto"], [{ agy: { enabled: false } }, "off"], [{ agy: {} }, "configured"]] as const) {
+  it(`reports an agy pin against the ${state} route`, async () => {
     const lines: string[] = [];
     const { deps, calls } = agyDoctor();
     const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers }) });
@@ -331,11 +332,30 @@ for (const [providers, enabled] of [[{}, false], [{ agy: { enabled: false } }, f
     }, configuredProviders);
     assert.equal(exit, 0);
     const output = lines.join("\n");
-    assert.equal(output.includes('model "agy:neon" resolves to "gemini-4-neon" but its provider is not configured'), !enabled);
-    if (!enabled) {
-      assert.match(output, /^  agy auth:\s+not turned on \(run `subswitch login agy`\)$/m);
+    assert.equal(output.includes('model "agy:neon" resolves to "gemini-4-neon" but its provider is not configured'), state === "off");
+    assert.equal(output.includes('model "agy:neon" uses your agy sign-in in auto mode'), state === "auto");
+    if (state === "off") {
+      assert.match(output, /^  agy auth:\s+not turned on \(set `providers\.agy\.enabled` to `true`\)$/m);
       assert.deepEqual(calls, []);
     }
+  });
+}
+
+for (const [layout, found] of [
+  [undefined, "program found; sign-in not checked"],
+  ["binary_missing", AGY_ERRORS.binary_missing.text],
+  ["launcher_unverified", AGY_ERRORS.launcher_unverified.text],
+] as const) {
+  it(`in auto, reads only the agy install and keeps exit 0: ${layout ?? "found"}`, async () => {
+    const lines: string[] = [];
+    const { deps, calls } = agyDoctor(layout === undefined ? {} : { layout });
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => "{}" });
+    assert.ok(loaded.ok);
+    const { config, configuredProviders } = loaded.value;
+    const agy = { ...deps, prepareWorkspaces: async () => assert.fail("Auto mode must not make a workspace") };
+    assert.equal(await runDoctor(config, "fixture", true, { ...allPassIO(lines), agy }, configuredProviders), 0);
+    assert.deepEqual(calls, ["layout"]);
+    assert.deepEqual(lines.filter(line => line.startsWith("  agy")), [`  agy auth:           auto (no block); ${found}`]);
   });
 }
 
@@ -869,7 +889,7 @@ describe("runDoctor — model redirects", () => {
     } });
     assert.equal(code, 0);
     assert.match(output, /^  redirect:\s+claude-opus-5-5 → anthropic; fallbacks: codex:gpt-6\.2-sol, together:fixture\/fallback \(metered\)$/m);
-    assert.doesNotMatch(output, /restart the relay/);
+    assert.doesNotMatch(output, /restart the relay to apply the file rules/);
   });
 
   it("gives a restart hint when the live fallback count differs", async () => {
@@ -877,7 +897,7 @@ describe("runDoctor — model redirects", () => {
       { kind: "primary", source, enabled: true, fallbacks: 1, state: "ready" },
     ]);
     assert.match(output, /^  live redirect:\s+claude-opus-5-5 \(1 fallback\)$/m);
-    assert.match(output, /restart the relay/);
+    assert.match(output, /restart the relay to apply the file rules/);
   });
 
   it("shows file and live trigger lists and gives a restart hint when only the list differs", async () => {
@@ -931,13 +951,13 @@ describe("runDoctor — model redirects", () => {
     const { code, output } = await redirectDoctor({ [source]: { target } }, [{ kind: "dead", source, target }]);
     assert.equal(code, 0);
     assert.match(output, /^  redirect:\s+claude-opus-5-5 → gemini:carbon \(dead: route removed; turns stay on Claude\)$/m);
-    assert.doesNotMatch(output, /live redirect:|restart the relay/);
+    assert.doesNotMatch(output, /live redirect:|restart the relay to apply the file rules/);
   });
 
   it("marks a dead rule in the live report when the file rule differs", async () => {
     const { output } = await redirectDoctor(codexRule, [{ kind: "dead", source, target: "gemini:carbon" }]);
     assert.match(output, /^  live redirect:\s+claude-opus-5-5 → gemini:carbon \(dead: route removed; turns stay on Claude\)$/m);
-    assert.match(output, /restart the relay/);
+    assert.match(output, /restart the relay to apply the file rules/);
   });
 
   it("shows an off rule without requiring its target to resolve", async () => {
@@ -1008,7 +1028,7 @@ describe("runDoctor — model redirects", () => {
     assert.match(output, /together auth:\s+OK \(env\)/);
     assert.match(output, /^  redirect:\s+claude-opus-5-5 → together:fixture\/new \(metered\)$/m);
     assert.match(output, /^  live redirect:\s+claude-opus-5-5 → together:fixture\/old \(metered\)$/m);
-    assert.match(output, /restart the relay/);
+    assert.match(output, /restart the relay to apply the file rules/);
   });
 
   it("shows the canonical target and gives no hint when live and file rules agree in another order", async () => {
@@ -1018,34 +1038,34 @@ describe("runDoctor — model redirects", () => {
     ]);
     assert.equal(code, 0);
     assert.match(output, /^  redirect:\s+claude-opus-5-5 → codex:gpt-6\.2-sol$/m);
-    assert.doesNotMatch(output, /live redirect:|restart the relay/);
+    assert.doesNotMatch(output, /live redirect:|restart the relay to apply the file rules/);
   });
 
   it("gives a restart hint when an older relay does not report the configured rules", async () => {
     const { code, output } = await redirectDoctor(codexRule);
     assert.equal(code, 0);
     assert.match(output, /live redirect:\s+not reported/);
-    assert.match(output, /restart the relay/);
+    assert.match(output, /restart the relay to apply the file rules/);
   });
 
   it("gives no hint when neither the file nor an older relay has rules", async () => {
     const { code, output } = await redirectDoctor({});
     assert.equal(code, 0);
-    assert.doesNotMatch(output, /redirect:|restart the relay/);
+    assert.doesNotMatch(output, /redirect:|restart the relay to apply the file rules/);
   });
 
   it("shows the stale live rule when the file has no rules", async () => {
     const { code, output } = await redirectDoctor({}, [liveCodexRule]);
     assert.equal(code, 0);
     assert.match(output, /live redirect:\s+claude-opus-5-5 → codex:gpt-6\.2-sol/);
-    assert.match(output, /restart the relay/);
+    assert.match(output, /restart the relay to apply the file rules/);
   });
 
   it("shows an explicit empty live rule list as no rules", async () => {
     const { code, output } = await redirectDoctor(codexRule, []);
     assert.equal(code, 0);
     assert.match(output, /live redirect:\s+\(no rules\)/);
-    assert.match(output, /restart the relay/);
+    assert.match(output, /restart the relay to apply the file rules/);
   });
 });
 

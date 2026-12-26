@@ -172,7 +172,7 @@ test("pins Cursor and agy route refusals", async (t) => {
   const cursor = await cursorRelay(t, {});
   pinRouting("cursorPaid", await wire(await cursor.post({ ...request("refused"), model: "cursor:claude-opus-5-5-high" })));
   pinRouting("cursorBadId", await wire(await cursor.post({ ...request("refused"), model: "cursor:unknown" })));
-  const agy = await agyRelayFixture(t, {}, { initial: false });
+  const agy = await agyRelayFixture(t, {}, { initial: { enabled: false } });
   pinRouting("agyOff", await wire(await agy.post(agyRequest("refused", false))));
   agy.reload({});
   pinRouting("agyBadId", await wire(await agy.post({ ...agyRequest("refused", false), model: "agy:unknown" })));

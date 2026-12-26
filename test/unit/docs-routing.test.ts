@@ -188,9 +188,19 @@ it("TP-31 lists the Gemini removal and config effects in the same changelog rele
   assert.match(changed, /ignored/);
 });
 
-it("documents agy opt-in, data flow, local effects and current limits", () => {
-  assertClaims("## agy (per-turn route)", ["Sign in to `agy`", "`subswitch login agy`", "`subswitch login agy --accept-terms`",
-    "does not check your `agy` sign-in", "remove `providers.agy`", "`enabled` field to `false`", "`hook_path_unsafe`"]);
+it("documents the agy default, its off switch, who can start it, data flow, local effects and current limits", () => {
+  assert.equal(providerState("agy", { optedIn: false }).kind, "auto");
+  const security = readFileSync(new URL("../../SECURITY.md", import.meta.url), "utf8")
+    .split("\n## Antigravity CLI sign-in\n")[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
+  const start = "A local program, or an agent file or settings file in a cloned repository, can start `agy` with your sign-in.";
+  const scan = "With no `providers.agy` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.";
+  const unchecked = "It does not check settings files. Check them yourself.";
+  const shared = ["**This route is experimental.**", "The route is on by default.", start, scan, unchecked, "`providers.agy.binaryPath`",
+    "A project config file cannot set `providers.agy`"];
+  for (const claim of [...shared, "Only `providers.agy.enabled: false` turns it off.",
+    "If you only remove the `providers.agy` block, the route stays on."]) assert.ok(security.includes(claim), `SECURITY: missing ${claim}`);
+  assertClaims("## agy (per-turn route)", [...shared, "`subswitch login agy` has no step to do",
+    "does not check your `agy` sign-in", "`hook_path_unsafe`", "Homebrew cask `antigravity-cli`"]);
   assertClaims("### agy terms and data", ["https://antigravity.google/terms", "running the unmodified Antigravity harness",
     "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend", "risk stays with your `agy` account",
     "full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to Google through `agy`",
@@ -205,9 +215,8 @@ const hasHandwrittenAgyBlock = (text: string): boolean =>
 it("keeps agy setup and undo instructions without a hand-written block", () => {
   assertClaims("## agy (per-turn route)", [
     "Sign in to `agy` with the Antigravity CLI.",
-    "Run `subswitch login agy` and accept the terms notice.",
-    "`subswitch login agy --accept-terms`",
-    "remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.",
+    "You need no `providers.agy` block and no Subswitch command.",
+    "set `providers.agy.enabled` to `false`. If you only remove `providers.agy`, the route stays on.",
   ]);
   assert.equal(hasHandwrittenAgyBlock(userDocs), false);
   for (const sample of [

@@ -234,8 +234,7 @@ describe("source-text guards: live deps factories", () => {
   it("G2: only server.ts defines a live factory, and only cli.ts and run-action.ts call one", () => {
     const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
     for (const file of [LIVE_FACTORY_HOME, ...LIVE_FACTORY_CALLERS, "claude-auth.ts", "relay-exec.ts", "relay-service.ts",
-      "acp-login.ts",
-      "agy-runner.ts", "agy-login.ts", "login.ts"]) {
+      "agy-runner.ts", "login.ts"]) {
       assert.ok(files.includes(file), `The source list must include ${file}`);
     }
     assert.ok(/export const liveApiKeyReaderDeps = /.test(readSrc(LIVE_FACTORY_HOME)),
@@ -825,10 +824,7 @@ describe("source-text guards: agy route", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
 
   it("G2 control: catches child_process in agy source and shared login", () => {
-    for (const file of [
-      ...sharedSourceFiles(files).filter((file) => file !== "acp-login.ts"),
-      "acp-login.ts",
-      AGY_RUNNER_FILE, "agy-login.ts", "login.ts"]) {
+    for (const file of [...sharedSourceFiles(files), AGY_RUNNER_FILE, "login.ts"]) {
       for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
         'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
         'process.getBuiltinModule(`node:child_process`);']) {
@@ -848,10 +844,10 @@ describe("source-text guards: agy route", () => {
     }
   });
 
-  it("agy login names no Keychain call or agy settings and sign-in paths", () => {
-    for (const file of [
-      "acp-login.ts",
-      "agy-login.ts", "login-config.ts"]) {
+  it("the agy modules and the login config name no Keychain call or agy settings and sign-in paths", () => {
+    const agyFiles = files.filter(file => file.startsWith("agy-"));
+    assert.ok(agyFiles.includes(AGY_RUNNER_FILE));
+    for (const file of [...agyFiles, "login-config.ts"]) {
       assert.equal(AGY_LOGIN_PRIVATE_TEXT.test(readSrc(file)), false, `Keep agy sign-in access out of ${file}`);
     }
   });

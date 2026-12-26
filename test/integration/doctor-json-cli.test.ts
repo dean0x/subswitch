@@ -90,7 +90,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
       row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
       row("zai", false, "unknown"),
-      programRow("agy", enabled, "not_checked", enabled ? "not_found" : null),
+      programRow("agy", enabled, "not_checked", "not_found"),
       row("ollama", enabled, enabled ? "signed_out" : "not_checked"),
       programRow("devin", devinData !== undefined, devinState, enabled && devinData === undefined ? null : "not_found"),
     ]);
@@ -161,7 +161,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "unknown"),
-    programRow("agy", false, "not_checked", null), row("ollama", false, "not_checked"),
+    programRow("agy", false, "not_checked", "not_found"), row("ollama", false, "not_checked"),
     programRow("devin", false, "signed_out", "not_found")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");

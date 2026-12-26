@@ -7,7 +7,6 @@ import { homedir } from "node:os";
 import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
-import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import { prepareAgyWorkspaces, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
 import type { AcpProcessQueryError, AcpStartTime } from "./acp-workspace.js";
 import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
@@ -521,10 +520,6 @@ export const resolveLiveAgy = (
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", processIdentity: acpProcessIdentity,
   ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: liveAcpBinaryFs() });
 
-/** Login can run only the version command. The runner checks the real file before the start. */
-export const checkAgyLoginVersion = (binaryPath: string | undefined, home: string, env: Readonly<NodeJS.ProcessEnv>) =>
-  resolveLiveAgy(binaryPath, env).checkVersion(home);
-
 /** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
 const resolveLiveCursor = async (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
@@ -994,7 +989,7 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 }
 
 const acpOff = {
-  agy: notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`),
+  agy: notOptedInHandler("agy", "agy", "Set `providers.agy.enabled` to `true`."),
   devin: notOptedInHandler("Devin", "devin", "Set `providers.devin.enabled` to `true`."),
 };
 const isAcpRoute = (id: ProviderId): id is keyof typeof acpOff => id === "agy" || id === "devin";

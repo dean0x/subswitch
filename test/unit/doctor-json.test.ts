@@ -183,20 +183,20 @@ test("reports the program of agy and Devin from the layout check, and starts no 
 });
 
 test("gives a null program and runs no layout check when the route is off", async () => {
-  for (const providers of [{ devin: { enabled: false } }, { agy: { enabled: false }, devin: { enabled: false } }]) {
-    const calls: string[] = [];
-    const deps = defaults(layouts(installed, installed, calls));
-    assert.deepEqual(await row("agy", deps, config(providers)), programRow("agy", false, "not_checked", null));
-    assert.deepEqual(await row("devin", deps, config(providers)), programRow("devin", false, "not_checked", null));
-    assert.deepEqual(calls, []);
-  }
+  const calls: string[] = [];
+  const deps = defaults(layouts(installed, installed, calls));
+  const off = config({ agy: { enabled: false }, devin: { enabled: false } });
+  assert.deepEqual(await row("agy", deps, off), programRow("agy", false, "not_checked", null));
+  assert.deepEqual(await row("devin", deps, off), programRow("devin", false, "not_checked", null));
+  assert.deepEqual(calls, []);
 });
 
-test("checks the Devin program with no block, because the route is on", async () => {
+test("checks the agy and Devin programs with no block, because the routes are on", async () => {
   const calls: string[] = [];
-  assert.deepEqual(await row("devin", defaults(layouts(installed, installed, calls))),
-    programRow("devin", false, "signed_out", "found"));
-  assert.deepEqual(calls, ["devin layout from PATH"]);
+  const { providers } = await decode(defaults(layouts(installed, installed, calls)));
+  assert.deepEqual(providers.filter(({ id }) => id === "agy" || id === "devin"),
+    [programRow("agy", false, "not_checked", "found"), programRow("devin", false, "signed_out", "found")]);
+  assert.deepEqual(calls, ["agy layout from PATH", "devin layout from PATH"]);
 });
 
 test("reports an unknown program when no layout check is wired", async () => {
@@ -278,7 +278,7 @@ test("writes one schema 1 object with every provider and no file or account text
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "signed_out"),
-    programRow("agy", false, "not_checked", null),
+    programRow("agy", false, "not_checked", "not_found"),
     expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"),
   ] });
 });
@@ -602,7 +602,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "signed_out"),
-    programRow("agy", false, "not_checked", null), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found")]);
+    programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

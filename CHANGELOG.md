@@ -12,12 +12,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The Antigravity route is on by default. If `agy` is installed and signed in, `agy:` names work with no login command, notice or question. The live check passed on 2026-12-26 with `agy` 1.6.4. The route stays experimental. See [agy terms and data](docs/providers/agy.md#agy-terms-and-data) and [what the check does not prove](docs/providers/agy.md#agy-tool-controls-and-live-status).
+  Only `providers.agy.enabled: false` turns the route off. If you removed the `providers.agy` block to turn the route off, it is on now. Set `providers.agy.enabled` to `false`.
 - The Devin route is on by default. If the Devin CLI is installed and signed in, `devin:` names work with no login command, notice or question. The route stays experimental. See [Devin terms and data](docs/providers/devin.md#devin-terms-and-data).
   Only `providers.devin.enabled: false` turns the route off. Check your config, because these two cases are on now:
   - You removed the `providers.devin` block to turn the route off. Set `providers.devin.enabled` to `false`.
   - Your `providers.devin` block has no `enabled` key.
-- A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in. With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its Devin check then looks only at the installation and does not change the exit code.
-- `subswitch login devin` has no step to do. It prints one line and exits 0.
+- A local program, or an agent file or settings file in a cloned repository, can start `agy` or Devin with your sign-in. With no block for the provider, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its check of the provider then looks only at the installation and does not change the exit code.
+- `subswitch login agy` and `subswitch login devin` have no step to do. Each prints one line and exits 0.
 - Your user config can hold the Devin settings in any folder, also when `SUBSWITCH_CONFIG` selects it.
 - The start banner, the relay log and the provider rows of `subswitch doctor` show no terms or data flow lines for Antigravity, Devin and GLM. The docs page of each provider keeps these facts. For a project agent file with a `zai:` model, `doctor` still says that it can send workspace content to your plan.
 - `subswitch doctor --json` checks for a GLM key also with no `providers.zai` block. It does not check with `enabled: false`. The route stays off.

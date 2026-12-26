@@ -1,5 +1,3 @@
-import { runAgyLogin } from "./agy-login.js";
-import type { AgyRunner } from "./agy-runner.js";
 import { apiKeyEnvPresence, isApiKeyFormat, type ApiKeySpec } from "./api-key-reader.js";
 import { isKeychainWriteKey, type KeychainWriteError } from "./api-key-store.js";
 import {
@@ -16,7 +14,6 @@ export interface LoginDeps extends LoginConfigDeps {
   readonly prompts: () => Promise<LoginPrompts>;
   readonly store: (key: string, spec: ApiKeySpec) => Promise<Result<void, KeychainWriteError>>;
   readonly readBack: (spec: ApiKeySpec) => Promise<string | undefined>;
-  readonly checkAgyVersion: (binaryPath: string | undefined) => ReturnType<AgyRunner["checkVersion"]>;
   readonly write: (line: string) => void;
 }
 
@@ -99,16 +96,19 @@ const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise
   return 0;
 };
 
-/** The Devin route is on without a login step. */
-const runDevinLogin = async (_flags: ReadonlySet<string>, deps: LoginDeps): Promise<number> => {
-  deps.write("Nothing to do: this route is on, unless `providers.devin.enabled` is `false`.");
-  return 0;
-};
+/** The agy and Devin routes are on without a login step. */
+const autoRouteLogin = (name: "agy" | "devin") => ({
+  name, flags: [], unlistedFlags: [ACCEPT_TERMS],
+  run: async (_flags: ReadonlySet<string>, deps: LoginDeps): Promise<number> => {
+    deps.write(`Nothing to do: this route is on, unless \`providers.${name}.enabled\` is \`false\`.`);
+    return 0;
+  },
+});
 
 const LOGIN_PROVIDERS = [
   { name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin },
-  { name: "agy", flags: [ACCEPT_TERMS], run: runAgyLogin },
-  { name: "devin", flags: [], unlistedFlags: [ACCEPT_TERMS], run: runDevinLogin },
+  autoRouteLogin("agy"),
+  autoRouteLogin("devin"),
 ] as const satisfies readonly LoginProvider[];
 
 export const loginUsage = (table: readonly LoginProvider[] = LOGIN_PROVIDERS): readonly string[] =>

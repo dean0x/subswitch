@@ -247,7 +247,7 @@ cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:
 An `ollama:` name sends the conversation only to the Ollama server on this computer.
 Subswitch refuses a model that Ollama marks as remote, but it cannot prove where Ollama processes a prompt. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
-Text `subswitch doctor` lists agent pins that use your Kimi, Cursor or Devin sign-in in
+Text `subswitch doctor` lists agent pins that use your Kimi, Cursor, `agy` or Devin sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key or when Together removes the model.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
@@ -329,6 +329,21 @@ from sending files that your account can read.
 The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
 under your home, outside the workspace config. SubSwitch cannot remove either.
 See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-access).
+
+## Antigravity CLI sign-in
+
+The route is on by default. **This route is experimental.**
+Only `providers.agy.enabled: false` turns it off. If you only remove the `providers.agy` block, the route stays on.
+A project config file cannot set `providers.agy`, as for the other providers.
+Subswitch does not read the `agy` sign-in. See [agy terms and data](docs/providers/agy.md#agy-terms-and-data).
+
+**Who can start `agy`.** Any local process that can reach the relay can use the route.
+A local program, or an agent file or settings file in a cloned repository, can start `agy` with your sign-in.
+The request text then goes to Google.
+With no `providers.agy` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
+`providers.agy.binaryPath` pins the program that runs.
+See the [`agy` tool controls and their limits](docs/providers/agy.md#agy-tool-controls-and-live-status).
 
 ## Devin CLI sign-in
 
