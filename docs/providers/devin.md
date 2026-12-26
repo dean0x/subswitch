@@ -4,17 +4,29 @@
 
 **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
 Use this route from Claude Code. The route is on by default.
-Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
+Read [Devin terms and data](#devin-terms-and-data) before you use it.
 
 1. Install the [native Devin CLI](https://docs.devin.ai/cli) with curl or Homebrew (`brew install --cask devin-cli`). Use Devin CLI 3000.17.27 or later.
 2. Sign in with `devin auth login`. If you install the CLI or sign in after a failed start, wait 30 s before you retry.
 
-After an update, stop the old relay and start it again before you turn on Devin.
+You need no `providers.devin` block and no Subswitch command.
+`subswitch login devin` has no step to do. It prints one line and does not check the Devin sign-in.
+If Subswitch cannot find the CLI, the request gets HTTP 503. If you are not signed in, it gets HTTP 401.
+Each error says what to do.
+
+A local program, or an agent file in a cloned repository, can start Devin with your sign-in.
+The request text then goes to Cognition.
+With no `providers.devin` block, text `subswitch doctor` shows an `agent model:` info row for each agent file that selects Devin.
+That `doctor` looks only at the CLI installation. It starts no Devin process, and the `devin auth:` row does not change the exit code.
+To check the version and the sign-in with `doctor`, set `providers.devin.enabled` to `true`.
+To pin the program that runs, set `providers.devin.binaryPath` to its absolute path.
+Your user config can hold the Devin settings in any folder, also when `SUBSWITCH_CONFIG` selects it.
+A project config file cannot set `providers.devin`. See [Devin CLI sign-in](../../SECURITY.md#devin-cli-sign-in).
+
+After an update, stop the old relay and start it again before you use Devin.
 For the login service, use the [service restart command](../cli.md#macos-login-service).
 An old relay can refuse the new config or send a `devin:` request to Anthropic.
 
-`subswitch login devin` has no step to do. It prints one line and does not check the Devin sign-in.
-You can also set `providers.devin.enabled` to `true` in an [accepted config file](../../SECURITY.md#devin-cli-sign-in).
 Another admin user of the same Mac can replace the Devin CLI from Homebrew. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 
 ### Devin terms and data
@@ -135,10 +147,10 @@ A prompt can lose its record if the relay cannot put the record in the queue bef
 
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
-| `providers.devin.enabled` | unset | none | Only `true` turns the route on. |
+| `providers.devin.enabled` | unset | none | Only `false` turns the route off. |
 | `providers.devin.binaryPath` | `devin` on `PATH` | none | Set an absolute path to the native CLI. |
 | `providers.devin.aliases` | `{}` | none | Map aliases to CLI model IDs. Omit `devin:` from the keys and values. |
-| `providers.devin.termsNotice` | unset | 200 characters | The login command saves the notice record. |
+| `providers.devin.termsNotice` | unset | 200 characters | Subswitch accepts it and does not use it. |
 | `providers.devin.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
 | `providers.devin.requestTimeoutMs` | `1800000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
 | `providers.devin.streamIdleTimeoutMs` | `900000` | `1800000` | End the turn after this much silence. |

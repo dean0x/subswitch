@@ -253,6 +253,19 @@ it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
   assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
 });
 
+it("TP-23 states the Devin default, its off switch, its config rule and who can start it", () => {
+  const start = "A local program, or an agent file in a cloned repository, can start Devin with your sign-in.";
+  const pin = "`providers.devin.binaryPath`";
+  for (const claim of ["The route is on by default.", "Only `providers.devin.enabled: false` turns it off.",
+    "If you only remove the `providers.devin` block, the route stays on.",
+    "A project config file cannot set `providers.devin`, as for the other providers.", start, pin]) {
+    assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
+  }
+  assertClaims(devinHeading, [start, pin, "A project config file cannot set `providers.devin`."]);
+  const json = section("### `subswitch doctor --json`");
+  for (const value of ["`program`", "`found`", "`not_found`", "`unknown`", "`null`"]) assert.ok(json.includes(value), value);
+});
+
 it("TP-148 and TP-180 keep the Devin terms, data and limit statements in the docs", () => {
   const experimental = "**This route is experimental.** A change in the Devin CLI can stop a chat at any time.";
   for (const text of [section(devinHeading), policy]) assert.ok(text.includes(experimental), experimental);
@@ -377,7 +390,7 @@ it("lists the Cursor billing groups and the rules for paid models", () => {
 
 it("describes auto mode and the explicit off key for each auto provider", () => {
   assertClaims("## Configuration", [
-    "Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.",
+    "Without a provider block, Kimi (global), Cursor and Devin use auto mode for direct requests.",
     "An empty block or `enabled: true` configures the provider explicitly.",
     "Remove the block to return to auto mode.",
   ]);

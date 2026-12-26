@@ -222,7 +222,7 @@ cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:
 An `ollama:` name sends the conversation only to the Ollama server on this computer.
 Subswitch refuses a model that Ollama marks as remote, but it cannot prove where Ollama processes a prompt. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
-Text `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
+Text `subswitch doctor` lists agent pins that use your Kimi, Cursor or Devin sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key or when Together removes the model.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
@@ -307,11 +307,18 @@ See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-
 
 ## Devin CLI sign-in
 
-The route is off by default. **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
-Use the default user config or a user config outside a repository.
+The route is on by default. **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
+Only `providers.devin.enabled: false` turns it off. If you only remove the `providers.devin` block, the route stays on.
+Your user config can hold the Devin settings in any folder.
 `XDG_CONFIG_HOME` selects the user config folder. `SUBSWITCH_CONFIG` selects a file.
-A project config or a file named `subswitch.config.json` cannot set `providers.devin`.
+A project config file cannot set `providers.devin`, as for the other providers.
 No environment variable sets a Devin provider key directly. See [Devin setup and terms](docs/providers/devin.md#devin-per-conversation-route).
+
+**Who can start Devin.** Any local process that can reach the relay can use the route.
+A local program, or an agent file in a cloned repository, can start Devin with your sign-in.
+The request text then goes to Cognition.
+With no `providers.devin` block, text `subswitch doctor` shows such agent files in its rows for agent pins.
+`providers.devin.binaryPath` pins the program that runs.
 
 **Local controls.** The CLI uses a private home and config, a read-only workspace, and its usual data folder for sign-in.
 The relay disables imports from other tools, including Claude Code. The start checks saw no imported hook or MCP server.

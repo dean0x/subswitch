@@ -8,7 +8,7 @@
 
 You already pay for more than one AI subscription. Now they work together, in the one place you work. Give each job to the model that does it best. Get a second opinion from another lab before you merge. Set a backup, and when Claude hits its limit, you keep going on Codex or Kimi.
 
-Codex, Kimi and Grok (on your Cursor plan) are ready when you are. Devin, Antigravity and GLM are experimental, and you turn each one on yourself.
+Codex, Kimi and Grok (on your Cursor plan) are ready when you are. Devin, Antigravity and GLM are experimental. Devin works when you are signed in to its own CLI, and you turn on Antigravity and GLM yourself.
 
 You need Claude Code with a Claude subscription, and the Codex CLI. Run this in your project:
 
