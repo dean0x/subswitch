@@ -130,9 +130,10 @@ it("reports installed agy and Devin programs from their files and starts neither
   assert.deepEqual(await programStarts(), []);
   assert.ok(!(result.stdout + result.stderr).includes(folders.home), "Do not print a path");
 
-  // Positive control: the text doctor of the same folder starts each program, and the recorder logs it.
+  // Positive control: the recorder logs the start of a program in this folder by the text doctor.
+  // Use Devin only. The agy start also needs trusted modes on the checkout and on the Node install.
   await runCliChild(folders, ["doctor"], options);
-  assert.deepEqual([...new Set(await programStarts())].sort(), [`spawn ${agy}`, `spawn ${devin}`]);
+  assert.ok((await programStarts()).includes(`spawn ${devin}`), "Record the Devin start");
 });
 
 it("reads the default Kimi record with no provider blocks and makes no Keychain calls on Linux", async (t) => {
