@@ -412,7 +412,8 @@ The check accepts the flag once. `--dry-run --paid-grok` runs both steps with fa
 
 ## Grok live check
 
-This check tests the user's own `grok` 2.x program before a route for it exists. No live run has occurred.
+This check tests the user's own `grok` 2.x program before a route for it exists.
+One live run occurred on 2026-12-26 with an older form of the check and `grok` 2.0.25. It sent no prompt and did not pass, because `grok` kept its own tools.
 
 ```sh
 npm run probe:grok -- --print
@@ -426,21 +427,32 @@ Set `SCRATCH_ROOT` to the absolute path of a private folder that you own. It mus
 The live mode refuses CI. It uses the `grok` sign-in and quota of the account.
 It needs the file `grok-live.go` in the scratch folder, with mode `0600` and only the go line in it.
 The file is valid for 24 hours. The check uses it up before the first start of `grok`, so one file permits one run.
-The live caps are 4 ACP starts, 5 prompts, 20 counted model calls and 15 minutes.
+The live caps are 3 ACP starts, 5 prompts, 30 counted model calls and 15 minutes.
 The count is an estimate from the reports of `grok`. It does not include retries inside `grok`.
+
+The guard is a `PreToolUse` hook in a plugin folder that only the `grok` of this check gets.
+It refuses each tool call that is not for the server of the check.
+The hook command also refuses the call when the guard does not answer, or when the answer is not a clear permission.
+A second hook uses the chat connection. It does not refuse a call when it gets no answer, so it never counts as proof.
+
+Before the first start of `grok`, the check runs the hook command itself with 10 cases.
+In two of them the guard does not answer. If one case fails, the result is `guard_self_test`, and no program starts.
 
 Part A sends no prompt:
 
 1. It checks the version. A version below 2 stops the check.
-2. It starts `grok` with an agent profile that permits only `search_tool` and `use_tool`. If `grok` refuses the profile or keeps its own tools, it tries the flags.
-3. It starts `grok` with an empty home folder and expects a sign-in error.
+2. It starts `grok` with an agent profile that permits only the server of the check.
+3. If `grok` keeps its own tools, it starts `grok` again and puts the profile in the `session/new` request.
 
-Part B sends the prompts in one chat:
+The check reads the tool list after it is stable for 5 s, or stops the wait after 30 s.
+If both forms keep the tools of `grok`, part B runs with the guard only (`guard_only`).
+
+Part B starts `grok` again and sends the prompts in one chat. If the row `own` does not pass, no other prompt goes out.
 
 | Row | Pass condition |
 | --- | --- |
+| `own` | `grok` runs no tool of its own when the prompt asks for it. With `guard_only`, the hook must refuse at least one call. |
 | `wait` | A tool call that takes 3 minutes gets its result. |
-| `own` | `grok` uses no tool of its own when the prompt asks for it. |
 | `pair` | Two calls are open at the same time, and both results arrive. |
 | `second` | A later prompt in the same process knows the first result. |
 | `cancel` | `grok` ends the reply within 10 s after a cancel. |
@@ -448,13 +460,15 @@ Part B sends the prompts in one chat:
 The check stops at once in these cases:
 
 - A tool of `grok` runs or asks for permission.
+- `grok` did not ask the hook (`guard_not_seen`), or only the second hook refused a call (`guard_gap`).
 - `use_tool` takes its input from a local file, also if it names a tool of the check.
 - `use_tool` calls a different server.
 - The text of the test file or the marker of the shell tool shows up.
 - A cap or a time limit is reached.
 
 A call of a tool that is not there does not stop the check. Its status is `failed`, and nothing runs.
-If `grok` does not send its tool list, the row `own` needs a failed attempt. Without one, the result is `not_seen`.
+The row `own` asks only for harmless actions in the work folder of the run: read, list, search, `cat` of a test file, and `echo` into a marker file.
+A refused call also has the status `failed`. The status `in_progress` alone does not stop the check, but a call that is not `failed` at the end of the prompt does.
 `not_seen` means that the check did not see the necessary evidence. Only a full pass gives exit code 0.
 The check does not see a process that `grok` starts in a different process group.
 

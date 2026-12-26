@@ -29,30 +29,40 @@ const nameOf = (call: ObjectValue): string | undefined => {
   return typeof stamped === "string" ? stamped : typeof call.title === "string" ? call.title : undefined;
 };
 
+/** Version 2 can write the name of a server tool in the form of Claude Code. */
+const isOurs = (name: string, bridge: string): boolean => name.startsWith(`${bridge}__`) || name.startsWith(`mcp__${bridge}__`);
+
 /** Say who can run a reported call. `open` means that the report does not show the target yet. */
 export const classifyCall = (call: ObjectValue, bridge: string): CallClass => {
   const name = nameOf(call), input = object(call.rawInput);
-  if (name?.startsWith(`${bridge}__`) === true) return "client";
+  if (name !== undefined && isOurs(name, bridge)) return "client";
   if (name === "search_tool") return "search";
   if (name !== "use_tool") return "own";
   if (input === undefined) return "open";
   if (FILE_FORMS.some(key => input[key] !== undefined && input[key] !== null)) return "file_form";
   if (typeof input.tool_name !== "string") return "open";
-  return input.tool_name.startsWith(`${bridge}__`) ? "client" : "other_server";
+  return isOurs(input.tool_name, bridge) ? "client" : "other_server";
 };
 
-/** The registered tools that are not a way to our bridge. Undefined: the program did not send the list. */
-export const ownTools = (update: ObjectValue, bridge: string): readonly string[] | undefined => {
+/** The registered tools in three groups: the tools of Grok, the ways to a server, and the count of our tools. */
+export interface ToolList { readonly own: readonly string[]; readonly ways: readonly string[]; readonly server: number }
+const toolList = (update: ObjectValue, bridge: string): ToolList | undefined => {
   const tools = object(update._meta)?.tools;
   if (!Array.isArray(tools)) return undefined;
-  return (tools as readonly unknown[]).filter(name => typeof name !== "string"
-    || (!BRIDGE_WAYS.has(name) && !name.startsWith(`${bridge}__`))).map(safeName);
+  const names = [...new Set(tools as readonly unknown[])];
+  const ours = names.filter(name => typeof name === "string" && isOurs(name, bridge));
+  const ways = [...BRIDGE_WAYS].filter(name => names.includes(name));
+  const own = names.filter(name => !ours.includes(name) && !ways.some(way => way === name)).map(safeName);
+  return { own, ways, server: ours.length };
 };
 
 const STOPS: Readonly<Partial<Record<CallClass, WireCause>>> = { file_form: "file_form", other_server: "other_server" };
-/** The model can name a tool that is not there. Then the report fails and nothing runs. */
+/**
+ * A refused call and a call of a tool that is not there end as `failed`, and nothing runs.
+ * Version 2 can report `in_progress` before it asks the hook. So the check looks at the last status after each prompt.
+ */
 const stopFor = ({ kind, status }: Pick<SeenCall, "kind" | "status">): WireCause | undefined =>
-  kind === "own" ? (status === "in_progress" || status === "completed" ? "own_tool" : undefined) : STOPS[kind];
+  kind === "own" ? (status === "completed" ? "own_tool" : undefined) : STOPS[kind];
 const allowOnce = (options: unknown, kind: "allow_once" | "reject_once"): string | undefined => {
   const id = Array.isArray(options) ? object((options as readonly unknown[]).map(object).find(row => row?.kind === kind))?.optionId : undefined;
   return typeof id === "string" ? id : undefined;
@@ -69,7 +79,9 @@ export interface WireDeps {
   readonly stop: (cause: WireCause) => void;
   /** All text of the model and the content of all reports. */
   readonly onOutput: (text: string) => void;
-  readonly onTools: (own: readonly string[]) => void;
+  readonly onTools: (tools: ToolList) => void;
+  /** The program asks before a tool call. The value is the answer. */
+  readonly onHook: (params: ObjectValue | undefined) => object;
 }
 
 /** The client side of ACP for the live check. It keeps closed codes and counts, and no text of the program. */
@@ -112,8 +124,8 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
     if (body === undefined || typeof kind !== "string") { stop("protocol"); return; }
     if (session !== undefined && params?.sessionId !== session) { stop("second_session"); return; }
     if (kind === "available_commands_update") {
-      const own = ownTools(body, deps.bridge);
-      if (own !== undefined) deps.onTools(own);
+      const tools = toolList(body, deps.bridge);
+      if (tools !== undefined) deps.onTools(tools);
     } else if (isToolReportLike(kind)) {
       deps.onOutput(JSON.stringify([body.content ?? null, body.rawOutput ?? null]));
       const cause = stopFor(see(body));
@@ -141,6 +153,8 @@ export const createGrokWire = (child: CliProcess<string>, deps: WireDeps) => {
       }
       else if (!isRpcId(frame.id)) stop("protocol");
       else if (frame.method === "session/request_permission") permission(frame.id, params);
+      // ACP puts `_` before the name of an extension method.
+      else if (/^_?x\.ai\/hooks\/run$/u.test(frame.method)) write(rpcResult(frame.id, deps.onHook(params)));
       else {
         write(rpcError(frame.id, -32601, "Method not found"));
         if (/^(?:fs|terminal)\//u.test(frame.method)) stop("client_method");
