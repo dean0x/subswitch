@@ -62,7 +62,7 @@ Start with `sol`. The short names follow the newest generation: upgrade Subswitc
 
 - [Grok and Composer](https://github.com/dean0x/subswitch/blob/main/docs/providers/grok.md), on your Cursor plan.
 - [Devin](https://github.com/dean0x/subswitch/blob/main/docs/providers/devin.md), [Antigravity](https://github.com/dean0x/subswitch/blob/main/docs/providers/agy.md) and [GLM](https://github.com/dean0x/subswitch/blob/main/docs/providers/zai.md). Each page has the setup and the terms of the provider.
-- [Local Ollama models](https://github.com/dean0x/subswitch/blob/main/docs/providers/ollama.md), and any [Together AI](https://github.com/dean0x/subswitch/blob/main/docs/providers/together.md) model with your own key.
+- [Local Ollama models](https://github.com/dean0x/subswitch/blob/main/docs/providers/ollama.md), and any [Together AI](https://github.com/dean0x/subswitch/blob/main/docs/providers/together.md) model with your own paid key.
 
 ## Claude hits its limit. You keep working.
 
@@ -81,7 +81,7 @@ Put this in `~/.config/subswitch/config.json`. The name on the left is the Claud
 }
 ```
 
-Name up to three backups, in the order you want them, and add an entry for each Claude model you want covered. [How fallback works](https://github.com/dean0x/subswitch/blob/main/docs/redirects.md#use-anthropic-first-with-model-fallback)
+Name up to three backups, in the order you want them, and add an entry for each Claude model you want covered. For a Kimi backup, use `"kimi:kimi"` and add `"providers": { "kimi": {} }` to the same file. [How fallback works](https://github.com/dean0x/subswitch/blob/main/docs/redirects.md#use-anthropic-first-with-model-fallback)
 
 ## Or let GPT lead
 
@@ -95,14 +95,14 @@ Swap that rule for this one and the team turns around. Run your main session on 
 }
 ```
 
-Claude Code looks the same and works the same. The model behind it is your choice.
+Claude Code keeps its agents, its tools and its permission rules. The model behind it is your choice. [What each provider gets](https://github.com/dean0x/subswitch/blob/main/docs/data-and-costs.md)
 
 ## Built to disappear
 
 - **Your Claude traffic stays yours.** Requests for Claude pass through byte for byte, with your own Claude sign-in.
 - **One relay for every session.** It runs on your machine and listens only on `127.0.0.1`. No account, no telemetry.
 - **Project by project.** `subswitch init` connects the project you are in. Your other projects stay exactly as they are.
-- **Change the rules while you work.** Save a new rule, and Subswitch picks it up without a restart.
+- **Change the rules while you work.** Save a new rule, and Subswitch picks it up without a restart. Your next Claude Code session uses it.
 - **Know what runs where.** The log names the model, the route, the status and the time of each request. Your prompts and your code never go into it.
 
 ## Go deeper

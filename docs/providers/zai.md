@@ -2,6 +2,8 @@
 
 ## Z.ai (GLM Coding Plan)
 
+**This route is experimental.** The live protocol check is still pending. The route is off by default.
+
 **Terms.** [Z.ai subscription terms, section 4.2](https://docs.z.ai/legal-agreement/subscription-terms):
 
 > You understand and agree that the usage quota under GLM Coding Plan is only used within officially supported tools. If the system detects usage through unauthorized or unsupported tools (such as SDK-based access or other third-party integrations), some subscription benefits may be restricted to ensure fairness and service stability.
