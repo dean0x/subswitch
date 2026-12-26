@@ -15,7 +15,6 @@ An old relay can refuse the new config or send a `devin:` request to Anthropic.
 
 `subswitch login devin` has no step to do. It prints one line and does not check the Devin sign-in.
 You can also set `providers.devin.enabled` to `true` in an [accepted config file](../../SECURITY.md#devin-cli-sign-in).
-Without a current notice record, `subswitch doctor` shows a terms reminder for a config with a Devin block.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 
 ### Devin terms and data

@@ -156,8 +156,6 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   agy version:        <version>
   agy sign-in:        not checked
   agy start self-check: OK (local checks only)
-  agy data flow:      prompts go to Google through agy
-  agy terms:          https://antigravity.google/terms
   agy tool prevention: live check not done
                       A. Built-ins with a permission request: unknown
                       B. Built-ins without a permission request: unknown

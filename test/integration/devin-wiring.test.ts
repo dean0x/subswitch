@@ -8,7 +8,6 @@ import type { TestContext } from "node:test";
 import { it } from "node:test";
 import { object } from "../../src/plain-object.js";
 import { loadConfig } from "../../src/config.js";
-import { DEVIN_TERMS_NOTICE_ID } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { runDoctor } from "../../src/doctor.js";
 import { devinRelay, model, toolRequest, type DevinSpawn } from "../helpers/devin-relay-fixture.js";
@@ -151,7 +150,7 @@ it("TP-155, TP-160: reload rejects a project Devin block and applies terms and a
   const f = await devinRelay(t);
   assert.equal((await f.post()).status, 200);
   const starts = f.commands.length;
-  const acknowledged = { enabled: true, termsNotice: DEVIN_TERMS_NOTICE_ID };
+  const acknowledged = { enabled: true, termsNotice: "2026-12-22" };
   await f.writeUser(acknowledged);
   f.advance(1000);
   await f.health();

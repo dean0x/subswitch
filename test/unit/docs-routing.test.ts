@@ -247,8 +247,7 @@ it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
   assert.equal(providerState("devin", { optedIn: false }).kind, "auto");
   assertClaims(devinHeading, ["The route is on by default.", "`subswitch login devin` has no step to do",
     "`devin auth login`", "does not check the Devin sign-in", `Devin CLI ${DEVIN_MIN_VERSION.join(".")} or later`,
-    "`providers.devin.enabled` to `true`",
-    "`subswitch doctor` shows a terms reminder for a config with a Devin block", homebrewEffect]);
+    "`providers.devin.enabled` to `true`", homebrewEffect]);
   assertClaims(devinControls, ["set `providers.devin.enabled` to `false`. If you only remove `providers.devin`, the route stays on."]);
   const order = section("### `subswitch doctor --json`").match(/The rows are in this order: (.+?`\))\./)?.[1] ?? "";
   assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);

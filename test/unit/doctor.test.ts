@@ -265,9 +265,9 @@ it("reports the agy start checks without checking sign-in or claiming live proof
   assert.match(report, /^  agy layout:\s+native$/m);
   assert.match(report, /^  agy version:\s+1\.6\.1$/m);
   assert.match(report, /^  agy sign-in:\s+not checked$/m);
-  assert.match(report, /^  agy terms:\s+https:\/\/antigravity\.google\/terms$/m);
+  assert.doesNotMatch(report, /agy terms|agy data flow|antigravity\.google\/terms|prompts go to Google/);
   assert.match(report, /^  agy start self-check:\s+OK \(local checks only\)$/m);
-  assert.match(report, /prompts go to Google through agy/);
+  assert.match(report, /^  agy tool prevention:\s+live check not done$/m);
   assert.deepEqual(lines.filter(line => /^\s*[A-G]\. /.test(line)).map(line => line.trim()), [
     "A. Built-ins with a permission request: unknown",
     "B. Built-ins without a permission request: unknown",
@@ -336,6 +336,21 @@ for (const [providers, enabled] of [[{}, false], [{ agy: { enabled: false } }, f
       assert.match(output, /^  agy auth:\s+not turned on \(run `subswitch login agy`\)$/m);
       assert.deepEqual(calls, []);
     }
+  });
+}
+
+for (const [providers, auto] of [[{}, true], [{ devin: { enabled: false } }, false]] as const) {
+  it(`shows the sign-in row for a devin pin only in auto mode: ${JSON.stringify(providers)}`, async () => {
+    const lines: string[] = [];
+    const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers }) });
+    assert.ok(loaded.ok);
+    const { config, configuredProviders } = loaded.value;
+    const exit = await runDoctor(config, "fixture", true, { ...allPassIO(lines),
+      listAgentFiles: async () => ["/fixture/agent.md"], readTextFile: async () => "---\nmodel: devin:swe\n---\n",
+    }, configuredProviders);
+    assert.equal(exit, 0);
+    assert.equal(lines.join("\n").includes(
+      'model "devin:swe" uses your Devin CLI sign-in in auto mode. Set providers.devin.enabled to false to turn it off.'), auto);
   });
 }
 

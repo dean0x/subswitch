@@ -4,14 +4,13 @@ import { homedir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
-import { DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { devinErrorReply } from "./devin-errors.js";
 import type { DevinCommandDeps } from "./devin-runner.js";
 import { DEVIN_SYSTEM_FILE, inspectDevin, inspectDevinLayout } from "./devin-sign-in.js";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
-import { AGY_LOGIN_COMMAND, AGY_TERMS_URL } from "./agy-contract.js";
+import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
 import {
@@ -88,7 +87,7 @@ export type DoctorAuthInspection =
   | { readonly kind: "agy-off" }
   | { readonly kind: "devin-off" }
   | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
-  | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>>; readonly terms: boolean }
+  | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>> }
   | { readonly kind: "removed" }
   | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
@@ -287,7 +286,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
     if (!requestable) return { kind: "devin-off" };
     // Auto mode is not a choice of the user. Look at the install only.
     if (kind === "auto") return { kind: "devin-auto", layout: inspectDevinLayout(slice, io.devin) };
-    return { kind: "devin", check: await inspectDevin(slice, io.devin), terms: slice.termsNotice === DEVIN_TERMS_NOTICE_ID };
+    return { kind: "devin", check: await inspectDevin(slice, io.devin) };
   },
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
@@ -699,8 +698,6 @@ export const runDoctor = async (
             row("agy version:", version ?? "unavailable"),
             row("agy sign-in:", "not checked"),
             row("agy start self-check:", status),
-            row("agy data flow:", "prompts go to Google through agy"),
-            row("agy terms:", AGY_TERMS_URL),
             row("agy tool prevention:", "live check not done"),
             ...AGY_CONTROL_MATRIX.map(({ id, toolClass, status }) => row("", `${id}. ${toolClass}: ${status}`)),
           ],
@@ -717,7 +714,7 @@ export const runDoctor = async (
         return { lines: [row("devin auth:", `${pc.dim("auto (no block)")}; ${found}`)], failed: false, credentialUsable: false };
       }
       case "devin": {
-        const { check: { binaryPath, version, signIn, managed }, terms } = inspection;
+        const { binaryPath, version, signIn, managed } = inspection.check;
         const lines: string[] = [];
         if (!version.ok && version.error.code === "state_in_repository") {
           lines.push(row("devin state:", failStr(`FAIL (${devinErrorReply(version.error).text})`)));
@@ -731,7 +728,6 @@ export const runDoctor = async (
           }[signIn]));
         }
         if (managed) lines.push(row("devin system:", `Note: ${DEVIN_SYSTEM_FILE} can set the host, the account and the proxy.`));
-        if (!terms) lines.push(row("devin terms:", pc.yellow("WARN You turned this route on without the login step. Cognition can suspend your Devin account without notice. Run `subswitch login devin` to read the terms.")));
         return { lines, failed: !version.ok || signIn === "signed out", credentialUsable: signIn === "signed in" };
       }
       case "not-opted-in": return {

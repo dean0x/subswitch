@@ -8,7 +8,7 @@ export const AGY_HEADER_BYTES = 256;
 export const AGY_VERSION_MAX_BYTES = 256;
 export const AGY_VERSION_TIMEOUT_MS = 5_000;
 export const AGY_MIN_VERSION = [1, 6, 1] as const;
-export const AGY_TERMS_URL = "https://antigravity.google/terms";
+const AGY_TERMS_URL = "https://antigravity.google/terms";
 export const AGY_LOGIN_COMMAND = "subswitch login agy";
 
 export const AGY_TERMS_NOTICE = [

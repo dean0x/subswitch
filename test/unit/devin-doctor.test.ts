@@ -13,7 +13,6 @@ import { cliChildFolders } from "../helpers/cli-child.js";
 import { prepareDevinFake } from "../helpers/devin-fake-acp.js";
 
 const system = "/Library/Application Support/Devin/system.json";
-const terms = "You turned this route on without the login step. Cognition can suspend your Devin account without notice. Run `subswitch login devin` to read the terms.";
 const current = "2026-12-22";
 const fixture = async (t: TestContext, scenario = "leg:plain", managed = false) => {
   const { home, configFile } = await cliChildFolders();
@@ -147,15 +146,14 @@ for (const [code, scenario] of [["binary_missing", "leg:plain"], ["launcher_unve
   });
 }
 
-it("TP-141 TP-158 notes the system file by presence and keeps the exit code for terms", async t => {
+it("TP-141 TP-158 notes the system file by presence and shows no terms row", async t => {
   const f = await fixture(t, "leg:plain", true);
   for (const termsNotice of [undefined, "old", current]) {
     const r = await f.run({ enabled: true, termsNotice });
     assert.ok(r.rows.some(line => line.startsWith("devin.binary:") && line.includes(f.binary)));
     assert.match(r.rows.find(line => line.startsWith("devin version:")) ?? "", /3000\.17\.27/);
     assert.match(r.rows.find(line => line.startsWith("devin system:")) ?? "", /system\.json.*host, the account and the proxy/);
-    const warning = r.rows.find(line => line.startsWith("devin terms:"));
-    assert.equal(warning?.replace(/^devin terms:\s+WARN /, ""), termsNotice === current ? undefined : terms);
+    assert.equal(r.rows.some(line => line.startsWith("devin terms:")), false);
     assert.equal(r.exit, 0);
   }
   assert.equal(f.presence.mock.calls.filter(call => call.arguments[0] === system).length, 3);
