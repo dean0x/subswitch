@@ -22,18 +22,38 @@ it("lists login and refuses unknown names, extra arguments and invalid flags wit
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   const help = await runCliChild(folders, ["--help"]);
   assert.equal(help.code, 0);
-  for (const name of ["zai", "agy", "devin"]) assert.ok(help.stdout.includes(`  login ${name} [--accept-terms]\n`), name);
+  for (const name of ["zai", "agy"]) assert.ok(help.stdout.includes(`  login ${name} [--accept-terms]\n`), name);
+  assert.ok(help.stdout.includes("  login devin\n"));
   for (const args of [
     ["never-echo-name"], ["zai", "never-echo-extra"], ["zai", "--never-echo-flag"], ["agy", "--never-echo-flag"], ["devin", "--never-echo-flag"],
   ]) {
     const result = await runCliChild(folders, ["login", ...args]);
     assert.equal(result.code, 1);
     assert.equal(result.stderr, "subswitch: Accepted login commands: subswitch login zai [--accept-terms]; "
-      + "subswitch login agy [--accept-terms]; subswitch login devin [--accept-terms].\n");
+      + "subswitch login agy [--accept-terms]; subswitch login devin.\n");
     assert.doesNotMatch(result.stderr + result.stdout, /never-echo/);
   }
   assert.equal(await readFile(folders.configFile, "utf8"), "{}");
   assert.deepEqual(await readExecLog(folders), Array.from({ length: 6 }, () => "preload"));
+});
+
+it("prints one line for the Devin login and reads no config", async (t) => {
+  const folders = await fixture(t);
+  const config = join(folders.configHome, "explicit.json");
+  await mkdir(folders.configHome);
+  await writeFile(config, "not a config");
+  const options = { env: { PATH: folders.home, SUBSWITCH_CONFIG: config }, recordFsUnder: folders.configHome };
+  for (const args of [["login", "devin"], ["login", "devin", "--accept-terms"]]) {
+    const result = await runCliChild(folders, args, options);
+    assert.deepEqual([result.code, result.stdout, result.stderr],
+      [0, "Nothing to do: this route is on, unless `providers.devin.enabled` is `false`.\n", ""]);
+  }
+  assert.deepEqual(await readExecLog(folders), ["preload", "preload"]);
+  assert.equal(await readFile(config, "utf8"), "not a config");
+
+  const control = await runCliChild(folders, ["login", "agy", "--accept-terms"], options);
+  assert.equal(control.code, 1);
+  assert.ok((await readExecLog(folders)).includes(`fs.openSync ${config}`), "The record shows a config read");
 });
 
 it("requires explicit terms consent on non-TTY input and saves only the opt-in", async t => {

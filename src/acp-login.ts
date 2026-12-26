@@ -17,7 +17,6 @@ export interface AcpLoginProfile {
   readonly question: string;
   readonly configName: string;
   readonly configBlock: Parameters<typeof planLoginConfig>[1];
-  readonly preflight?: () => Result<void, string>;
   readonly checkVersion: (config: Config) => Promise<Result<{ readonly binaryPath: string; readonly version: string }, string>>;
   readonly closingLines: (binaryLabel: string, version: string) => readonly string[];
 }
@@ -26,21 +25,15 @@ const label = (path: string): string => JSON.stringify(path).replace(CONTROL_CHA
 
 export const runAcpLogin = async (flags: ReadonlySet<string>, deps: AcpLoginDeps, profile: AcpLoginProfile): Promise<number> => {
   const refuse = (message: string): number => { deps.write(message); return 1; };
-  const readCurrent = async () => {
-    const path = selectLoginConfigPath(deps);
-    return path.ok ? readLoginConfig(path.value, deps) : path;
-  };
-  const beforeNotice = profile.preflight === undefined ? undefined : await readCurrent();
-  if (beforeNotice?.ok === false) return refuse(beforeNotice.error);
-  const ready = profile.preflight?.();
-  if (ready?.ok === false) return refuse(ready.error);
   deps.write(profile.notice);
   if (!flags.has(ACCEPT_TERMS)) {
     if (!deps.isTTY) return refuse(`Login needs a terminal. Use ${ACCEPT_TERMS} to accept the terms without a terminal.`);
     if (!await acceptsTerms(await deps.prompts(), profile.question)) return refuse(NOTHING_CHANGED);
   }
 
-  const current = beforeNotice ?? await readCurrent();
+  const selected = selectLoginConfigPath(deps);
+  if (!selected.ok) return refuse(selected.error);
+  const current = await readLoginConfig(selected.value, deps);
   if (!current.ok) return refuse(current.error);
   const version = await profile.checkVersion(current.value.config);
   if (!version.ok) return refuse(version.error);

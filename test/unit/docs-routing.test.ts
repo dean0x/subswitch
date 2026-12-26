@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -8,14 +7,10 @@ import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
 import { claudeModel, claudeResolver } from "../../src/claude-models.js";
 import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
 import { FileConfigSchema, providerState } from "../../src/config.js";
-import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
+import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
-import { runDevinLogin } from "../../src/devin-login.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js";
-import { makeRealFsDeps } from "../../src/init.js";
-import { ACCEPT_TERMS } from "../../src/login-config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
-import { cliChildFolders } from "../helpers/cli-child.js";
 
 const REPO = new URL("../../", import.meta.url);
 const readPage = (page: string): string => readFileSync(new URL(page, REPO), "utf8");
@@ -250,7 +245,7 @@ const homebrewEffect = "Another admin user of the same Mac can replace the Devin
 
 it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
   assert.equal(providerState("devin", { optedIn: false }).kind, "auto");
-  assertClaims(devinHeading, ["The route is on by default.", `subswitch login devin [${ACCEPT_TERMS}]`,
+  assertClaims(devinHeading, ["The route is on by default.", "`subswitch login devin` has no step to do",
     "`devin auth login`", "does not check the Devin sign-in", `Devin CLI ${DEVIN_MIN_VERSION.join(".")} or later`,
     "`providers.devin.enabled` to `true`",
     "`subswitch doctor` shows a terms reminder for a config with a Devin block", homebrewEffect]);
@@ -259,30 +254,26 @@ it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
   assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
 });
 
-it("TP-148 and TP-180 keep the Devin page in sync with the login notice", async t => {
-  const { home, configFile } = await cliChildFolders();
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const lines: string[] = [];
-  const unexpected = () => assert.fail("The notice must not need a terminal or start Devin");
-  const result = await runDevinLogin(new Set(), {
-    platform: process.platform, cwd: home, env: { SUBSWITCH_CONFIG: configFile }, isTTY: false,
-    fs: makeRealFsDeps({ privateTarget: true }), validateConfig: () => true, serviceConfigPath: () => undefined,
-    prompts: unexpected, store: unexpected, readBack: unexpected, checkAgyVersion: unexpected,
-    write: line => lines.push(line), devin: { stateDir: home, runner: unexpected },
-  });
-  assert.equal(result, 1);
-  const notice = lines[0]?.split("\n") ?? [];
-  assert.ok(notice.length >= 13, "Login must print the complete terms notice before it asks for consent");
-  for (const line of notice) {
-    if (line.startsWith("A new Devin CLI version")) assert.ok(policy.includes(line), `SECURITY: missing ${line}`);
-    else if (line.startsWith("All tool results") || line.startsWith("One message") || line.startsWith("These two times")) {
-      assertClaims(devinLimits, [line]);
-    } else if (line.startsWith("This route is experimental")) {
-      const [first = "", rest = ""] = line.split(". ");
-      for (const text of [section("## Devin (per-conversation route)"), policy]) assert.ok(text.includes(`**${first}.** ${rest}`));
-    } else assertClaims(devinTerms, [line]);
-  }
-  assertClaims(devinTerms, ["2026-11-16", "2026-06-30", '7.2', '"at any time without notice"']);
+it("TP-148 and TP-180 keep the Devin terms, data and limit statements in the docs", () => {
+  const experimental = "**This route is experimental.** A change in the Devin CLI can stop a chat at any time.";
+  for (const text of [section(devinHeading), policy]) assert.ok(text.includes(experimental), experimental);
+  assert.ok(policy.includes("A new Devin CLI version can change a control before Subswitch tests it."));
+  assertClaims(devinTerms, [
+    "Subswitch runs your own unmodified Devin CLI.",
+    "Cognition does not say if this use is permitted. Two clauses can apply:",
+    'Platform Terms 2.3(iii) forbids to "use the Services to create or develop any competing products or services".',
+    'The Acceptable Use Policy forbids use "as a part of any effort to compete with us or build a competitive product".',
+    "Cognition can suspend or end your access without notice. The risk stays with your Devin account.",
+    "The full Claude Code request text, CLAUDE.md files, tool descriptions and tool results go to Cognition through Devin.",
+    "Extra usage and auto-reload on your account can cost money. Subswitch can not see them.",
+    "https://cognition.com/legal/platform-terms-of-service", "https://cognition.com/aup",
+    "2026-11-16", "2026-06-30", '7.2', '"at any time without notice"',
+  ]);
+  assertClaims(devinLimits, [
+    `All tool results of one reply must come back in about ${DEVIN_DEFAULT_HOLD_MS / 1_000} s by default. This time includes each permission prompt. Subagents and long builds often take longer.`,
+    `One message can run for at most ${DEVIN_DEFAULT_MESSAGE_MS / 60_000} minutes and at most ${DEVIN_MAX_MESSAGE_CALLS} tool calls. Then the Devin conversation ends.`,
+    "These two times are defaults.",
+  ]);
 });
 
 it("TP-82 and TP-180 state Devin model checks, late results, and configurable limits", () => {

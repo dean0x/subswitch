@@ -926,7 +926,6 @@ const main = async (): Promise<void> => {
         validateConfig: config => vetConfig(config, noopLogger).ok,
         serviceConfigPath: () => process.platform === "darwin" && uid !== undefined ? installedServiceConfigPath(home, uid) : undefined,
         checkAgyVersion: binaryPath => checkAgyLoginVersion(binaryPath, home, process.env),
-        devin: devinCommandDeps(home, process.env),
       });
       return;
     }

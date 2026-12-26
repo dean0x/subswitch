@@ -8,14 +8,13 @@ Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
 
 1. Install the [native Devin CLI](https://docs.devin.ai/cli) with curl or Homebrew (`brew install --cask devin-cli`). Use Devin CLI 3000.17.27 or later.
 2. Sign in with `devin auth login`. If you install the CLI or sign in after a failed start, wait 30 s before you retry.
-3. Use `subswitch login devin [--accept-terms]` and accept the notice. With `--accept-terms`, the command prints the notice but does not ask for a reply.
 
 After an update, stop the old relay and start it again before you turn on Devin.
 For the login service, use the [service restart command](../cli.md#macos-login-service).
 An old relay can refuse the new config or send a `devin:` request to Anthropic.
 
-Subswitch checks the executable and version before it saves the config. The command does not check the Devin sign-in.
-Alternatively, set `providers.devin.enabled` to `true` in an [accepted config file](../../SECURITY.md#devin-cli-sign-in).
+`subswitch login devin` has no step to do. It prints one line and does not check the Devin sign-in.
+You can also set `providers.devin.enabled` to `true` in an [accepted config file](../../SECURITY.md#devin-cli-sign-in).
 Without a current notice record, `subswitch doctor` shows a terms reminder for a config with a Devin block.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 
