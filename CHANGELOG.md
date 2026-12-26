@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The README is a short overview. The setup, limits, terms and data notes of each provider are in [docs/providers.md](docs/providers.md) and the pages that it links.
+
 ## [0.17.1] - 2026-12-25
 
 ### Changed
@@ -38,7 +44,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   All tool results of one reply must come back in about 90 s by default, with each permission prompt.
   One message can run for at most 30 minutes and at most 256 tool calls.
   The route refuses pictures, documents, stop sequences and forced tool choices.
-  See [Devin setup](README.md#devin-per-conversation-route) and the [live check status](README.md#devin-tool-controls-and-live-status). The live check is not complete.
+  See [Devin setup](docs/providers/devin.md#devin-per-conversation-route) and the [live check status](docs/providers/devin.md#devin-tool-controls-and-live-status). The live check is not complete.
 - The text output of `subswitch doctor` warns if an alias of your own, or its target, starts with `devin:`. Such an alias now selects the Devin route.
 - The `ollama:` route accepts Ollama 0.40.26. No live run with this version has been done yet.
 
@@ -58,7 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   If your plan does not offer the model, the error names the model and the listed models of the same tier.
 - If `agy` tries a tool of its own, the turn stops with one error that gives the reason. Subswitch does not start `agy` again for the repeat that Claude Code sends after an error in an open stream.
 - The `agy` live check ran three times and has not passed as a whole yet. In the third check, text, cancel and Read calls passed.
-  The run with a blocked web search was not confirmed on the Claude Code side. Two tool calls at the same time have no live proof. Prevention remains unknown for every class in the [control matrix](README.md#agy-tool-controls-and-live-status).
+  The run with a blocked web search was not confirmed on the Claude Code side. Two tool calls at the same time have no live proof. Prevention remains unknown for every class in the [control matrix](docs/providers/agy.md#agy-tool-controls-and-live-status).
   Treat the route as experimental until that check passes.
 - Subswitch accepts Node, Subswitch and Ollama from the standard Homebrew folders for these new routes.
   Another admin user of the same Mac can replace these programs. See [Homebrew programs](SECURITY.md#homebrew-programs).
@@ -87,7 +93,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   If you used this route:
   1. Run `subswitch doctor`. It lists each agent that names a removed Gemini model.
   2. Change these names in your agent files. To continue with Gemini models, run `subswitch login agy` and use `agy:` names, such as `agy:hydrogen`.
-     This is a different route and it is experimental. See [agy](README.md#agy-per-turn-route).
+     This is a different route and it is experimental. See [agy](docs/providers/agy.md#agy-per-turn-route).
   3. Before you start the new relay, remove each `gemini:` fallback from your enabled `primary` rules. The relay does not start with such a rule.
   4. Remove `gemini:` targets from `modelRedirects`, and remove the `providers.gemini` block. They have no effect.
 
@@ -102,7 +108,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   The public API limit is 1,500 pictures per request. The relay does not count pictures against that limit.
   The limits of the Codex plan are not confirmed. More than 1,500 replaced blocks in one request cause HTTP 400.
   A damaged picture or an animated GIF can fail on each turn. Go back to a turn before the picture or use `/clear`.
-  See [Pictures on the Codex route](README.md#pictures-on-the-codex-route) for the recovery in a subagent or after a fallback.
+  See [Pictures on the Codex route](docs/providers/codex.md#pictures-on-the-codex-route) for the recovery in a subagent or after a fallback.
   On 2026-12-23, a live check with two requests passed for pictures in a user message and in an error tool result.
 - If the relay reads an `ollama:` model on a `POST` path that starts with `/v1/messages`, the request stays on this computer.
   This rule also applies when the route is off.
@@ -373,7 +379,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   config and use `cursor:<model-id>` with your Cursor CLI sign-in. Models outside
   the base pool need `providers.cursor.allowPaidModels: true`. The route supports
   streamed and JSON replies and tool-result continuation. The Codex client does not
-  use this route. See [Cursor (CLI)](README.md#cursor-cli) for setup and limits.
+  use this route. See [Cursor (CLI)](docs/providers/grok.md#cursor-cli) for setup and limits.
 - Set `modelRedirects` in the user config to send an exact Claude Code model name to Codex, Kimi or Together.
   Run `subswitch doctor` before you restart the relay. Together rules require `metered: true`.
   A live check covered one Codex target (`codex:gpt-6.2-sol`) with one main turn and one subagent turn.

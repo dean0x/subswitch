@@ -3,7 +3,7 @@
 The instructions below cover the existing Claude Code → OpenAI direction.
 
 Steps 1 to 4 check the default routes against the real Claude Code CLI and upstreams.
-Turn off [model redirects](../README.md#model-redirect) before these steps.
+Turn off [model redirects](../docs/redirects.md#model-redirect) before these steps.
 Run the steps in order.
 
 ## 1. Start the proxy

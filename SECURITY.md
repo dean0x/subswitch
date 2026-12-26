@@ -70,6 +70,26 @@ Defense-in-depth controls built into the proxy:
   and every timeout are explicitly bounded (see `subswitch.config.example.json`).
 - **No telemetry.** subswitch makes no analytics or telemetry calls of its own.
 
+## Loopback `Host`/`Origin` gate
+
+subswitch listens on `127.0.0.1` and requires no authentication, so reachability is
+its only access control, and DNS rebinding defeats reachability. A web page served
+from `http://evil.test:4141` whose name resolves to `127.0.0.1` is *same-origin*
+with the proxy as far as the browser is concerned: it can send requests **and read
+the responses**, including Codex completions billed to your ChatGPT subscription.
+The one thing that page cannot change is the `Host` header, which names the domain
+the page was loaded from rather than the address it resolved to. So every request
+is checked before it is routed: the `Host` must name a loopback address
+(`localhost`, `::1`, or any `127.0.0.0/8` address in dotted-quad form), and an
+`Origin` header, when present, must be a loopback origin. The relay returns HTTP 403 for other values.
+It uses an Anthropic error body, or an OpenAI error body for the old Codex address.
+The relay sends nothing upstream and does not use provider credentials. This rule also applies to `/__subswitch/*`.
+Clients that talk to the proxy directly (Claude Code, `curl`) send a loopback
+`Host` and no `Origin` at all, so they are unaffected, and a page served from
+another loopback port keeps working: the gate stops the cross-site case, not
+local development. For the same reason, the gate does not stop a local process: any
+process on the machine can send a Together request that spends your Together key.
+
 ## Homebrew programs
 
 On macOS, Homebrew lets each admin user write to its shared folders.
@@ -140,9 +160,9 @@ token to the user's own API key. Direct requests need a `providers.together` blo
 A Together model name can use the `together:<model-id>` form. It can also be one of the
 four registered ids that SubSwitch offers:
 `deepseek-ai/DeepSeek-V4.1-Flash-1017`, `zai-org/GLM-5.3`, `zai-org/GLM-5.3-Flash` and
-`moonshotai/Kimi-K3.1-Pro`. The README lists the family names and two older ids that Together stops. A registered id
+`moonshotai/Kimi-K3.1-Pro`. The [Together models](docs/providers/together.md#together-models) section lists the family names and two older ids that Together stops. A registered id
 or family name uses the user's Together balance, the same as `together:<id>`.
-A [model redirect](README.md#model-redirect) to Together can also use the key and requires `metered: true`.
+A [model redirect](docs/redirects.md#model-redirect) to Together can also use the key and requires `metered: true`.
 No other destination or fallback uses the key.
 Claude Code is the only supported client for this route. This section describes the
 configured behavior; a live check against the Together API is not done yet
@@ -216,7 +236,7 @@ reasoning stays in bounded process memory and is never sent to the client.
 
 ## Z.ai Coding Plan key
 
-The [Z.ai setup](README.md#zai-glm-coding-plan) turns on this route in the user or explicit config. A project config cannot turn it on.
+The [Z.ai setup](docs/providers/zai.md#zai-glm-coding-plan) turns on this route in the user or explicit config. A project config cannot turn it on.
 The key comes from `SUBSWITCH_ZAI_API_KEY` or the Subswitch macOS Keychain item. The key stays out of the config, native client environments, logs, and replies.
 The relay sends the key only to `api.z.ai` over HTTPS on port 443. Requests identify Subswitch, not Claude Code.
 Any local process that can use the relay can use this route after opt-in. The conversation goes to Z.ai, including tool results and images.
@@ -227,8 +247,8 @@ The relay does not switch to another provider when Z.ai fails.
 Without a `providers.kimi` block, a Kimi request uses the global sign-in.
 Set `providers.kimi.enabled: false` to turn the route off. Mainland China requires the user config block.
 Claude Code is the only supported client for this route. The tests use simulated Kimi servers.
-The [Kimi model notes](README.md#kimi-models) describe the live checks.
-The README [Known limitations](README.md#known-limitations) section gives its result.
+The [Kimi model notes](docs/providers/kimi.md#kimi-models) describe the live checks.
+The [Known limitations](docs/limits.md#known-limitations) section gives its result.
 
 **Sign-in file.** The user signs in with `kimi login` in their own Terminal. SubSwitch
 never runs the Kimi CLI and never starts a sign-in. It reads the Kimi CLI sign-in file of
@@ -259,7 +279,7 @@ hosts or select another sign-in file. The region selects the hosts from a fixed 
 A host, port or file name that does not match the region fails at load, and the block
 has no opt-in for other hosts. A loopback URL passes the config load but prevents relay startup.
 
-**Fallback.** A missing or expired Kimi sign-in gives a local error. Only a model call that returns HTTP 401 can qualify for a configured [`authFallbacks` switch](README.md#switch-to-claude-when-a-provider-sign-in-fails).
+**Fallback.** A missing or expired Kimi sign-in gives a local error. Only a model call that returns HTTP 401 can qualify for a configured [`authFallbacks` switch](docs/redirects.md#switch-to-claude-when-a-provider-sign-in-fails).
 
 **Local access and data.** Any local process can send Kimi requests through the proxy,
 and they use the user's Kimi plan. Each Kimi request sends the conversation to Kimi,
@@ -283,7 +303,7 @@ from sending files that your account can read.
 **Local files.** SubSwitch removes the private config folder with its chat workspace.
 The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
 under your home, outside the workspace config. SubSwitch cannot remove either.
-See [Cursor data and local access](README.md#cursor-data-and-local-access).
+See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-access).
 
 ## Devin CLI sign-in
 
@@ -291,7 +311,7 @@ The route is off by default. **This route is experimental.** A change in the Dev
 Use the default user config or a user config outside a repository.
 `XDG_CONFIG_HOME` selects the user config folder. `SUBSWITCH_CONFIG` selects a file.
 A project config or a file named `subswitch.config.json` cannot set `providers.devin`.
-No environment variable sets a Devin provider key directly. See [Devin setup and terms](README.md#devin-per-conversation-route).
+No environment variable sets a Devin provider key directly. See [Devin setup and terms](docs/providers/devin.md#devin-per-conversation-route).
 
 **Local controls.** The CLI uses a private home and config, a read-only workspace, and its usual data folder for sign-in.
 The relay disables imports from other tools, including Claude Code. The start checks saw no imported hook or MCP server.
@@ -344,10 +364,10 @@ Another admin user of the same Mac can replace the Devin CLI from Homebrew.
 
 **Local files.** Devin puts its session store at `sessions/cli/` in the private folder.
 The private chat folder is `<stateDir>/devin/<port>/<uuid>`.
-The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [record fields](README.md#devin-usage-records).
-See the [state folder location](README.md#cursor-data-and-local-access).
+The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [record fields](docs/providers/devin.md#devin-usage-records).
+See the [state folder location](docs/providers/grok.md#cursor-data-and-local-access).
 The CLI downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
-See [start time and download size](README.md#devin-models-and-message-limits).
+See [start time and download size](docs/providers/devin.md#devin-models-and-message-limits).
 
 On a normal end, the relay removes the private folder after the process group stops.
 Files outside the private folder can stay on disk. The real Devin data folder was not checked for new files.
