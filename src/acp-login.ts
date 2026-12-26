@@ -1,7 +1,7 @@
 import type { Config } from "./config.js";
 import {
   ACCEPT_TERMS, NOTHING_CHANGED, acceptsTerms, otherServiceConfig, planLoginConfig, readLoginConfig, saveLoginConfig, selectLoginConfigPath,
-  type LoginConfigDeps, type LoginPrompts, type LoginSourceCheck,
+  type LoginConfigDeps, type LoginPrompts,
 } from "./login-config.js";
 import { CONTROL_CHARS } from "./logger.js";
 import type { Result } from "./result.js";
@@ -17,7 +17,7 @@ export interface AcpLoginProfile {
   readonly question: string;
   readonly configName: string;
   readonly configBlock: Parameters<typeof planLoginConfig>[1];
-  readonly preflight?: { readonly source: LoginSourceCheck; readonly check: () => Result<void, string> };
+  readonly preflight?: () => Result<void, string>;
   readonly checkVersion: (config: Config) => Promise<Result<{ readonly binaryPath: string; readonly version: string }, string>>;
   readonly closingLines: (binaryLabel: string, version: string) => readonly string[];
 }
@@ -27,12 +27,12 @@ const label = (path: string): string => JSON.stringify(path).replace(CONTROL_CHA
 export const runAcpLogin = async (flags: ReadonlySet<string>, deps: AcpLoginDeps, profile: AcpLoginProfile): Promise<number> => {
   const refuse = (message: string): number => { deps.write(message); return 1; };
   const readCurrent = async () => {
-    const path = selectLoginConfigPath(deps, profile.preflight?.source);
+    const path = selectLoginConfigPath(deps);
     return path.ok ? readLoginConfig(path.value, deps) : path;
   };
   const beforeNotice = profile.preflight === undefined ? undefined : await readCurrent();
   if (beforeNotice?.ok === false) return refuse(beforeNotice.error);
-  const ready = profile.preflight?.check();
+  const ready = profile.preflight?.();
   if (ready?.ok === false) return refuse(ready.error);
   deps.write(profile.notice);
   if (!flags.has(ACCEPT_TERMS)) {
@@ -45,14 +45,9 @@ export const runAcpLogin = async (flags: ReadonlySet<string>, deps: AcpLoginDeps
   const version = await profile.checkVersion(current.value.config);
   if (!version.ok) return refuse(version.error);
   const { path } = current.value;
-  const source = profile.preflight?.source;
-  const checked = source?.check(path, false);
-  if (checked?.ok === false) return refuse(checked.error);
   const content = planLoginConfig(current.value, profile.configBlock, profile.configName, deps);
   if (!content.ok) return refuse(content.error);
-  const saved = await saveLoginConfig(current.value, content.value, deps, source === undefined ? {} : {
-    beforeCommit: async () => source.check(path, false),
-  });
+  const saved = await saveLoginConfig(current.value, content.value, deps);
   if (!saved.ok) return refuse(saved.error);
 
   deps.write(`Subswitch config: ${path}`);

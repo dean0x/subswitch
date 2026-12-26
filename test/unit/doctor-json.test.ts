@@ -45,8 +45,7 @@ const setTimer: KeychainReaderDeps["setTimer"] = (expire, ms) => {
 };
 
 const config = (providers: object = {}) => {
-  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }),
-    checkDevinSource: () => ok(undefined) });
+  const result = loadConfig({ globalConfigPath: false, configPath: join(home, "subswitch.json"), readFile: () => JSON.stringify({ providers }) });
   assert.ok(result.ok);
   return result.value;
 };

@@ -3,7 +3,6 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
 import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS } from "./devin-contract.js";
-import { checkDevinConfigSource, DEVIN_CONFIG_KEY, devinConfigSourceRefusal } from "./devin-config-source.js";
 import { isEnoent, readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
 import type { ProxyError } from "./errors.js";
 import type { LogLevel } from "./logger.js";
@@ -1390,8 +1389,6 @@ export interface LoadConfigOptions {
   readonly configPath?: string;
   /** Optional text reader. Its UTF-8 byte length must not exceed MAX_CONFIG_BYTES. */
   readonly readFile?: (path: string) => string;
-  /** Pair a custom reader with the same source check, or refuse Devin settings. */
-  readonly checkDevinSource?: typeof checkDevinConfigSource;
   /** Injectable environment variable map. Defaults to `process.env`. Used by tests. */
   readonly env?: Record<string, string | undefined>;
   readonly globalConfigPath?: string | false;
@@ -1608,18 +1605,6 @@ function ollamaConfigAliasError(raw: unknown, path: string): LoadConfigError | u
     }
   }
   return undefined;
-}
-
-function devinSourceError(path: string, project: boolean, options: LoadConfigOptions): LoadConfigError | undefined {
-  const check = options.checkDevinSource ?? (options.readFile === undefined || project ? checkDevinConfigSource : undefined);
-  const failed = () => devinConfigSourceRefusal(path, "Subswitch could not check the config source");
-  try {
-    const result = check?.(path, project);
-    if (result?.ok && !project) return undefined;
-    return { kind: "translate", reason: "schema", message: result === undefined || result.ok ? failed() : result.error };
-  } catch {
-    return { kind: "translate", reason: "schema", message: failed() };
-  }
 }
 
 function validUserAliases(raw: unknown): Readonly<Record<string, string>> {
@@ -1840,22 +1825,10 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     }
   }
 
-  if (!isProject && isPlainObject(raw) && hasOwnPath(raw, DEVIN_CONFIG_KEY)) {
-    const sourceError = devinSourceError(resolvedPath, false, options);
-    if (sourceError !== undefined) return err(sourceError);
-  }
-
   const project = isProject && isPlainObject(raw) ? raw : undefined;
   const matched = project === undefined ? [] : PROJECT_REFUSED_KEYS.filter(path => hasOwnPath(project, path));
   // Name only the outermost refused key: a whole-block key covers its own sub-keys.
   const forbidden = matched.filter(path => !matched.some(outer => path.startsWith(`${outer}.`)));
-  const projectError = `${forbidden.join(", ")} not allowed in project configuration at ${resolvedPath}.`;
-  if (forbidden.includes(DEVIN_CONFIG_KEY)) {
-    const sourceError = devinSourceError(resolvedPath, true, options);
-    if (sourceError !== undefined) return err(forbidden.length === 1 ? sourceError : {
-      ...sourceError, message: `${projectError} ${sourceError.message}`,
-    });
-  }
 
   const aliasError = ollamaConfigAliasError(raw, resolvedPath);
   if (aliasError !== undefined) return err(aliasError);
@@ -1863,7 +1836,8 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
     return err({
       kind: "translate",
       reason: "schema",
-      message: `${projectError} Put these keys in the user configuration at ${globalPath ?? userConfigPath(env, options.homeDir)} ` +
+      message: `${forbidden.join(", ")} not allowed in project configuration at ${resolvedPath}. ` +
+        `Put these keys in the user configuration at ${globalPath ?? userConfigPath(env, options.homeDir)} ` +
         `or select a file with SUBSWITCH_CONFIG.`,
     });
   }
@@ -1889,10 +1863,6 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
       try { global = JSON.parse(globalFile.value); }
       catch { return err({ kind: "translate", reason: "parse", message: `malformed JSON in ${globalPath} — fix or delete the file` }); }
       if (!isPlainObject(global)) return err({ kind: "translate", reason: "parse", message: `configuration at ${globalPath} must be a JSON object` });
-      if (hasOwnPath(global, DEVIN_CONFIG_KEY)) {
-        const sourceError = devinSourceError(globalPath, false, options);
-        if (sourceError !== undefined) return err(sourceError);
-      }
       const userAliasError = ollamaConfigAliasError(global, globalPath);
       if (userAliasError !== undefined) return err(userAliasError);
       sources.unshift({ path: globalPath, raw: global });

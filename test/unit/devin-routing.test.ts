@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { checkDevinConfigSource } from "../../src/devin-config-source.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { formatServeProviderBanner } from "../../src/cli-report.js";
 import { aliasesByProvider, loadConfig } from "../../src/config.js";
@@ -102,7 +101,6 @@ for (const enabled of [false, true]) {
 
 it("TP-123 the ACP banner names Devin without changing the agy label", () => {
   const loaded = loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {},
-    checkDevinSource: (path, project) => checkDevinConfigSource(path, project, () => "/fixture"),
     readFile: () => '{"providers":{"agy":{},"devin":{"enabled":true}}}' });
   assert.ok(loaded.ok);
   assert.match(formatServeProviderBanner(loaded.value.config, "agy"), /  → agy CLI$/);

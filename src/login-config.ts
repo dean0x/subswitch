@@ -1,4 +1,3 @@
-import { checkDevinConfigSource, comparableConfigPath } from "./devin-config-source.js";
 import { isAbsolute, join, resolve } from "node:path";
 import { loadConfig, mergeConfigObjects, resolveConfigCandidates, type Config } from "./config.js";
 import { checkSetupConfigKeys, checkSetupConfigText, parseExistingJson, readSetupConfig, type SetupConfigFs } from "./init.js";
@@ -34,29 +33,23 @@ export const acceptsTerms = async (prompts: LoginPrompts, message: string): Prom
   return typeof answer === "string" && answer.trim().toLowerCase() === "yes";
 };
 
-export interface LoginSourceCheck {
-  readonly check: (path: string, project: boolean) => Result<void, string>;
-  readonly refusal: (path: string, reason: string) => string;
-}
+const comparableConfigPath = (path: string, platform: NodeJS.Platform): string =>
+  platform === "darwin" || platform === "win32" ? path.normalize("NFC").toLowerCase() : path;
 
 /** Select the user file or the explicit file. Login never writes the project file. */
-export const selectLoginConfigPath = (deps: LoginConfigDeps, source?: LoginSourceCheck): Result<string, string> => {
+export const selectLoginConfigPath = (deps: LoginConfigDeps): Result<string, string> => {
   const { paths: [path] } = resolveConfigCandidates({ cwd: deps.cwd, env: deps.env, userOnly: true });
   // Do not collapse a parent traversal across a link. The relay opens the selected path as written.
   if (!isAbsolute(path) || path !== resolve(path) || /[\x00-\x1F\x7F-\x9F]/.test(path)) {
-    const message = "Use an absolute Subswitch config file path without dot segments or extra separators";
-    return err(source === undefined ? `${message}.` : source.refusal(JSON.stringify(path), message));
+    return err("Use an absolute Subswitch config file path without dot segments or extra separators.");
   }
   const project = join(deps.cwd, "subswitch.config.json");
   const comparable = (name: string) => comparableConfigPath(name, deps.platform);
-  const isProject = comparable(path) === comparable(project);
-  const checked = source?.check(path, isProject);
-  if (checked?.ok === false) return checked;
-  return isProject ? err(`Cannot write the project config at ${path}.`) : ok(path);
+  return comparable(path) === comparable(project) ? err(`Cannot write the project config at ${path}.`) : ok(path);
 };
 
 const checkConfigText = (path: string, text: string, deps: LoginConfigDeps): Config | undefined => {
-  const loaded = loadConfig({ configPath: path, env: {}, checkDevinSource: checkDevinConfigSource, readFile: () => text });
+  const loaded = loadConfig({ configPath: path, env: {}, readFile: () => text });
   return loaded.ok && deps.validateConfig(loaded.value.config) ? loaded.value.config : undefined;
 };
 

@@ -1,5 +1,4 @@
 import { runAcpLogin } from "./acp-login.js";
-import { checkDevinConfigSource, devinConfigSourceRefusal } from "./devin-config-source.js";
 import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { devinErrorReply } from "./devin-errors.js";
 import { checkDevinState, withDevinCommandFolders } from "./devin-workspace.js";
@@ -31,13 +30,10 @@ export const runDevinLogin = (flags: ReadonlySet<string>, deps: LoginDeps): Prom
     question: "Accept these terms and turn on the Devin route? Type yes to continue.",
     configName: "Devin",
     configBlock: { devin: { enabled: true, termsNotice: DEVIN_TERMS_NOTICE_ID } },
-    preflight: {
-      source: { check: checkDevinConfigSource, refusal: devinConfigSourceRefusal },
-      check: () => {
-        if (devin === undefined) return err(unavailable);
-        const checked = checkDevinState(devin.stateDir);
-        return checked.ok ? checked : err(devinErrorReply(checked.error).text);
-      },
+    preflight: () => {
+      if (devin === undefined) return err(unavailable);
+      const checked = checkDevinState(devin.stateDir);
+      return checked.ok ? checked : err(devinErrorReply(checked.error).text);
     },
     checkVersion: async ({ providers }) => {
       if (devin === undefined) return err(unavailable);
