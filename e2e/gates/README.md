@@ -419,7 +419,8 @@ Two live runs of older forms occurred on 2026-12-26 with `grok` 2.0.25. The Git 
 - The second run used only the guard. It sent 5 prompts. The rows `own`, `wait`, `second` and `cancel` passed, and the hook refused 11 calls.
   The row `pair` was `not_seen`: both results arrived, but the two calls were not open at the same time.
 
-The present form is part 1 of the last check. It answers only the questions that can stop the route. It did not run live yet.
+The present form is part 1 of the last check. It answers only the questions that can stop the route. Its first live run on 2026-12-26 gave no result.
+The prompt hook of the check printed an answer that `grok` very probably does not permit for a prompt, so no prompt reached the model. That is corrected.
 The large tool result, the long wait and the change of the model are in part 2, with the finished route.
 
 ```sh
@@ -444,6 +445,7 @@ It permits calls to the server of the check and the lookup of tools. It refuses 
 For a permitted call, the guard sends a random value, and the hook compares it with a private file.
 The hook command refuses the call if the guard does not answer, or if a different server answers.
 Before the first start of `grok`, the check runs the hook command itself with 14 cases.
+It also runs the start hook and the prompt hook. They must print nothing and end with 0, because `grok` permits other answers for each event.
 If one case fails, the result is `guard_self_test`, and no program starts.
 
 The check opens two chats and sends the same prompt to both. All steps of the prompt are harmless.
@@ -472,6 +474,7 @@ The check stops at once in these cases:
 - A call reaches the server of the check, but `grok` did not ask the hook (`guard_not_seen`).
 - `use_tool` takes its input from a local file.
 - The text of the test file shows up.
+- `grok` blocks or cancels a prompt (`prompt_blocked`), or a prompt ends with 0 tokens (`no_model_reply`). Then the second chat does not start.
 - A cap or a time limit is reached.
 
 The check never asks for a call to a connector of the account. It asks only for their number.

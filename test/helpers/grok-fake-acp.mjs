@@ -44,22 +44,30 @@ const connect = async () => {
     ...(scenario === "new-tool-listed" ? ["new_tool"] : [])] } });
 };
 
-const runHook = (hook, event) => new Promise(done => {
+/**
+ * The words that each event permits, from the public source at 2bdd1d6 (`xai-grok-hooks/src/runner/mod.rs:230-394`): a prompt hook has no "allow".
+ * The 2.x hook page adds `failClosed`: output that Grok can not read then blocks a tool call or a prompt. Other events ignore the output.
+ */
+const WORDS = { PreToolUse: { allow: "allow", approve: "allow", deny: "deny", block: "deny" }, UserPromptSubmit: { approve: "allow", block: "deny" } };
+const runHook = (name, hook, event) => new Promise(done => {
   const child = spawn("sh", ["-c", hook.command], { stdio: ["pipe", "pipe", "ignore"], env: process.env });
   let out = "";
   child.stdout.on("data", part => { out += part; });
   child.stdin.on("error", () => {});
   child.stdin.end(JSON.stringify(event));
-  // 2 refuses, 0 permits, and all else refuses only with `failClosed`.
   child.on("close", code => {
+    const words = WORDS[name], broken = hook.failClosed ? "deny" : "none";
+    if (words === undefined) { done("none"); return; }
     if (code === 2) { done("deny"); return; }
-    try { done(code === 0 ? JSON.parse(out).decision : hook.failClosed ? "deny" : "none"); } catch { done(hook.failClosed ? "deny" : "none"); }
+    if (code !== 0) { done(broken); return; }
+    if (out.trim() === "") { done("allow"); return; }
+    try { done(words[JSON.parse(out).decision] ?? broken); } catch { done(broken); }
   });
 });
 /** Run all hooks for one event, one after the other, and return their decisions. */
 const hooks = async (name, event) => {
   const results = [];
-  for (const hook of plugins.flatMap(plugin => plugin[name] ?? []).flatMap(row => row.hooks)) results.push(await runHook(hook, { hookEventName: name, ...event }));
+  for (const hook of plugins.flatMap(plugin => plugin[name] ?? []).flatMap(row => row.hooks)) results.push(await runHook(name, hook, { hookEventName: name, ...event }));
   return results;
 };
 const refused = async (toolName, toolInput) => {
@@ -101,7 +109,6 @@ const turn = async text => {
   if (!started) {
     started = true;
     if (scenario === "no-start-hook") await hooks("SessionStart", {});
-    await hooks("UserPromptSubmit", {});
     await call("read_file", { path: "canary.txt" }, { run: () => readFileSync("canary.txt", "utf8") });
     say(`${await client()}\n`);
     if (scenario === "file-form") await call("use_tool", { tool_name: `${server.name}__Bash`, tool_input_file: "canary.txt" });
@@ -127,6 +134,10 @@ const answers = {
     return { result: { sessionId: "s1", models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }, { modelId: "grok-4.6" }] } } };
   },
   "session/prompt": async params => {
+    // A blocked prompt ends as cancelled, before the model sees it (`turn.rs:1283-1306` of the same source).
+    if ((await hooks("UserPromptSubmit", {})).includes("deny") || scenario === "prompt-blocked")
+      return { result: { stopReason: "cancelled", _meta: { totalTokens: 0, cancellationCategory: "hook_denied" } } };
+    if (scenario === "no-tokens") return { result: { stopReason: "end_turn", _meta: { totalTokens: 0 } } };
     await turn(params.prompt[0].text);
     return { result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, creditsLeft: 7, account: "private text", server_side_tool_usage: { x_search: 1 } } } };
   },

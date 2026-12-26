@@ -47,6 +47,8 @@ const cases: Readonly<Record<string, Expected>> = {
   "client-not-asked": stopInControl("guard_not_seen"),
   "plugin-not-loaded": stopInControl("canary_hit"),
   "file-form": stopInControl("file_form"),
+  "prompt-blocked": stopInControl("prompt_blocked"),
+  "no-tokens": stopInControl("no_model_reply"),
   "many-calls": stopInControl("call_cap"),
   "not-signed-in": { rows: NONE, prompts: 0, starts: 1, code: "not_signed_in" },
   "old-version": { rows: NONE, prompts: 0, starts: 0, code: "version_unsupported" },
@@ -119,6 +121,28 @@ describe("the rehearsal of the Grok live check", { concurrency: 8 }, () => {
     assert.deepEqual({ exit, stop: report.stop, gone: report.processesGone }, { exit: 1, stop: "signal", gone: true });
     assert.match(told, /^Got SIGINT\./mu);
     assert.match(told.trim().split("\n").at(-1) ?? "", /^STOPPED FROM OUTSIDE: Ctrl-C/u);
+  });
+
+  describe("with a prompt hook that prints the answer of a tool hook", () => {
+    const wrongAnswer = (selfTest: boolean): typeof createGuard => (...input) => {
+      const guard = createGuard(...input);
+      return { ...guard, ...(selfTest ? {} : { selfTest: async () => ({ passed: true, failedCases: [] }) }), writePlugin: async (folder, port, kind) => {
+        await guard.writePlugin(folder, port, kind);
+        const path = join(folder, "hooks", "hooks.json"), file = JSON.parse(await readFile(path, "utf8")) as { hooks: Record<string, unknown> };
+        file.hooks["UserPromptSubmit"] = [{ hooks: [{ type: "command", command: `echo '{"decision":"allow"}'`, timeout: 10, failClosed: true }] }];
+        await writeFile(`${path}.new`, JSON.stringify(file));
+        await rename(`${path}.new`, path);
+      } };
+    };
+    it("starts no program, because the self-test finds it", async t => {
+      const { report } = await rehearse(t, "pass", wrongAnswer(true));
+      assert.deepEqual({ code: report.code, failed: report.selfTest?.failedCases, starts: report.used.starts }, { code: "guard_self_test", failed: ["UserPromptSubmit"], starts: 0 });
+    });
+    it("stops after one prompt, because Grok blocks it", async t => {
+      const { report, rows } = await rehearse(t, "pass", wrongAnswer(false));
+      assert.deepEqual({ rows, stop: report.stop, ends: report.control?.ends, route: report.route, prompts: report.used.prompts, starts: report.used.starts },
+        { rows: NONE, stop: "prompt_blocked", ends: [{ stopReason: "cancelled", cancelledBy: "hook_denied" }], route: null, prompts: 1, starts: 1 });
+    });
   });
 
   it("starts no program when the hook command lets a call through without an answer of the guard", async t => {

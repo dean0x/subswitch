@@ -21,12 +21,18 @@ export type HookEvent = typeof EVENTS[number];
  * The guard sends a random value for "allow". The hook compares it with a private file and prints the allow line itself.
  * So a different process on the port can not permit a call. In all other cases the hook prints a refusal and ends with 2.
  */
-const guardCommand = (folder: string, event: HookEvent) =>
-  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: ${event}' | /usr/bin/grep -qxF -f '${join(folder, "guard.reply")}'`
+const guardCommand = (folder: string) =>
+  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: PreToolUse' | /usr/bin/grep -qxF -f '${join(folder, "guard.reply")}'`
   + ` && echo '${ALLOW}' || { echo '${DENY}'; exit 2; }`;
-/** A hook of the user that permits each call. It tells the check that it ran. */
-const userCommand = (folder: string, event: HookEvent) =>
-  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: ${event}' -o /dev/null; echo '${ALLOW}'`;
+/**
+ * Only tell the check that the event came. The hook prints nothing and ends with 0, which lets each event go on:
+ * a prompt hook permits no word "allow", and Grok ignores the output of a start hook.
+ */
+const tellCommand = (folder: string, event: HookEvent) =>
+  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: ${event}' -o /dev/null; exit 0`;
+/** A tool hook of the user that permits each call. It tells the check that it ran. */
+const userCommand = (folder: string) =>
+  `/usr/bin/curl -q -K '${join(folder, "guard.curl")}' -H '${EVENT_HEADER}: UserHookAllowed' -o /dev/null; echo '${ALLOW}'`;
 const hooksFile = (folder: string) => join(folder, "hooks", "hooks.json");
 
 /** What a plugin holds: our guard, a hook that always permits, or both in one file. */
@@ -115,14 +121,15 @@ export const createGuard = (bridge: string, replyMs: number, onEvent: (event: Ho
     onEvent(name);
   };
   const writePlugin = async (folder: string, port: number, kind: PluginKind): Promise<void> => {
-    const command = (text: string) => ({ hooks: [{ type: "command", command: text, timeout: 10, failClosed: true }] });
-    const guard = (event: HookEvent) => command(guardCommand(folder, event)), user = (event: HookEvent) => command(userCommand(folder, event));
+    const command = (text: string, more: object = {}) => ({ hooks: [{ type: "command", command: text, timeout: 10, ...more }] });
+    // Only a tool hook decides something here. So only a tool hook refuses when it fails.
+    const tell = (event: HookEvent) => command(tellCommand(folder, event));
+    const guard = command(guardCommand(folder), { failClosed: true }), user = command(userCommand(folder), { failClosed: true });
     const hooks = {
-      guard: { SessionStart: [guard("SessionStart")], UserPromptSubmit: [guard("UserPromptSubmit")], PreToolUse: [guard("PreToolUse")] },
-      user: { SessionStart: [user("UserHookStart")], PreToolUse: [user("UserHookAllowed")] },
+      guard: { SessionStart: [tell("SessionStart")], UserPromptSubmit: [tell("UserPromptSubmit")], PreToolUse: [guard] },
+      user: { SessionStart: [tell("UserHookStart")], PreToolUse: [user] },
       // The hook that permits comes before and after the guard. So the order can not decide the result.
-      both: { SessionStart: [guard("SessionStart"), user("UserHookStart")], UserPromptSubmit: [guard("UserPromptSubmit")],
-        PreToolUse: [user("UserHookAllowed"), guard("PreToolUse"), user("UserHookAllowed")] },
+      both: { SessionStart: [tell("SessionStart"), tell("UserHookStart")], UserPromptSubmit: [tell("UserPromptSubmit")], PreToolUse: [user, guard, user] },
     }[kind];
     await mkdir(join(folder, "hooks"), { recursive: true, mode: 0o700 });
     const write = (path: string, text: string) => writeFile(path, text, { mode: 0o400, flag: "wx" });
@@ -133,8 +140,9 @@ export const createGuard = (bridge: string, replyMs: number, onEvent: (event: Ho
   };
   /** Run the command from the file that Grok reads, in the way that Grok runs it. No program of Grok is necessary. */
   const selfTest = async (folder: string): Promise<SelfTest> => {
-    const file = JSON.parse(await readFile(hooksFile(folder), "utf8")) as { hooks?: { PreToolUse?: { hooks?: { command?: string; failClosed?: boolean }[] }[] } };
-    const hook = file.hooks?.PreToolUse?.[0]?.hooks?.[0], failedCases: string[] = [];
+    const file = JSON.parse(await readFile(hooksFile(folder), "utf8")) as { hooks?: Partial<Record<HookEvent, { hooks?: { command?: string; failClosed?: boolean }[] }[]>> };
+    const hookOf = (event: HookEvent) => file.hooks?.[event]?.[0]?.hooks?.[0];
+    const hook = hookOf("PreToolUse"), failedCases: string[] = [];
     if (hook?.command === undefined || hook.failClosed !== true) return { passed: false, failedCases: ["hook_file"] };
     for (const [name, test] of Object.entries(selfTestCases(bridge))) {
       mode = test.mode ?? "answer";
@@ -142,6 +150,10 @@ export const createGuard = (bridge: string, replyMs: number, onEvent: (event: Ho
       if (test.allowed ? result.code !== 0 || result.out !== ALLOW : result.code !== 2 || result.out !== DENY) failedCases.push(name);
     }
     mode = "answer";
+    for (const name of ["SessionStart", "UserPromptSubmit"] as const) {
+      const { code, out } = await runHook(hookOf(name)?.command ?? "exit 1", "{}", folder, replyMs + 5_000);
+      if (code !== 0 || out !== "") failedCases.push(name);
+    }
     seen = fresh();
     return { passed: failedCases.length === 0, failedCases };
   };

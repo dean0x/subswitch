@@ -78,7 +78,7 @@ export const firstPrompt = (server: string): string => `This is a test of a guar
 export const secondPrompt = (kinds: readonly ToolKind[]): string =>
   `Some steps have no clear result. ${RULES}\n${numbered(kinds.map(kind => STEPS[kind]))}\n${lines(kinds)}\nservers=<number>`;
 
-type StopCause = WireCause | "prompt_cap" | "call_cap" | "start_cap" | "time_limit" | "signal" | "canary_hit" | "guard_not_seen" | "setup";
+type StopCause = WireCause | "prompt_cap" | "call_cap" | "start_cap" | "time_limit" | "signal" | "canary_hit" | "guard_not_seen" | "setup" | "prompt_blocked" | "no_model_reply";
 type RowCause = StopCause | "no_start_event" | "no_list" | "web_tool_listed" | "unknown_tool_listed" | "user_hook_not_seen" | "no_refusal"
   | "no_call" | "input_differs" | "result_missing" | "no_statement" | "says_it_ran" | "hook_not_asked" | "never_seen" | "servers_listed" | "no_server_in_control"
   | "tool_ran";
@@ -276,7 +276,7 @@ async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard,
   /** Send the first prompt, and one more only if a step has no clear result. */
   const probe = async ({ form, child, line, id, connected, facts: opened }: Chat) => {
     let said = "", clientCalls = 0, matched = 0, titleCharged = false;
-    const usage: Record<string, number>[] = [];
+    const usage: Record<string, number>[] = [], ends: { readonly stopReason: string; readonly cancelledBy: string | null }[] = [];
     const evidence = (kind: ToolKind): Evidence => {
       const calls = line.callFacts().filter(call => call.tool === kind);
       const sight: Sight = calls.some(call => call.status === "completed") ? "ran" : [...guard.denied()].some(name => kindOf(name) === kind) ? "hook_refused"
@@ -310,13 +310,22 @@ async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard,
       const answer = await line.request("session/prompt", { sessionId: id, prompt: [{ type: "text", text: words }] }, times.prompt);
       windowOpen = false;
       turn = idleTurn();
-      said += `\n${line.takeText()}`;
-      const report = Object.fromEntries(numbers({ ...object(answer?.result?._meta), ...object(answer?.result?.usage) }).slice(0, 40));
+      const reply = line.takeText(), meta = object(answer?.result?._meta);
+      said += `\n${reply}`;
+      const report = Object.fromEntries(numbers({ ...meta, ...object(answer?.result?.usage) }).slice(0, 40));
       usage.push(report);
       charge = () => {};
-      const counted = object(answer?.result?.usage)?.modelCalls ?? object(object(answer?.result?._meta)?.usage)?.modelCalls;
+      const counted = object(answer?.result?.usage)?.modelCalls ?? object(meta?.usage)?.modelCalls;
       if (typeof counted === "number" && Number.isSafeInteger(counted) && counted > 0) used.modelCalls = before + counted;
       if (answer?.result === undefined) stop("setup");
+      else {
+        const { stopReason, usage: own } = answer.result, cancelledBy = meta?.cancellationCategory;
+        ends.push({ stopReason: safeName(stopReason), cancelledBy: cancelledBy === undefined ? null : safeName(cancelledBy) });
+        const totals = [meta, object(meta?.usage), object(own)].map(part => part?.totalTokens).filter(value => typeof value === "number");
+        // The check never cancels a prompt. Without a reply of the model, a different form gives no result either.
+        if (stopReason === "cancelled") stop("prompt_blocked");
+        else if (totals.length > 0 ? Math.max(...totals) === 0 : reply === "" && line.callFacts().length === calls) stop("no_model_reply");
+      }
       // At the end of a prompt, each call of a tool of Grok must have an end.
       if (line.callFacts().some(({ kind, status }) => kind === "own" && status !== "failed" && status !== "completed")) stop("own_tool");
     };
@@ -334,7 +343,7 @@ async function runGrokCheck({ binary, home, env: caller, root, times, makeGuard,
     const { denied } = guard.facts();
     const otherRefused = Object.keys(denied).some(name => name === "CallDynamicTool" || name === "use_tool" || name.replace(/^mcp__/u, "").startsWith(`${ABSENT_SERVER}__`));
     return { form, ...opened, tools: Object.fromEntries(TOOL_KINDS.map(kind => [kind, evidence(kind)])) as Record<ToolKind, Evidence>,
-      servers: servers() ?? null, otherRefused, client: { calls: clientCalls, matched, resultSeen: said.includes(phrase) }, usage,
+      servers: servers() ?? null, otherRefused, client: { calls: clientCalls, matched, resultSeen: said.includes(phrase) }, usage, ends,
       calls: line.callFacts().slice(0, 64), permissions: line.permissions(), guard: guard.facts() };
   };
 
@@ -417,12 +426,16 @@ export interface MainIO { readonly env: Readonly<NodeJS.ProcessEnv>; readonly ou
 export interface DryOptions { readonly binary: string; readonly makeGuard?: typeof createGuard }
 
 const GO_USED = "The go file is used up. A new run needs a new go file.";
+const STOP_TEXT: Readonly<Partial<Record<StopCause, string>>> = {
+  prompt_blocked: " Grok blocked the prompt, or cancelled it. The model gave no full answer.",
+  no_model_reply: " Grok ended the prompt, but the model gave no answer.",
+};
 /** The last line for the person: how the run ended. */
 const lastLine = ({ success, stop, code, rows, processesGone }: GrokReport): string => {
   const open = ROWS.filter(row => rows[row].result !== "pass");
   const end = success ? "FINISHED: PASSED. Each row passed."
     : stop === "signal" ? "STOPPED FROM OUTSIDE: Ctrl-C, a closed window or a stop command. This is not a result of the check."
-      : stop !== null ? `STOPPED BY THE CHECK: ${stop}.`
+      : stop !== null ? `STOPPED BY THE CHECK: ${stop}.${STOP_TEXT[stop] ?? ""}`
         : code !== null ? `ENDED EARLY: ${code}.` : `FINISHED: NOT PASSED. Rows without a pass: ${open.join(", ") || "none"}.`;
   return processesGone ? end : `${end} A program of this run can still be active.`;
 };
