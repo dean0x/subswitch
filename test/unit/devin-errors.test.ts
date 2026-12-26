@@ -38,8 +38,11 @@ it("TP-189: only local request form errors use 400; no row uses 422", () => {
   assert.equal(errors.DEVIN_ERRORS.state_in_repository.text,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it.");
   assert.partialDeepStrictEqual(errors.DEVIN_ERRORS.binary_missing, { status: 503, headers: { "x-should-retry": "false" },
-    text: "Subswitch could not find Devin on its PATH. Install the Devin CLI with curl or Homebrew. "
-      + "If it is installed, restart the relay from a new terminal." });
+    text: "Subswitch could not find the Devin CLI. Install it with curl or Homebrew. "
+      + "If it is installed, set `providers.devin.binaryPath` to its absolute path and restart the relay." });
+  assert.equal(errors.DEVIN_ERRORS.launcher_unverified.text,
+    "Subswitch found Devin but did not accept the installation. Use the native CLI from curl or Homebrew. "
+      + "You or root must own the program and each folder above it.");
 });
 
 it("TP-67: only the two short wait rows permit retry and all events use the Devin scope", () => {

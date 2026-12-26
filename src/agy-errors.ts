@@ -144,11 +144,11 @@ export const AGY_ERRORS = {
   },
   binary_missing: {
     status: 503, type: "api_error", event: AGY_EVENTS.binaryMissing, headers: NO_RETRY,
-    text: "Subswitch could not find agy on its PATH. Install the Antigravity CLI. If it is installed, restart the relay from a new terminal.",
+    text: "Subswitch could not find agy. Install the Antigravity CLI. If it is installed, set `providers.agy.binaryPath` to its absolute path and restart the relay.",
   },
   launcher_unverified: {
     status: 503, type: "api_error", event: AGY_EVENTS.launcherUnverified, headers: NO_RETRY,
-    text: "Subswitch could not verify the agy installation.",
+    text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. You or root must own the program and each folder above it.",
   },
   version_unsupported: {
     status: 503, type: "api_error", event: AGY_EVENTS.versionUnsupported, headers: NO_RETRY,

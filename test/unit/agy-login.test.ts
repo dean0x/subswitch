@@ -84,13 +84,13 @@ it("starts no check without a terminal and does not read the config", async (t) 
 it("refuses a missing agy without an opt-in", async (t) => {
   const f = await fixture(t);
   assert.equal(await f.run(true, { checkAgyVersion: async () => err("binary_missing") }), 1);
-  assert.match(f.lines[1] ?? "", /could not find agy on its PATH\. Install the Antigravity CLI\./);
+  assert.match(f.lines[1] ?? "", /could not find agy\. Install the Antigravity CLI\./);
   assert.equal(await readFile(f.configFile, "utf8"), "{}");
 });
 
 for (const [label, scenario, refusal] of [
-  ["a sh launcher", { layout: "sh" }, /could not verify the agy installation/],
-  ["an env launcher", { layout: "env-node" }, /could not verify the agy installation/],
+  ["a sh launcher", { layout: "sh" }, /found agy but did not accept the installation/],
+  ["an env launcher", { layout: "env-node" }, /found agy but did not accept the installation/],
   ["an old version", { version: "1.6.0\n" }, /1\.6\.1/],
   ["invalid version output", { version: "not-a-version" }, /1\.6\.1/],
 ] satisfies readonly [string, FakeAgyScenario, RegExp][]) {

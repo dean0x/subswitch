@@ -97,7 +97,7 @@ it("prints the notice but requires explicit consent with pipes", async (t) => {
 
   const control = await runCliChild(folders, ["login", "agy", "--accept-terms"], options);
   assert.equal(control.code, 1);
-  assert.match(control.stdout, /could not find agy on its PATH\. Install the Antigravity CLI\./);
+  assert.match(control.stdout, /could not find agy\. Install the Antigravity CLI\./);
   assert.deepEqual(await readExecLog(folders), ["preload", "preload", `fs.lstatSync ${folders.configHome}`, `fs.openSync ${config}`]);
   assert.equal(await readFile(config, "utf8"), "{}");
 });
@@ -150,7 +150,7 @@ it("accepts the script flag but never starts an unverified launcher", async (t) 
   const result = await runCliChild(folders, ["login", "agy", "--accept-terms"], { env: { PATH: folders.home } });
   assert.equal(result.code, 1);
   assert.match(result.stdout, /https:\/\/antigravity\.google\/terms/);
-  assert.match(result.stdout, /Subswitch could not verify the agy installation/);
+  assert.match(result.stdout, /Subswitch found agy but did not accept the installation/);
   assert.equal(await readFile(folders.configFile, "utf8"), "{}");
   assert.deepEqual(await readExecLog(folders), ["preload"]);
 });
