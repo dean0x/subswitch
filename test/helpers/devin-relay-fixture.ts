@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import type { ChildProcess } from "node:child_process";
+import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -27,9 +28,13 @@ export interface DevinSpawn {
   readonly cwd: string; readonly env: Readonly<NodeJS.ProcessEnv>;
 }
 
-/** With `auto`, the user config has no Devin block. `settings` adds keys to the first Devin block. */
+/**
+ * With `auto`, the user config has no Devin block. `settings` adds keys to the first Devin block.
+ * `onChild` sees each process before the relay writes to it. `onServer` sees the server before its first request.
+ */
 export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled?: boolean; signIn?: boolean; scenario?: string;
-  repository?: boolean; unbound?: boolean; missing?: boolean; settings?: object; onSpawn?: (spawn: DevinSpawn) => void } = {}) {
+  repository?: boolean; unbound?: boolean; missing?: boolean; settings?: object; onSpawn?: (spawn: DevinSpawn) => void;
+  onChild?: (child: ChildProcessWithoutNullStreams, args: readonly string[]) => void; onServer?: (server: Server) => void } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "devin-wiring-")));
   t.after(hideHostPrograms());
   const fake = await prepareDevinFake(dir, `leg:${opts.scenario ?? "plain"}`);
@@ -65,6 +70,7 @@ export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled
         order.push("spawn");
         opts.onSpawn?.({ dir, port, file, args, cwd, env });
         const child = fake.spawn(file, args, { cwd, env: { ...env, ...(signedIn ? {} : { XDG_DATA_HOME: join(dir, "empty-data") }) } });
+        opts.onChild?.(child, args);
         const sessions = env["DEVIN_SESSIONS_DIR"];
         commands.push({ file, args, cwd, child, ...(sessions === undefined ? {} : { sessions }) });
         return child;
@@ -73,6 +79,7 @@ export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled
   assert.ok(built.ok);
   const deps = built.value, check = deps.watchConfig(prepared.value, { monotonic: () => now });
   const server = createProxyServer(opts.unbound ? { ...deps, recordBoundPort: () => {} } : deps, check);
+  opts.onServer?.(server);
   close = async () => {
     await deps.shutdownProviders();
     server.closeAllConnections();
