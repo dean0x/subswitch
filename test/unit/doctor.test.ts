@@ -1088,6 +1088,19 @@ describe("runDoctor — agent model scan", () => {
     });
   });
 
+  it("reports a project agent file that selects Devin in auto mode on one info row and exits zero", async () => {
+    const lines: string[] = [];
+    const code = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {
+      ...allPassIO(lines),
+      listAgentFiles: async () => ["/project/.claude/agents/worker.md"],
+      readTextFile: async () => "---\nmodel: devin:swe\n---\n",
+    });
+    assert.deepEqual({ code, agentRows: lines.filter(line => line.startsWith("  agent model:")) }, {
+      code: 0,
+      agentRows: ['  agent model:        info "/project/.claude/agents/worker.md": model "devin:swe" uses your Devin CLI sign-in in auto mode. Set providers.devin.enabled to false to turn it off.'],
+    });
+  });
+
   it("returns exit code 1 when an agent file has an unresolvable model", async () => {
     const lines: string[] = [];
     const exitCode = await runDoctor(defaultConfig(), "/path/subswitch.config.json", true, {

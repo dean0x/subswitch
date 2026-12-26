@@ -146,7 +146,7 @@ for (const code of ["devin_not_signed_in", "binary_missing"] as const) {
   });
 }
 
-it("TP-155, TP-160: reload rejects a project Devin block and applies terms and aliases now", async t => {
+it("TP-155, TP-160: reload rejects a project Devin block, needs no restart for a notice ID and applies aliases now", async t => {
   const f = await devinRelay(t);
   assert.equal((await f.post()).status, 200);
   const starts = f.commands.length;

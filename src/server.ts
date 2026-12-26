@@ -1188,8 +1188,7 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
         : candidate.providers.agy,
       devin: directRequestable(candidate, "devin") && started.devin !== undefined
         ? { ...started.devin, optedIn: devin.optedIn, aliases: devin.aliases,
-          ...(devin.enabled === undefined ? {} : { enabled: devin.enabled }),
-          ...(devin.termsNotice === undefined ? {} : { termsNotice: devin.termsNotice }) }
+          ...(devin.enabled === undefined ? {} : { enabled: devin.enabled }) }
         : devin,
       ollama: { ...candidate.providers.ollama, address: ollamaAddress },
     },
