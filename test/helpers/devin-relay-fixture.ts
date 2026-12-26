@@ -7,6 +7,7 @@ import type { TestContext } from "node:test";
 import { resolveConfigCandidates } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
+import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { prepareDevinFake } from "./devin-fake-acp.js";
 import { hideHostPrograms } from "./host-programs.js";
@@ -14,15 +15,21 @@ import { buildTestDeps } from "./server-deps.js";
 
 export const model = "swe-1-6-slow";
 export const toolRequest = { tools: [{ name: "Read", input_schema: { type: "object" } }] };
+export const offText = "Devin is not turned on. Set `providers.devin.enabled` to `true`.";
+export const offReply = async (response: Response) => {
+  assert.equal(response.status, 400);
+  assert.deepEqual(object(await response.json())?.error, { type: "invalid_request_error", message: offText });
+};
+export const ended = (child: ChildProcess) => child.signalCode !== null || child.exitCode !== null;
 
 export interface DevinSpawn {
   readonly dir: string; readonly port: number; readonly file: string; readonly args: readonly string[];
   readonly cwd: string; readonly env: Readonly<NodeJS.ProcessEnv>;
 }
 
-/** With `auto`, the user config has no Devin block. */
+/** With `auto`, the user config has no Devin block. `settings` adds keys to the first Devin block. */
 export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled?: boolean; signIn?: boolean; scenario?: string;
-  repository?: boolean; unbound?: boolean; missing?: boolean; onSpawn?: (spawn: DevinSpawn) => void } = {}) {
+  repository?: boolean; unbound?: boolean; missing?: boolean; settings?: object; onSpawn?: (spawn: DevinSpawn) => void } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "devin-wiring-")));
   t.after(hideHostPrograms());
   const fake = await prepareDevinFake(dir, `leg:${opts.scenario ?? "plain"}`);
@@ -36,13 +43,13 @@ export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled
   t.after(async () => {
     try { await close?.(); }
     finally {
-      for (const { child } of commands) if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      for (const { child } of commands) if (!ended(child)) child.kill("SIGTERM");
       await rm(dir, { recursive: true, force: true });
     }
   });
   const writeUser = (devin: object | undefined) => writeFile(user, JSON.stringify({ providers: { devin, agy: {},
     codex: { authFile: join(dir, "absent.json") } }, limits: { maxBufferedBodyBytes: 1024 } }));
-  await writeUser(opts.auto ? undefined : { enabled: opts.enabled ?? true });
+  await writeUser(opts.auto ? undefined : { enabled: opts.enabled ?? true, ...opts.settings });
   await writeFile(project, '{"logLevel":"error"}');
   const load = { cwd: dir, globalConfigPath: user, env: {} };
   const prepared = prepareConfigReload({ paths: resolveConfigCandidates(load).paths, load: parse => parse(load) });
@@ -77,12 +84,15 @@ export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled
   port = address.port;
   const send = (suffix: string, init?: RequestInit) => fetch(`http://127.0.0.1:${port}${suffix}`,
     { signal: AbortSignal.timeout(4_000), ...init });
+  const advance = (ms: number) => { now += ms; };
+  const post = (extra: object = {}, { count = false, id = `devin:${model}`, signal }: { count?: boolean; id?: string; signal?: AbortSignal } = {}) =>
+    send(`/v1/messages${count ? "/count_tokens" : ""}`, { method: "POST", ...(signal === undefined ? {} : { signal }),
+      body: JSON.stringify({ model: id, stream: false, max_tokens: 64, messages: [{ role: "user", content: "hello" }], ...extra }) });
   return { state, port, commands, logs, order, send, writeUser, load, project, check,
-    binary: join(fake.path, "devin"), link: () => symlink(fake.path, path), advance: (ms: number) => { now += ms; }, signIn: () => { signedIn = true; },
+    binary: join(fake.path, "devin"), link: () => symlink(fake.path, path), advance, post, signIn: () => { signedIn = true; },
     handover: deps.disableCursorSweep, shutdown: deps.shutdownProviders,
     health: () => send("/__subswitch/health"),
-    post: (extra: object = {}, { count = false, id = `devin:${model}`, signal }: { count?: boolean; id?: string; signal?: AbortSignal } = {}) =>
-      send(`/v1/messages${count ? "/count_tokens" : ""}`, { method: "POST", ...(signal === undefined ? {} : { signal }),
-        body: JSON.stringify({ model: id, stream: false, max_tokens: 64, messages: [{ role: "user", content: "hello" }], ...extra }) }),
+    /** Post after the time at which the relay reads the config files again. */
+    later: (...args: Parameters<typeof post>) => { advance(1000); return post(...args); },
   };
 }
