@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { withChangedInput } from "../fixtures/changed-input.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 
@@ -131,4 +132,16 @@ it("continues after a tool search in a new session, where the real hook accepts 
   assert.match(prompts[1] ?? "", /Tool found: WebFetch/);
   assert.equal(relay.starts, 2);
   assert.equal((await relay.trace()).match(/"kind":"mcp_result","isError":false/g)?.length, 1);
+});
+
+it("continues a waiting chat when the history has a changed tool input for the same call ID", async (t) => {
+  const relay = await agyRelayFixture(t, { prompts: [[
+    { kind: "mcp", tools: ["Read"], keepSession: true }, { kind: "text", deltas: ["continued"] },
+  ]] });
+  const assistant = await (await relay.post(opening)).json() as { role: string; content: { id: string }[] };
+  const results = { role: "user", content: assistant.content.map(({ id }) => resultOf(id)) };
+  const next = await relay.post({ ...opening, messages: withChangedInput([...opening.messages, assistant, results]) });
+  assert.equal(next.status, 200, await next.clone().text());
+  assert.match(await next.text(), /"text":"continued"/);
+  assert.equal(relay.starts, 1);
 });

@@ -306,12 +306,17 @@ export const readAcpHistory = (messages: readonly AnthropicMessage[]): Result<re
 
 const digest = (value: string): AcpHistoryKey => sha256(value) as AcpHistoryKey;
 
+/** A call ID identifies its call. Claude Code can send another input for that ID in a later history. */
+const withoutToolInput = ({ role, blocks }: AcpHistoryMessage) => ({ role,
+  blocks: blocks.map((block) => block.type === "tool_use" ? { type: block.type, id: block.id, name: block.name } : block) });
+
 /** Hash extensions without retaining prior prompts. Preserve message boundaries and order. */
 export const extendAcpHistory = (base: AcpHistoryKey, messages: readonly AcpHistoryMessage[]): Result<AcpHistoryKey, "invalid_request"> => {
   let key = base;
   for (const message of messages) {
     try {
-      const json = canonicalJson(message);
+      // The depth cap applies to the full message. The key omits the tool input.
+      const json = canonicalJson(message) === undefined ? undefined : canonicalJson(withoutToolInput(message));
       if (json === undefined) return err("invalid_request");
       key = digest(key + json);
     } catch { return err("invalid_request"); }

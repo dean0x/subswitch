@@ -6,6 +6,7 @@ import { createAcpConversations, type AcpConversationDeps, type AcpConversationL
 import type { AcpToolUse } from "../../src/acp-history.js";
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
+import { withChangedInput } from "../fixtures/changed-input.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 
 const toolIdPrefix = "toolu_sample_";
@@ -575,6 +576,77 @@ it("matches reversed parallel results by ID and continues a second round on one 
   assert.equal(h.peers.length, 1);
   assert.equal(p.prompts.length, 1);
 });
+
+it("continues a held chat when an earlier or waiting tool call has a changed input", async () => {
+  const h = rig();
+  const { history, id, peer: p } = await held(h);
+  const next = withChangedInput([...history, user([result(id, "one")])]);
+  const resumed = h.submit(next);
+  assert.deepEqual(resumed.submitted, ok(undefined));
+  await tick();
+  assert.ok(p.call().ok);
+  h.advance(10);
+  await tick();
+  const [second] = resumed.calls;
+  assert.ok(second);
+  const last = h.submit(withChangedInput([...next, assistant([second]), user([result(second.id, "two")])]));
+  assert.deepEqual(last.submitted, ok(undefined));
+  await tick();
+  assert.deepEqual(p.answers, [[1, "one"], [2, "two"]]);
+  assert.equal(h.peers.length, 1);
+});
+
+it("reuses an idle chat when an earlier tool call has a changed input", async () => {
+  const h = rig();
+  const { history, id, peer: p } = await held(h);
+  const next = [...history, user([result(id)])];
+  assert.ok(h.submit(next).submitted.ok);
+  await tick();
+  p.text("done");
+  p.end();
+  await tick();
+  assert.deepEqual(h.submit(withChangedInput([...next, assistant("done"), user("again")])).submitted, ok(undefined));
+  await tick();
+  assert.equal(h.peers.length, 1);
+  assert.equal(p.prompts[1]?.text, "again");
+});
+
+for (const difference of ["an unknown call ID", "an unknown call ID in history only", "the call ID of another chat",
+  "another tool name", "other earlier text", "another earlier result"] as const) {
+  it(`does not continue a held chat for a changed tool input with ${difference}`, async () => {
+    const h = rig();
+    const first = await held(h);
+    const next = [...first.history, user([result(first.id)])];
+    const resumed = h.submit(next);
+    await tick();
+    assert.ok(first.peer.call().ok);
+    h.advance(10);
+    await tick();
+    const [call] = resumed.calls;
+    assert.ok(call);
+    const other = await begin(h, {}, "other chat");
+    assert.ok(other.peer.call().ok);
+    h.advance(10);
+    await tick();
+    const [foreign] = other.reply.calls;
+    assert.ok(foreign);
+    let earlier: readonly object[] = next;
+    let waiting = call;
+    let answered = call.id;
+    switch (difference) {
+      case "an unknown call ID": waiting = { ...call, id: `${toolIdPrefix}unknown` }; answered = waiting.id; break;
+      case "an unknown call ID in history only": waiting = { ...call, id: `${toolIdPrefix}unknown` }; break;
+      case "the call ID of another chat": waiting = foreign; answered = foreign.id; break;
+      case "another tool name": waiting = { ...call, name: "Other" }; break;
+      case "other earlier text": earlier = [user("edited"), ...next.slice(1)]; break;
+      case "another earlier result": earlier = [...first.history, user([result(first.id, "edited")])]; break;
+    }
+    const refused = h.submit(withChangedInput([...earlier, assistant([waiting]), user([result(answered)])]));
+    assert.deepEqual(refused.submitted, err("result_not_used"));
+    assert.deepEqual([first.peer.answers, other.peer.answers], [[[1, "answer"]], []]);
+    assert.equal(h.peers.length, 2);
+  });
+}
 
 it("refuses a second HTTP call over the turn call limit", async () => {
   const h = rig({ maxTurnCalls: 1 });

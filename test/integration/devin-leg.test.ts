@@ -12,6 +12,7 @@ import { object } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
 import * as leg from "../../src/devin-leg.js";
 import { createDevinRunner } from "../../src/devin-runner.js";
+import { withChangedInput } from "../fixtures/changed-input.js";
 import { CLIENT_TOOLS, FOUND_TOOLS, searchResult } from "../fixtures/tool-search.js";
 import { prepareDevinFake } from "../helpers/devin-fake-acp.js";
 
@@ -252,6 +253,22 @@ it("TP-46 TP-47 TP-60 TP-94 TP-97 TP-98 TP-172 TP-173: batches two tools and ans
   const response = await f.post(round2.next([result(again, "Read")]));
   assert.equal(response.status, 200);
   assert.deepEqual((await readMessage(response)).content, []);
+  assert.equal(f.starts(), 1);
+  assert.equal(f.prompts(), 1);
+});
+
+it("continues a waiting chat when the history has a changed tool input for the same call ID", async t => {
+  const f = await fixture(t, "cycles");
+  const round1 = await firstCall(f);
+  const [read, write] = round1.ids;
+  assert.ok(read && write);
+  const body = round1.next([result(read, "Read"), result(write, "Write")]);
+  const round2 = await firstCall(f, { ...body, messages: withChangedInput(body.messages) as typeof body.messages });
+  const [again] = round2.ids;
+  assert.ok(again);
+  const last = round2.next([result(again, "Read")]);
+  const response = await f.post({ ...last, messages: withChangedInput(last.messages) });
+  assert.equal(response.status, 200, await response.clone().text());
   assert.equal(f.starts(), 1);
   assert.equal(f.prompts(), 1);
 });

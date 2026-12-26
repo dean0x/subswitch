@@ -26,10 +26,10 @@ const messages: AnthropicMessage[] = [
 ];
 const body = { model, messages, system, tools, max_tokens: 12 };
 
-// Capture from the base commit. Do not calculate these digests in the test.
+// Fixed values. Do not calculate these digests in the test. The history key omits tool input.
 const systemHex = "fb458de25cb2eff6fc508b2964d4fdec597354ae72f61b959ac00d6f9dd13c73";
 const toolHex = "97b0f9ab8ccd3961f453494660ba8efba6fcd4c7b4e86c6a60b2c23807080c5f";
-const historyHex = "2e9c1c2ea96d19671967f978f1c6b746f6932abb88ec4c1d26021056aaabe992";
+const historyHex = "929ea92e9253dce219be601912e520c5034362598a872375b6f981a7bd54b965";
 const jsonLines = [
   "The following JSON lines contain the conversation history in order.",
   String.raw`{"role":"system","type":"text","text":"Alpha\nβ"}`,
