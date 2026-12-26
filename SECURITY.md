@@ -90,6 +90,31 @@ another loopback port keeps working: the gate stops the cross-site case, not
 local development. For the same reason, the gate does not stop a local process: any
 process on the machine can send a Together request that spends your Together key.
 
+## Program write access
+
+Before Subswitch starts `agy`, the Devin CLI or the Cursor CLI, it checks the program and the folders above it.
+For `agy`, it also checks Node and the Subswitch hook file.
+You or root must own them, and other users must not have write access.
+A folder above them with the sticky bit is an exception.
+The [Homebrew programs](#homebrew-programs) section gives the macOS exception.
+
+On Linux, many systems give each user a private group. With umask 0002, this group can write to your new files.
+Subswitch accepts this group write access only if all these conditions are true:
+
+- You are not root, and you own the file or folder.
+- Users outside its group cannot write to it.
+- Its group is your primary group in `/etc/passwd`.
+- `/etc/group` has one entry for this group. The entry has your user name, and it lists no other member.
+- No other user in `/etc/passwd` has this primary group.
+
+If Subswitch cannot read one of these two files, or a line in it is not clear, it refuses the group write access.
+Subswitch reads these files again at each check.
+
+**Limit.** Subswitch reads only `/etc/passwd` and `/etc/group`.
+It cannot see users from a network directory who have the same primary group.
+
+This rule does not apply to sign-in files, config files or state folders.
+
 ## Homebrew programs
 
 On macOS, Homebrew lets each admin user write to its shared folders.
@@ -222,7 +247,7 @@ cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:
 An `ollama:` name sends the conversation only to the Ollama server on this computer.
 Subswitch refuses a model that Ollama marks as remote, but it cannot prove where Ollama processes a prompt. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
-Text `subswitch doctor` lists agent pins that use your Kimi or Cursor sign-in in
+Text `subswitch doctor` lists agent pins that use your Kimi, Cursor, `agy` or Devin sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key or when Together removes the model.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
@@ -305,13 +330,36 @@ The CLI can keep chat data under the Cursor home. The `agent mcp enable` approva
 under your home, outside the workspace config. SubSwitch cannot remove either.
 See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-access).
 
+## Antigravity CLI sign-in
+
+The route is on by default. **This route is experimental.**
+Only `providers.agy.enabled: false` turns it off. If you only remove the `providers.agy` block, the route stays on.
+A project config file cannot set `providers.agy`, as for the other providers.
+Subswitch does not read the `agy` sign-in. See [agy terms and data](docs/providers/agy.md#agy-terms-and-data).
+
+**Who can start `agy`.** Any local process that can reach the relay can use the route.
+A local program, or an agent file or settings file in a cloned repository, can start `agy` with your sign-in.
+The request text then goes to Google.
+With no `providers.agy` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
+`providers.agy.binaryPath` pins the program that runs.
+See the [`agy` tool controls and their limits](docs/providers/agy.md#agy-tool-controls-and-live-status).
+
 ## Devin CLI sign-in
 
-The route is off by default. **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
-Use the default user config or a user config outside a repository.
+The route is on by default. **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
+Only `providers.devin.enabled: false` turns it off. If you only remove the `providers.devin` block, the route stays on.
+Your user config can hold the Devin settings in any folder.
 `XDG_CONFIG_HOME` selects the user config folder. `SUBSWITCH_CONFIG` selects a file.
-A project config or a file named `subswitch.config.json` cannot set `providers.devin`.
+A project config file cannot set `providers.devin`, as for the other providers.
 No environment variable sets a Devin provider key directly. See [Devin setup and terms](docs/providers/devin.md#devin-per-conversation-route).
+
+**Who can start Devin.** Any local process that can reach the relay can use the route.
+A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in.
+The request text then goes to Cognition.
+With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
+`providers.devin.binaryPath` pins the program that runs.
 
 **Local controls.** The CLI uses a private home and config, a read-only workspace, and its usual data folder for sign-in.
 The relay disables imports from other tools, including Claude Code. The start checks saw no imported hook or MCP server.

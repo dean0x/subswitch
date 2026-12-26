@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -8,14 +7,10 @@ import { MAX_NOT_SENT_TEXTS } from "../../src/anthropic-parse.js";
 import { claudeModel, claudeResolver } from "../../src/claude-models.js";
 import { HIGH_DETAIL_IMAGE_TOKENS, MAX_IMAGE_URL_CHARS } from "../../src/codex-request.js";
 import { FileConfigSchema, providerState } from "../../src/config.js";
-import { DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
+import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
-import { runDevinLogin } from "../../src/devin-login.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js";
-import { makeRealFsDeps } from "../../src/init.js";
-import { ACCEPT_TERMS } from "../../src/login-config.js";
 import { PROVIDER_IDS } from "../../src/models.js";
-import { cliChildFolders } from "../helpers/cli-child.js";
 
 const REPO = new URL("../../", import.meta.url);
 const readPage = (page: string): string => readFileSync(new URL(page, REPO), "utf8");
@@ -193,9 +188,19 @@ it("TP-31 lists the Gemini removal and config effects in the same changelog rele
   assert.match(changed, /ignored/);
 });
 
-it("documents agy opt-in, data flow, local effects and current limits", () => {
-  assertClaims("## agy (per-turn route)", ["Sign in to `agy`", "`subswitch login agy`", "`subswitch login agy --accept-terms`",
-    "does not check your `agy` sign-in", "remove `providers.agy`", "`enabled` field to `false`", "`hook_path_unsafe`"]);
+it("documents the agy default, its off switch, who can start it, data flow, local effects and current limits", () => {
+  assert.equal(providerState("agy", { optedIn: false }).kind, "auto");
+  const security = readFileSync(new URL("../../SECURITY.md", import.meta.url), "utf8")
+    .split("\n## Antigravity CLI sign-in\n")[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
+  const start = "A local program, or an agent file or settings file in a cloned repository, can start `agy` with your sign-in.";
+  const scan = "With no `providers.agy` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.";
+  const unchecked = "It does not check settings files. Check them yourself.";
+  const shared = ["**This route is experimental.**", "The route is on by default.", start, scan, unchecked, "`providers.agy.binaryPath`",
+    "A project config file cannot set `providers.agy`"];
+  for (const claim of [...shared, "Only `providers.agy.enabled: false` turns it off.",
+    "If you only remove the `providers.agy` block, the route stays on."]) assert.ok(security.includes(claim), `SECURITY: missing ${claim}`);
+  assertClaims("## agy (per-turn route)", [...shared, "`subswitch login agy` has no step to do",
+    "does not check your `agy` sign-in", "`hook_path_unsafe`", "Homebrew cask `antigravity-cli`"]);
   assertClaims("### agy terms and data", ["https://antigravity.google/terms", "running the unmodified Antigravity harness",
     "repurposing the Antigravity harness to act as a raw model proxy for an external agent loop or inference backend", "risk stays with your `agy` account",
     "full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to Google through `agy`",
@@ -210,9 +215,8 @@ const hasHandwrittenAgyBlock = (text: string): boolean =>
 it("keeps agy setup and undo instructions without a hand-written block", () => {
   assertClaims("## agy (per-turn route)", [
     "Sign in to `agy` with the Antigravity CLI.",
-    "Run `subswitch login agy` and accept the terms notice.",
-    "`subswitch login agy --accept-terms`",
-    "remove `providers.agy` from your Subswitch config or set its `enabled` field to `false`.",
+    "You need no `providers.agy` block and no Subswitch command.",
+    "set `providers.agy.enabled` to `false`. If you only remove `providers.agy`, the route stays on.",
   ]);
   assert.equal(hasHandwrittenAgyBlock(userDocs), false);
   for (const sample of [
@@ -224,7 +228,11 @@ it("keeps agy setup and undo instructions without a hand-written block", () => {
 
 it("keeps the agy control matrix explicit about the live check", () => {
   const matrix = section("### agy tool controls and live status");
-  assert.match(matrix, /Live check: it ran three times .* It has not passed as a whole yet\./);
+  assert.match(matrix, /\*\*The live check passed as a whole on 2026-12-26\*\* with `agy` 1\.6\.4 on macOS\./);
+  for (const limit of ["It does not prove these cases:", "a user who is not signed in to `agy`", "the other built-in tools of `agy`",
+    "the tools of your own MCP servers", "two tool calls at the same time", "a start with no `providers.agy` block"]) {
+    assert.ok(matrix.includes(limit), limit);
+  }
   assert.deepEqual([...matrix.matchAll(/\| ([A-G]): [^|]+\|[^|]+\|[^|]+\|[^|]+\| `unknown` \|/g)].map(row => row[1]),
     ["A", "B", "C", "D", "E", "F", "G"]);
 });
@@ -249,39 +257,50 @@ const policy = readFileSync(new URL("../../SECURITY.md", import.meta.url), "utf8
 const homebrewEffect = "Another admin user of the same Mac can replace the Devin CLI from Homebrew.";
 
 it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
-  assert.equal(providerState("devin", { optedIn: false }).requestable, false);
-  assertClaims(devinHeading, ["The route is off by default.", `subswitch login devin [${ACCEPT_TERMS}]`,
+  assert.equal(providerState("devin", { optedIn: false }).kind, "auto");
+  assertClaims(devinHeading, ["The route is on by default.", "`subswitch login devin` has no step to do",
     "`devin auth login`", "does not check the Devin sign-in", `Devin CLI ${DEVIN_MIN_VERSION.join(".")} or later`,
-    "`providers.devin.enabled` to `true`", "`subswitch doctor` and the relay log show a terms reminder", homebrewEffect]);
-  assertClaims(devinControls, ["remove `providers.devin` or set its `enabled` field to `false`"]);
+    "`providers.devin.enabled` to `true`", homebrewEffect]);
+  assertClaims(devinControls, ["set `providers.devin.enabled` to `false`. If you only remove `providers.devin`, the route stays on."]);
   const order = section("### `subswitch doctor --json`").match(/The rows are in this order: (.+?`\))\./)?.[1] ?? "";
   assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
 });
 
-it("TP-148 and TP-180 keep the Devin page in sync with the login notice", async t => {
-  const { home, configFile } = await cliChildFolders();
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const lines: string[] = [];
-  const unexpected = () => assert.fail("The notice must not need a terminal or start Devin");
-  const result = await runDevinLogin(new Set(), {
-    platform: process.platform, cwd: home, env: { SUBSWITCH_CONFIG: configFile }, isTTY: false,
-    fs: makeRealFsDeps({ privateTarget: true }), validateConfig: () => true, serviceConfigPath: () => undefined,
-    prompts: unexpected, store: unexpected, readBack: unexpected, checkAgyVersion: unexpected,
-    write: line => lines.push(line), devin: { stateDir: home, runner: unexpected },
-  });
-  assert.equal(result, 1);
-  const notice = lines[0]?.split("\n") ?? [];
-  assert.ok(notice.length >= 13, "Login must print the complete terms notice before it asks for consent");
-  for (const line of notice) {
-    if (line.startsWith("A new Devin CLI version")) assert.ok(policy.includes(line), `SECURITY: missing ${line}`);
-    else if (line.startsWith("All tool results") || line.startsWith("One message") || line.startsWith("These two times")) {
-      assertClaims(devinLimits, [line]);
-    } else if (line.startsWith("This route is experimental")) {
-      const [first = "", rest = ""] = line.split(". ");
-      for (const text of [section("## Devin (per-conversation route)"), policy]) assert.ok(text.includes(`**${first}.** ${rest}`));
-    } else assertClaims(devinTerms, [line]);
+it("TP-23 states the Devin default, its off switch, its config rule and who can start it", () => {
+  const start = "A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in.";
+  const scan = "With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.";
+  const unchecked = "It does not check settings files. Check them yourself.";
+  const pin = "`providers.devin.binaryPath`";
+  for (const claim of ["The route is on by default.", "Only `providers.devin.enabled: false` turns it off.",
+    "If you only remove the `providers.devin` block, the route stays on.",
+    "A project config file cannot set `providers.devin`, as for the other providers.", start, scan, unchecked, pin]) {
+    assert.ok(policy.includes(claim), `SECURITY: missing ${claim}`);
   }
-  assertClaims(devinTerms, ["2026-11-16", "2026-06-30", '7.2', '"at any time without notice"']);
+  assertClaims(devinHeading, [start, scan, unchecked, pin, "A project config file cannot set `providers.devin`."]);
+  const json = section("### `subswitch doctor --json`");
+  for (const value of ["`program`", "`found`", "`not_found`", "`unknown`", "`null`"]) assert.ok(json.includes(value), value);
+});
+
+it("TP-148 and TP-180 keep the Devin terms, data and limit statements in the docs", () => {
+  const experimental = "**This route is experimental.** A change in the Devin CLI can stop a chat at any time.";
+  for (const text of [section(devinHeading), policy]) assert.ok(text.includes(experimental), experimental);
+  assert.ok(policy.includes("A new Devin CLI version can change a control before Subswitch tests it."));
+  assertClaims(devinTerms, [
+    "Subswitch runs your own unmodified Devin CLI.",
+    "Cognition does not say if this use is permitted. Two clauses can apply:",
+    'Platform Terms 2.3(iii) forbids to "use the Services to create or develop any competing products or services".',
+    'The Acceptable Use Policy forbids use "as a part of any effort to compete with us or build a competitive product".',
+    "Cognition can suspend or end your access without notice. The risk stays with your Devin account.",
+    "The full Claude Code request text, CLAUDE.md files, tool descriptions and tool results go to Cognition through Devin.",
+    "Extra usage and auto-reload on your account can cost money. Subswitch can not see them.",
+    "https://cognition.com/legal/platform-terms-of-service", "https://cognition.com/aup",
+    "2026-11-16", "2026-06-30", '7.2', '"at any time without notice"',
+  ]);
+  assertClaims(devinLimits, [
+    `All tool results of one reply must come back in about ${DEVIN_DEFAULT_HOLD_MS / 1_000} s by default. This time includes each permission prompt. Subagents and long builds often take longer.`,
+    `One message can run for at most ${DEVIN_DEFAULT_MESSAGE_MS / 60_000} minutes and at most ${DEVIN_MAX_MESSAGE_CALLS} tool calls. Then the Devin conversation ends.`,
+    "These two times are defaults.",
+  ]);
 });
 
 it("TP-82 and TP-180 state Devin model checks, late results, and configurable limits", () => {
@@ -386,7 +405,7 @@ it("lists the Cursor billing groups and the rules for paid models", () => {
 
 it("describes auto mode and the explicit off key for each auto provider", () => {
   assertClaims("## Configuration", [
-    "Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.",
+    "Without a provider block, Kimi (global), Cursor and Devin use auto mode for direct requests.",
     "An empty block or `enabled: true` configures the provider explicitly.",
     "Remove the block to return to auto mode.",
   ]);

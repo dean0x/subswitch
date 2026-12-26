@@ -5,8 +5,7 @@
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](../subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-The Devin block in the example needs an [accepted user config](../SECURITY.md#devin-cli-sign-in).
-Without a provider block, Kimi (global) and Cursor use auto mode for direct requests.
+Without a provider block, Kimi (global), Cursor and Devin use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
 Ollama is off without a `providers.ollama` block. See [Ollama configuration](providers/ollama.md#ollama-local-models).
 See [Removed Gemini route](providers.md#removed-gemini-route) for old `providers.gemini` blocks.
@@ -14,7 +13,7 @@ Set `enabled: false` in the provider's block to turn it off. Older relays reject
 
 The config file is located by the following precedence (highest wins):
 
-1. `SUBSWITCH_CONFIG` env var: absolute or `~`-relative path; **a missing file is a load error**. `subswitch login devin` can create an accepted user config.
+1. `SUBSWITCH_CONFIG` env var: absolute or `~`-relative path; **a missing file is a load error**.
 2. Permitted settings from `subswitch.config.json` in the current directory, merged over the user fallback
 3. `$XDG_CONFIG_HOME/subswitch/config.json` (default `~/.config/subswitch/config.json`), then built-in defaults.
    SubSwitch uses `XDG_CONFIG_HOME` only when it is an absolute path. A relative or empty value is ignored.
@@ -26,7 +25,7 @@ Without `--json`, `doctor` displays every loaded source, and errors identify sou
 
 `accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
 `providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama`, and `providers.devin` blocks
-load only from the user configuration or an explicit file. Devin has [additional config source rules](../SECURITY.md#devin-cli-sign-in).
+load only from the user configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
 Move those keys to the user file, or select the file with `SUBSWITCH_CONFIG`.
@@ -127,9 +126,9 @@ It does not replace the missing source with defaults.
 | `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
 | `providers.kimi` | Provider settings for Kimi |
 | `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](providers/grok.md#cursor-configuration) |
-| `providers.agy` opt-in state | Removal or `enabled: false` turns off the `agy` route. |
+| `providers.agy.enabled` | Route state. Only `enabled: false` turns off the `agy` route. |
 | `providers.ollama` except `address` | On or off and time limits for the local route |
-| `providers.devin.enabled`, `aliases`, and `termsNotice` | Route state, aliases, and the notice record. |
+| `providers.devin.enabled` and `aliases` | Route state and aliases. Only `enabled: false` turns off the `devin` route. |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,

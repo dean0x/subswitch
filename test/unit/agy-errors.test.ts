@@ -33,8 +33,14 @@ it("gives a fixed sign-in hint and no CLI detail in a turn failure", () => {
   assert.partialDeepStrictEqual(AGY_ERRORS, {
     agy_not_signed_in: { status: 401, type: "authentication_error",
       text: "agy is not signed in. Sign in to agy, then try again." },
-    agy_error: { status: 502, type: "api_error", text: "agy ended the turn with an error." },
-    binary_missing: { status: 503, type: "api_error", text: "Subswitch could not find agy. Install the Antigravity CLI first." },
+    agy_error: { status: 502, type: "api_error", headers: { "x-should-retry": "false" },
+      text: "agy ended the turn with an error. If you are not signed in, sign in to agy, then try again." },
+    binary_missing: { status: 503, type: "api_error", headers: { "x-should-retry": "false" },
+      text: "Subswitch could not find agy. Install the Antigravity CLI. "
+        + "If it is installed, set `providers.agy.binaryPath` to its absolute path and restart the relay." },
+    launcher_unverified: { status: 503, type: "api_error", headers: { "x-should-retry": "false" },
+      text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. "
+        + "You or root must own the program and each folder above it, and other users must not have write access." },
     start_failed: { status: 503, type: "api_error",
       text: "Subswitch could not start agy. Subswitch can try again after 30 seconds." },
   });

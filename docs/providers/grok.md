@@ -198,8 +198,10 @@ SubSwitch resolves `agent`, then `cursor-agent`, on the relay's `PATH`, unless y
 login service cannot find the CLI. The service does not use your shell's `PATH`.
 
 SubSwitch refuses the resolved binary path if any folder belongs to an account other
-than the relay user or root. It also refuses a group- or world-writable folder without
-the sticky bit. This limit does not affect the standard Cursor CLI install.
+than the relay user or root. It also refuses a folder without the sticky bit if other users
+can write to it. On Linux, your private group can have write access.
+See [Program write access](../../SECURITY.md#program-write-access).
+This limit does not affect the standard Cursor CLI install.
 
 ### Cursor limits
 

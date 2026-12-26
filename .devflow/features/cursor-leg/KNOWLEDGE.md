@@ -99,7 +99,7 @@ Wiring is in `src/server.ts`: `resolveLiveCursor`, `liveCursorDeps`, `liveCursor
 
 ### Binary and env
 
-`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. Its mode must permit only the owner to write. The user or root must own each folder in the resolved path. A folder with group or world write access must have the sticky bit.
+`resolveCursorBinary` takes `providers.cursor.binaryPath`, or it searches `agent` and then `cursor-agent` in the absolute entries of `PATH`. The resolved file must be a regular, executable file that the user or root owns. The user or root must own each folder in the resolved path. Only the owner can have write access to the file and these folders. A folder with the sticky bit is an exception. On Linux, group write is also accepted for a file or folder that the user owns, if its group is the private group of the user (`privateGroupOf` in `src/binary-trust.ts`). World write stays refused.
 
 For the standard versioned launcher, the resolver also checks the bundled `node` and `index.js`. The bundled `node` must be executable. A failure gives `binary_missing`. Server code calls the resolver only after the opt-in gate.
 
@@ -181,7 +181,7 @@ The chat map keeps adopted workspaces only. Idle chats go at the next `insert`, 
 
 ### Doctor, models and agent scan
 
-Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. It also gives a `provider_auto` info finding for an agent pin on an auto-mode Cursor or Kimi route. Text doctor shows it as one info row. It reads no sign-in and does not change the exit code. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
+Doctor shows `cursor.binary`, `cursor version`, `cursor sign-in` and `cursor paid models`. A binary fault is a FAIL row with the fixed error text. `signed out` fails, `unknown` warns. `subswitch models` prints one Cursor line with separate base pool and paid groups. The paid group shows only when paid models are allowed. `checkAgentModels` in `src/agent-scan.ts` gives an info finding for a paid Cursor pin when paid models are allowed. It also gives a `provider_auto` info finding for an agent pin on an auto-mode Cursor, Kimi or Devin route. Text doctor shows it as one info row. It reads no sign-in and does not change the exit code. These commands use `liveCursorCommandDeps`: one registered runner, no workspace sweep, no usage recorder.
 
 ### Errors
 

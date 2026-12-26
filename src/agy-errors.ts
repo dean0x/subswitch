@@ -144,11 +144,11 @@ export const AGY_ERRORS = {
   },
   binary_missing: {
     status: 503, type: "api_error", event: AGY_EVENTS.binaryMissing, headers: NO_RETRY,
-    text: "Subswitch could not find agy. Install the Antigravity CLI first.",
+    text: "Subswitch could not find agy. Install the Antigravity CLI. If it is installed, set `providers.agy.binaryPath` to its absolute path and restart the relay.",
   },
   launcher_unverified: {
     status: 503, type: "api_error", event: AGY_EVENTS.launcherUnverified, headers: NO_RETRY,
-    text: "Subswitch could not verify the agy installation.",
+    text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. You or root must own the program and each folder above it, and other users must not have write access.",
   },
   version_unsupported: {
     status: 503, type: "api_error", event: AGY_EVENTS.versionUnsupported, headers: NO_RETRY,
@@ -164,7 +164,7 @@ export const AGY_ERRORS = {
   },
   agy_error: {
     status: 502, type: "api_error", event: AGY_EVENTS.upstreamError, headers: NO_RETRY,
-    text: "agy ended the turn with an error.",
+    text: "agy ended the turn with an error. If you are not signed in, sign in to agy, then try again.",
   },
 } as const satisfies Readonly<Record<string, AgyErrorEntry>>;
 

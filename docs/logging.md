@@ -79,9 +79,9 @@ how the request was dispatched. Valid values:
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
 | `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
-| `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests require opt-in. |
+| `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests can use auto mode. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
-| `devin:{endpoint}:{model}` | Devin route, for example `devin:messages:swe`. Direct requests require opt-in. |
+| `devin:{endpoint}:{model}` | Devin route, for example `devin:messages:swe`. Direct requests can use auto mode. |
 | `ollama:unread_model` | The model is unread, but the Ollama guard finds an `ollama:` name. The relay returns a local 400. |
 | `ollama:unsupported_path` | A `/v1/messages` path that the Ollama route does not serve names an `ollama:` model. The relay returns a local 400. |
 | `ollama:redirect_off` | A `target` rule selects an `ollama:` model, but the route is off. The relay returns a local 400. |

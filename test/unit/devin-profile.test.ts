@@ -371,7 +371,7 @@ for (const scenario of ["reconnect", "prompt_connect"]) {
     const env = { PATH: fake.path, TMPDIR: root };
     const launches: (readonly string[])[] = [];
     const children = new Map<number, ReturnType<typeof fake.spawn>>();
-    const runner = createDevinRunner(join(fake.path, "devin"), { home: root, env, fs: hostFs(root, env),
+    const runner = createDevinRunner(join(fake.path, "devin"), { home: root, env, installFolders: [], fs: hostFs(root, env),
       spawn: (path, args, options) => {
         launches.push(args);
         const child = fake.spawn(path, args, options);

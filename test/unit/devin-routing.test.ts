@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { it, type TestContext } from "node:test";
-import { checkDevinConfigSource } from "../../src/devin-config-source.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { formatServeProviderBanner } from "../../src/cli-report.js";
 import { aliasesByProvider, loadConfig } from "../../src/config.js";
@@ -55,7 +54,7 @@ for (const [alias, target] of [["opus", "swe"], ["fast", "haiku"], ["bad/id", "s
 const families = ["swe", "fable", "opus", "sonnet", "gemini", "gpt", "claude"];
 const modelNames = families.map(id => `devin:${id}`);
 
-const modelFixture = async (t: TestContext, enabled: boolean) => {
+const modelFixture = async (t: TestContext, setting: boolean | "auto") => {
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   const watch = folders.configHome;
@@ -64,7 +63,8 @@ const modelFixture = async (t: TestContext, enabled: boolean) => {
   const codexAuth = join(watch, "auth.json");
   for (const path of [binaryPath, codexAuth, join(watch, "devin", "credentials.toml")]) await writeFile(path, "");
   const path = join(watch, "user.json");
-  await writeFile(path, JSON.stringify({ providers: { devin: { enabled, binaryPath }, codex: { authFile: codexAuth }, ollama: { enabled: false } } }));
+  const devin = setting === "auto" ? undefined : { enabled: setting, binaryPath };
+  await writeFile(path, JSON.stringify({ providers: { devin, codex: { authFile: codexAuth }, ollama: { enabled: false } } }));
   return { path, run: async (args: string[]) => {
     const command = await runCliChild(folders, ["models", ...args], { recordFsUnder: watch, env: { SUBSWITCH_CONFIG: path,
       XDG_DATA_HOME: watch, SUBSWITCH_TEST_FS_SYNC_READS: "1", SUBSWITCH_TEST_RECORD_NETWORK: "1" } });
@@ -77,37 +77,50 @@ const modelFixture = async (t: TestContext, enabled: boolean) => {
   } };
 };
 
-for (const enabled of [false, true]) {
-  it(`TP-69 TP-71 schema 1 adds Devin without a CLI or credential read: enabled ${enabled}`, async t => {
-    const f = await modelFixture(t, enabled);
-    const { schemaVersion, fallbackProvider, configPath, cursor, devin } = JSON.parse(await f.run(["--json"]));
+for (const setting of [false, true, "auto"] as const) {
+  const on = setting !== false;
+  it(`TP-69 TP-71 schema 1 adds Devin without a CLI or credential read: enabled ${setting}`, async t => {
+    const f = await modelFixture(t, setting);
+    const { schemaVersion, fallbackProvider, configPath, cursor, devin, providers } = JSON.parse(await f.run(["--json"]));
     assert.deepEqual([schemaVersion, fallbackProvider, configPath, cursor.qualifier], [1, "anthropic", f.path, "cursor:"]);
-    assert.deepEqual(devin, enabled ? { qualifier: "devin:", state: "on", modelCount: 7, families } : undefined);
+    assert.deepEqual(devin, on ? { qualifier: "devin:", state: "on", modelCount: 7, families } : undefined);
+    assert.deepEqual((providers as { id: string }[]).find(row => row.id === "devin"),
+      { id: "devin", displayName: "Devin CLI", routing: "registry", state: on ? "on" : "off", modelCount: on ? 7 : 0 });
   });
-  it(`TP-70 TP-71 schema 4 shows qualified Devin rows without a CLI or credential read: enabled ${enabled}`, async t => {
-    const f = await modelFixture(t, enabled);
+  it(`TP-70 TP-71 schema 4 shows qualified Devin rows without a CLI or credential read: enabled ${setting}`, async t => {
+    const f = await modelFixture(t, setting);
     const { schemaVersion, families: rows } = JSON.parse(await f.run(["--json", "--schema-version", "4"])) as {
       schemaVersion: number; families: { provider: string; routedName: string; billing: string; bareName: string | null; routable: boolean }[];
     };
     assert.equal(schemaVersion, 4);
     assert.deepEqual(rows.filter(row => row.provider === "devin").map(({ routedName, billing, bareName, routable }) =>
-      [routedName, billing, bareName, routable]), enabled ? modelNames.map(name => [name, "unknown", null, true]) : []);
+      [routedName, billing, bareName, routable]), on ? modelNames.map(name => [name, "unknown", null, true]) : []);
   });
-  it(`TP-71 TP-123 text lists only active Devin families without a CLI or credential read: enabled ${enabled}`, async t => {
-    const output = await (await modelFixture(t, enabled)).run([]);
-    assert.deepEqual(output.match(/devin:[a-z]+/g) ?? [], enabled ? modelNames : []);
-    assert.equal(output.includes("Devin families. Subswitch does not know what the account offers."), enabled);
+  it(`TP-71 TP-123 text lists only active Devin families without a CLI or credential read: enabled ${setting}`, async t => {
+    const output = await (await modelFixture(t, setting)).run([]);
+    assert.deepEqual(output.match(/devin:[a-z]+/g) ?? [], on ? modelNames : []);
+    assert.equal(output.includes("Devin families. Subswitch does not know what the account offers."), on);
   });
 }
 
 it("TP-123 the ACP banner names Devin without changing the agy label", () => {
   const loaded = loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {},
-    checkDevinSource: (path, project) => checkDevinConfigSource(path, project, () => "/fixture"),
     readFile: () => '{"providers":{"agy":{},"devin":{"enabled":true}}}' });
   assert.ok(loaded.ok);
   assert.match(formatServeProviderBanner(loaded.value.config, "agy"), /  → agy CLI$/);
   assert.equal(formatServeProviderBanner(loaded.value.config, "devin"), "  devin     7 models  → Devin CLI");
 });
+
+for (const [devin, row] of [
+  [undefined, "  devin     7 models  (auto)"], [{ enabled: false }, "  devin     0 models  (not turned on)"],
+] as const) {
+  it(`the banner shows the Devin row: ${row.trim()}`, () => {
+    const loaded = loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {},
+      readFile: () => JSON.stringify({ providers: { devin } }) });
+    assert.ok(loaded.ok);
+    assert.equal(formatServeProviderBanner(loaded.value.config, "devin"), row);
+  });
+}
 
 it("TP-38 TP-40 refuses malformed Devin models locally without a CLI start", async t => {
   const relay = await startRelayChild({ config: folders => ({ providers: {

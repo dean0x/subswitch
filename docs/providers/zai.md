@@ -38,7 +38,7 @@ For scripts or other systems:
 The environment key takes precedence over the Keychain item. The macOS login service uses the Keychain item, not the shell key.
 Both setup methods write the opt-in to your user config or the explicit `SUBSWITCH_CONFIG` file.
 An environment key alone does not turn on the route. Login makes no network call.
-Use `subswitch doctor` to see the route status and terms notice. Restart the relay after you replace the key.
+Use `subswitch doctor` to see the route status. Restart the relay after you replace the key.
 
 **Model names.** Use `zai:glm-5.4`, `zai:glm-5.3`, `zai:glm-5.3-flash`, `zai:glm`, or `zai:glm-flash` on a Claude Code subagent's `model:` line.
 Bare `glm-5.3` and `glm-5.3-flash` still select Together and use your Together balance if that route is on.

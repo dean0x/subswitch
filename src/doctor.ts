@@ -4,14 +4,12 @@ import { homedir } from "node:os";
 import { join, resolve as pathResolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createColors } from "picocolors";
-import { DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { devinErrorReply } from "./devin-errors.js";
 import type { DevinCommandDeps } from "./devin-runner.js";
-import { DEVIN_SYSTEM_FILE, inspectDevin } from "./devin-sign-in.js";
+import { DEVIN_SYSTEM_FILE, inspectDevin, inspectDevinLayout } from "./devin-sign-in.js";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
-import { AGY_LOGIN_COMMAND, AGY_TERMS_URL } from "./agy-contract.js";
 import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
 import {
@@ -33,7 +31,7 @@ import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
 import { createTogetherKeyReader } from "./together-auth.js";
 import { retiredPinAdvice } from "./together-models.js";
 import { ZAI_KEY_HINT, ZAI_KEY_SPEC } from "./zai-auth.js";
-import { ZAI_LOGIN_COMMAND, ZAI_TERMS_NOTICE } from "./zai-constants.js";
+import { ZAI_LOGIN_COMMAND } from "./zai-constants.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
@@ -86,8 +84,10 @@ export type DoctorAuthInspection =
   | { readonly kind: "not-opted-in" }
   | { readonly kind: "acp-cli"; readonly check: AgyInspection }
   | { readonly kind: "agy-off" }
+  | { readonly kind: "agy-auto"; readonly layout: AgyLayout }
   | { readonly kind: "devin-off" }
-  | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>>; readonly terms: boolean }
+  | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
+  | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>> }
   | { readonly kind: "removed" }
   | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
@@ -254,11 +254,12 @@ const checkAgyStart = async (deps: AgyDoctorDeps): Promise<AgyInspection> => {
 };
 
 const inspectAgy = async (slice: ProviderConfigs["agy"], io: DoctorIO): Promise<DoctorAuthInspection> => {
-  if (!providerState("agy", slice).requestable) return { kind: "agy-off" };
-  if (io.agy === undefined) {
-    const missing = err("binary_missing" as const);
-    return { kind: "acp-cli", check: { layout: missing, selfCheck: missing } };
-  }
+  const { kind, requestable } = providerState("agy", slice);
+  if (!requestable) return { kind: "agy-off" };
+  const missing = err("binary_missing" as const);
+  // Auto mode is not a choice of the user. Look at the install only.
+  if (kind === "auto") return { kind: "agy-auto", layout: io.agy?.runner.checkLayout() ?? missing };
+  if (io.agy === undefined) return { kind: "acp-cli", check: { layout: missing, selfCheck: missing } };
   return { kind: "acp-cli", check: await checkAgyStart(io.agy) };
 };
 
@@ -281,9 +282,13 @@ export const PROVIDER_AUTH_INSPECTORS: {
   cursor: inspectCursor,
   zai: inspectZaiKey,
   agy: inspectAgy,
-  devin: async (slice, io) => providerState("devin", slice).requestable
-    ? { kind: "devin", check: await inspectDevin(slice, io.devin), terms: slice.termsNotice === DEVIN_TERMS_NOTICE_ID }
-    : { kind: "devin-off" },
+  devin: async (slice, io) => {
+    const { kind, requestable } = providerState("devin", slice);
+    if (!requestable) return { kind: "devin-off" };
+    // Auto mode is not a choice of the user. Look at the install only.
+    if (kind === "auto") return { kind: "devin-auto", layout: inspectDevinLayout(slice, io.devin) };
+    return { kind: "devin", check: await inspectDevin(slice, io.devin) };
+  },
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
@@ -675,9 +680,14 @@ export const runDoctor = async (
         return { lines, failed: false, credentialUsable: false };
       }
       case "agy-off": return {
-        lines: [row("agy auth:", pc.dim("not turned on") + ` (run \`${AGY_LOGIN_COMMAND}\`)`)],
+        lines: [row("agy auth:", pc.dim("not turned on") + " (set `providers.agy.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
+      case "agy-auto": {
+        const { layout } = inspection;
+        const found = layout.ok ? "program found; sign-in not checked" : AGY_ERRORS[layout.error].text;
+        return { lines: [row("agy auth:", `${pc.dim("auto (no block)")}; ${found}`)], failed: false, credentialUsable: false };
+      }
       case "acp-cli": {
         const { layout, version, selfCheck } = inspection.check;
         let status = passStr("OK (local checks only)");
@@ -694,20 +704,23 @@ export const runDoctor = async (
             row("agy version:", version ?? "unavailable"),
             row("agy sign-in:", "not checked"),
             row("agy start self-check:", status),
-            row("agy data flow:", "prompts go to Google through agy"),
-            row("agy terms:", AGY_TERMS_URL),
-            row("agy tool prevention:", "live check not done"),
+            row("agy tool prevention:", "not proven for every tool class"),
             ...AGY_CONTROL_MATRIX.map(({ id, toolClass, status }) => row("", `${id}. ${toolClass}: ${status}`)),
           ],
           failed: !selfCheck.ok, credentialUsable: false,
         };
       }
       case "devin-off": return {
-        lines: [row("devin auth:", pc.dim("not turned on") + " (needs `enabled: true`; run `subswitch login devin`)")],
+        lines: [row("devin auth:", pc.dim("not turned on") + " (set `providers.devin.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
+      case "devin-auto": {
+        const { layout } = inspection;
+        const found = layout.ok ? "program found; sign-in not checked" : devinErrorReply(layout.error).text;
+        return { lines: [row("devin auth:", `${pc.dim("auto (no block)")}; ${found}`)], failed: false, credentialUsable: false };
+      }
       case "devin": {
-        const { check: { binaryPath, version, signIn, managed }, terms } = inspection;
+        const { binaryPath, version, signIn, managed } = inspection.check;
         const lines: string[] = [];
         if (!version.ok && version.error.code === "state_in_repository") {
           lines.push(row("devin state:", failStr(`FAIL (${devinErrorReply(version.error).text})`)));
@@ -721,7 +734,6 @@ export const runDoctor = async (
           }[signIn]));
         }
         if (managed) lines.push(row("devin system:", `Note: ${DEVIN_SYSTEM_FILE} can set the host, the account and the proxy.`));
-        if (!terms) lines.push(row("devin terms:", pc.yellow("WARN You turned this route on without the login step. Cognition can suspend your Devin account without notice. Run `subswitch login devin` to read the terms.")));
         return { lines, failed: !version.ok || signIn === "signed out", credentialUsable: signIn === "signed in" };
       }
       case "not-opted-in": return {
@@ -800,7 +812,6 @@ export const runDoctor = async (
     const result = providerResults[i];
     if (result === undefined) continue;
     for (const line of result.lines) io.write(redactCredentials(line));
-    if (id === "zai" && directProviderState(config, id).requestable) io.write(row("zai terms:", ZAI_TERMS_NOTICE));
     if (result.failed) failures++;
     if (result.credentialUsable) providersWithCredentials.add(id);
   }

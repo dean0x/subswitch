@@ -3,20 +3,38 @@
 ## Devin (per-conversation route)
 
 **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
-Use this route from Claude Code. The route is off by default.
-Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
+Use this route from Claude Code. The route is on by default.
+Read [Devin terms and data](#devin-terms-and-data) before you use it.
 
 1. Install the [native Devin CLI](https://docs.devin.ai/cli) with curl or Homebrew (`brew install --cask devin-cli`). Use Devin CLI 3000.17.27 or later.
 2. Sign in with `devin auth login`. If you install the CLI or sign in after a failed start, wait 30 s before you retry.
-3. Use `subswitch login devin [--accept-terms]` and accept the notice. With `--accept-terms`, the command prints the notice but does not ask for a reply.
 
-After an update, stop the old relay and start it again before you turn on Devin.
+You need no `providers.devin` block and no Subswitch command.
+`subswitch login devin` has no step to do. It prints one line and does not check the Devin sign-in.
+If Subswitch cannot find the CLI, the request gets HTTP 503. If you are not signed in, it gets HTTP 401.
+Each error says what to do.
+
+With no `providers.devin.binaryPath`, Subswitch looks for `devin` on the `PATH` of the relay.
+Then it looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
+The login service does not use the `PATH` of your shell.
+If Subswitch cannot find the CLI, set `providers.devin.binaryPath` to its absolute path and restart the relay.
+You or root must own the CLI and the folders above it. Other users must not have write access.
+On Linux, your private group can have write access. See [Program write access](../../SECURITY.md#program-write-access).
+
+A local program, or an agent file or settings file in a cloned repository, can start Devin with your sign-in.
+The request text then goes to Cognition.
+With no `providers.devin` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
+With no block, `doctor` looks only at the CLI installation. It starts no Devin process, and the `devin auth:` row does not change the exit code.
+To check the version and the sign-in with `doctor`, set `providers.devin.enabled` to `true`.
+To pin the program that runs, set `providers.devin.binaryPath` to its absolute path.
+Your user config can hold the Devin settings in any folder, also when `SUBSWITCH_CONFIG` selects it.
+A project config file cannot set `providers.devin`. See [Devin CLI sign-in](../../SECURITY.md#devin-cli-sign-in).
+
+After an update, stop the old relay and start it again before you use Devin.
 For the login service, use the [service restart command](../cli.md#macos-login-service).
 An old relay can refuse the new config or send a `devin:` request to Anthropic.
 
-Subswitch checks the executable and version before it saves the config. The command does not check the Devin sign-in.
-Alternatively, set `providers.devin.enabled` to `true` in an [accepted config file](../../SECURITY.md#devin-cli-sign-in).
-Without a current notice record, `subswitch doctor` and the relay log show a terms reminder.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 
 ### Devin terms and data
@@ -105,7 +123,7 @@ No built-in tool reported a start. The check found no change to a test file.
 No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](../../e2e/gates/README.md#devin-live-check).
 
-To turn the route off, remove `providers.devin` or set its `enabled` field to `false`.
+To turn the route off, set `providers.devin.enabled` to `false`. If you only remove `providers.devin`, the route stays on.
 See [Devin config keys and limits](#devin-config-keys-and-limits).
 
 ### Devin usage records
@@ -137,10 +155,10 @@ A prompt can lose its record if the relay cannot put the record in the queue bef
 
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
-| `providers.devin.enabled` | unset | none | Only `true` turns the route on. |
-| `providers.devin.binaryPath` | `devin` on `PATH` | none | Set an absolute path to the native CLI. |
+| `providers.devin.enabled` | unset | none | Only `false` turns the route off. |
+| `providers.devin.binaryPath` | `devin` on `PATH` or in an install folder | none | Set an absolute path to the native CLI. Subswitch then checks only this path. |
 | `providers.devin.aliases` | `{}` | none | Map aliases to CLI model IDs. Omit `devin:` from the keys and values. |
-| `providers.devin.termsNotice` | unset | 200 characters | The login command saves the notice record. |
+| `providers.devin.termsNotice` | unset | 200 characters | Subswitch accepts it and does not use it. |
 | `providers.devin.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
 | `providers.devin.requestTimeoutMs` | `1800000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
 | `providers.devin.streamIdleTimeoutMs` | `900000` | `1800000` | End the turn after this much silence. |

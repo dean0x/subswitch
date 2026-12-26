@@ -31,9 +31,9 @@ export interface AgyRunner {
 }
 
 const checkAgyLayout = (
-  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs,
+  binaryPath: string | undefined, path: string | undefined, fs: CliBinaryFs, installFolders: readonly string[],
 ): Result<CheckedInstall, AgyLayoutError> => {
-  const binary = resolveCliBinary(binaryPath, path, fs, ["agy"]);
+  const binary = resolveCliBinary(binaryPath, path, fs, ["agy"], undefined, undefined, installFolders);
   if (!binary.ok) return err(binary.error === "missing_path" ? "binary_missing" : "launcher_unverified");
   const stat = readNativeBinaryStat(binary.value, fs, { headerBytes: AGY_HEADER_BYTES, magicNumbers: AGY_LAYOUTS.native });
   return stat.ok ? ok({ binaryPath: binary.value, layout: "native", stat: stat.value }) : err("launcher_unverified");
@@ -57,6 +57,8 @@ const commandArgs = (form: AgyArgv): Result<readonly string[], "start_failed"> =
 
 export const createAgyRunner = (binaryPath: string | undefined, io: {
   readonly env: Readonly<NodeJS.ProcessEnv>;
+  /** The lookup searches these folders after PATH. The child does not get them. */
+  readonly installFolders: readonly string[];
   readonly fs: CliBinaryFs;
   readonly spawn: CliSpawn;
   readonly signalGroup: SignalGroup;
@@ -64,7 +66,7 @@ export const createAgyRunner = (binaryPath: string | undefined, io: {
   readonly processIdentity?: { readonly startTime: AgyStartTime; readonly gone: (pid: number) => boolean };
   readonly admitSpawn?: (kind: AgyArgv["kind"]) => boolean;
 }): AgyRunner => {
-  const check = () => checkAgyLayout(binaryPath, io.env["PATH"], io.fs);
+  const check = () => checkAgyLayout(binaryPath, io.env["PATH"], io.fs, io.installFolders);
   const spawnChecked = (install: CheckedInstall, form: AgyArgv, cwd: string): Result<AgyProcess, "start_failed"> => {
     const args = commandArgs(form);
     if (!args.ok) return args;

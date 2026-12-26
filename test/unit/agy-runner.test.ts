@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createAgyRunner, type AgyBinaryStat } from "../../src/agy-runner.js";
+import { cliInstallFolders } from "../../src/cli-binary.js";
 import type { CursorSpawn } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
 import * as server from "../../src/server.js";
@@ -30,9 +31,12 @@ class FakeAgy extends EventEmitter {
   }
 }
 
-const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecutable = false, unreadable = false,
+const fixture = ({ binaryPath = alias, entry = alias, installFolders = [], header = macho, missing = false, notExecutable = false, unreadable = false,
   replaceOnRead = false, binaryStat = {}, parentStat = {}, env = {}, term = false, spawnOverride, processIdentity }: {
   readonly binaryPath?: string | null;
+  /** The link to the program. */
+  readonly entry?: string;
+  readonly installFolders?: readonly string[];
   readonly header?: Buffer;
   readonly missing?: boolean;
   readonly notExecutable?: boolean;
@@ -55,10 +59,11 @@ const fixture = ({ binaryPath = alias, header = macho, missing = false, notExecu
     ctimeMs: 1, mtimeMs: 1, size: bytes.length, ...binaryStat });
   const runner = createAgyRunner(binaryPath ?? undefined, {
     env,
+    installFolders,
     fs: {
       uid: 100,
       realpath: (path) => {
-        if (!missing && (path === alias || path === bin)) return bin;
+        if (!missing && (path === entry || path === bin)) return bin;
         throw Object.assign(new Error("FAKE-AGY"), { code: "ENOENT" });
       },
       lstat: (path) => path === bin ? file() : { ...file(), isFile: () => false, isDirectory: () => true,
@@ -130,6 +135,40 @@ for (const [name, options] of [
     assert.deepEqual(calls, []);
   });
 }
+
+const installFolders = cliInstallFolders("/account/home");
+for (const folder of installFolders) {
+  it(`finds agy in ${folder} and keeps that folder out of the child PATH`, async () => {
+    const { runner, calls, child } = fixture({ binaryPath: null, entry: `${folder}/agy`, installFolders, env: { PATH: "" } });
+    assert.deepEqual(runner.checkLayout(), ok(native));
+    const started = runner.start(cwd);
+    child().finish("1.6.1\n");
+    assert.equal((await started).ok, true);
+    assert.deepEqual(calls.map(([file, , options]) => [file, options.env["PATH"]]),
+      [[bin, "/install/bin:/usr/bin:/bin:/usr/sbin:/sbin"], [bin, "/install/bin:/usr/bin:/bin:/usr/sbin:/sbin"]]);
+  });
+}
+
+it("refuses an untrusted agy in an install folder, and does not report it as missing", () => {
+  const { runner } = fixture({ binaryPath: null, entry: "/opt/homebrew/bin/agy", installFolders, env: { PATH: "" },
+    binaryStat: { mode: 0o775 } });
+  assert.deepEqual(runner.checkLayout(), err("launcher_unverified"));
+});
+
+it("reports agy as missing when there is no install folder to search", () => {
+  const { runner } = fixture({ binaryPath: null, entry: "/account/home/.local/bin/agy", env: { PATH: "" } });
+  assert.deepEqual(runner.checkLayout(), err("binary_missing"));
+});
+
+it("finds agy in ~/.local/bin through the live wiring", async (t) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "agy-folders-")));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const folder = join(home, ".local", "bin");
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await writeFile(join(folder, "agy"), macho, { mode: 0o700 });
+  assert.deepEqual(server.resolveLiveAgy(undefined, { HOME: home, PATH: "" }).checkLayout(),
+    ok({ binaryPath: join(folder, "agy"), layout: "native" }));
+});
 
 it("checks the production file adapter on a real alias chain without execution", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agy-layout-"));

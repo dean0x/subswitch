@@ -49,6 +49,14 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   →  agy:gemini-4-carbon  agy  gen:4  enabled  (direct)
   agy  12 models  → agy CLI
   cursor:<model-id>  →  base pool only; base pool: cursor:composer-2.5
+  Devin families. Subswitch does not know what the account offers.
+  devin:swe
+  devin:fable
+  devin:opus
+  devin:sonnet
+  devin:gemini
+  devin:gpt
+  devin:claude
 `,
 
   modelsLegacy: `{
@@ -78,7 +86,8 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "configPath": "<tmp>/subswitch-cli-child-<id>/subswitch-test-config.json",
   "configFileFound": true,
   "modelRedirects": [],
-  "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]}
+  "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]},
+  "devin": {"qualifier":"devin:","state":"on","modelCount":7,"families":["swe","fable","opus","sonnet","gemini","gpt","claude"]}
 }`,
 
   modelsDiscovery: `{
@@ -128,14 +137,14 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 }`,
 
   doctorJsonOn: `{"id":"cursor","enabled":true,"state":"unknown","expiresAt":null,"renewable":false}
-{"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false}`,
+{"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false,"program":"not_found"}`,
 
   doctorOff: `1
   cursor auth:        not turned on (add a "providers.cursor" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)
-  agy auth:           not turned on (run \`subswitch login agy\`)`,
+  agy auth:           not turned on (set \`providers.agy.enabled\` to \`true\`)`,
 
   doctorJsonOff: `{"id":"cursor","enabled":false,"state":"unknown","expiresAt":null,"renewable":false}
-{"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false}`,
+{"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false,"program":null}`,
 
   doctorReady: `1
   cursor.binary:      "/fixture/bin/cursor-agent"
@@ -147,9 +156,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   agy version:        <version>
   agy sign-in:        not checked
   agy start self-check: OK (local checks only)
-  agy data flow:      prompts go to Google through agy
-  agy terms:          https://antigravity.google/terms
-  agy tool prevention: live check not done
+  agy tool prevention: not proven for every tool class
                       A. Built-ins with a permission request: unknown
                       B. Built-ins without a permission request: unknown
                       C. Built-ins approved by user rules: unknown
@@ -188,7 +195,7 @@ keep-alive: timeout=300
 transfer-encoding: chunked
 x-subswitch-synthesized: 1
 
-{"type":"error","error":{"type":"invalid_request_error","message":"agy is not turned on. Run \`subswitch login agy\`."}}`,
+{"type":"error","error":{"type":"invalid_request_error","message":"agy is not turned on. Set \`providers.agy.enabled\` to \`true\`."}}`,
 
   agyBadId: `400 Bad Request
 connection: keep-alive

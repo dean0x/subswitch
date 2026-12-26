@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const PRELOAD = "deny-exec-file";
-const SOURCES = [PRELOAD, "network-recorder", "fs-path-recorder"] as const;
+const SOURCES = [PRELOAD, "network-recorder", "fs-path-recorder", "host-programs"] as const;
 let preloadUrl: string | undefined;
 
 /**

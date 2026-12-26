@@ -794,12 +794,8 @@ describe("buildDeps — SEC-04 host-rejection gate (anthropic.baseUrl)", () => {
 // ---------------------------------------------------------------------------
 
 describe("loadConfig — example config schema sync (PF-010)", () => {
-  it("subswitch.config.example.json parses as a user config and keeps Devin off", async t => {
-    const { home, configFile } = await cliChildFolders();
-    t.after(() => rm(home, { recursive: true, force: true }));
-    // The Devin block is valid in a user file, not in a repository.
-    await writeFile(configFile, await readFile(new URL("../../subswitch.config.example.json", import.meta.url)));
-    const result = loadConfig({ configPath: configFile, env: {} });
+  it("subswitch.config.example.json parses as a user config and keeps Devin off", () => {
+    const result = loadConfig({ configPath: join(process.cwd(), "subswitch.config.example.json"), env: {} });
     assert.ok(result.ok, `example config must parse: ${!result.ok ? result.error.message : ""}`);
     assert.deepEqual(result.value.config.providers.devin, { ...defaultConfig().providers.devin, enabled: false });
     // Values spot-check: allowInsecureBaseUrl must be false in the example so

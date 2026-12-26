@@ -9,13 +9,13 @@ Claude Code keeps its agents, tools, permissions and execution loop. The relay d
 | OpenAI, through Codex | Registered OpenAI models and aliases, such as `sol` | `codex login` | Yes | [GPT](providers/codex.md) |
 | Kimi Code | `kimi`, `kimi:<id>` | `kimi login` | Yes, for the global region | [Kimi](providers/kimi.md) |
 | Cursor CLI | `composer`, `grok`, `cursor:<id>` | `agent login` | Yes. Paid models need an opt-in and can incur charges | [Grok and Composer](providers/grok.md) |
-| Devin CLI | `devin:<id>` | `devin auth login` | No. Experimental | [Devin](providers/devin.md) |
-| Antigravity CLI | Listed `agy:` names | Sign in to `agy` | No. Experimental | [Antigravity](providers/agy.md) |
+| Devin CLI | `devin:<id>` | `devin auth login` | Yes. Experimental | [Devin](providers/devin.md) |
+| Antigravity CLI | Listed `agy:` names | Sign in to `agy` | Yes. Experimental | [Antigravity](providers/agy.md) |
 | Z.ai | Qualified `zai:` names | Your GLM Coding Plan key | No. Experimental: the live protocol check is still pending | [GLM](providers/zai.md) |
 | Ollama | `ollama:<name>` | None. The models are local | No. A live check is still pending | [Ollama](providers/ollama.md) |
 | Together AI | `together:<model-id>`, registered Together IDs and family names | Your own paid API key | No. Together charges your balance for each request | [Together AI](providers/together.md) |
 
-Before you turn on a provider, read its terms and data notes on its page. [Your data, your accounts and costs](data-and-costs.md) has a summary.
+Before you use a provider, read its terms and data notes on its page. [Your data, your accounts and costs](data-and-costs.md) has a summary.
 
 ## How Subswitch selects a route
 
@@ -27,7 +27,8 @@ Before you turn on a provider, read its terms and data notes on its page. [Your 
 - **Together AI:** Direct requests require a `providers.together` block. They go to Together Chat Completions.
 - **Kimi Code:** The global region does not need a config block.
 - **Cursor CLI:** No config block is required.
-- **Antigravity:** Opt in with `subswitch login agy`.
+- **Devin CLI:** No config block is required.
+- **Antigravity CLI:** No config block is required.
 - **Ollama:** Add a `providers.ollama` block to turn the route on.
 
 Default routing does not switch models or billing modes after a failure.
@@ -40,9 +41,9 @@ Claude Code ──► Subswitch ──► OpenAI for selected OpenAI models
                          ├─► Kimi for Kimi models
                          ├─► Cursor CLI for cursor: models
                          ├─► Z.ai for zai: models (opt-in)
-                         ├─► agy for agy: models (opt-in)
+                         ├─► agy for agy: models (experimental)
                          ├─► Ollama for ollama: models (local, opt-in)
-                         ├─► Devin CLI for devin: models (opt-in, experimental)
+                         ├─► Devin CLI for devin: models (experimental)
                          └─► Anthropic for other requests
 ```
 

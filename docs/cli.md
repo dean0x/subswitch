@@ -84,8 +84,8 @@ Commands:
             --json   Report provider sign-in and local Ollama status as JSON. Do not use with --client.
   init      Interactive setup for Claude Code
   login zai [--accept-terms]
-  login agy [--accept-terms]
-  login devin [--accept-terms]
+  login agy
+  login devin
             Turn on a provider and set up its sign-in
   models    Show model aliases and checked local Ollama models
             --json   Output model registry as JSON (no color, no TTY check)
@@ -197,7 +197,9 @@ It uses the same short loopback probe as `doctor --json`. It never starts Ollama
 ### `subswitch doctor --json`
 
 Use `subswitch doctor --json` for a local report. It uses the config file for this shell, not the config of the active relay.
-It does not search the shell's `PATH` for provider CLIs, renew tokens, write files, or check the relay port.
+It starts no provider CLI, renews no token, writes no file, and does not check the relay port.
+For the `program` field, it looks for `agy` and `devin` at their `binaryPath`.
+With no `binaryPath`, it looks on the `PATH` of this shell, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 It makes no network call except to check the local Ollama server when the route is on.
 The Ollama check reads version and tags over one loopback connection, with a one-second deadline that includes the owner check.
 On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local process and socket data.
@@ -205,15 +207,26 @@ The probe never starts Ollama or sends a model details or chat request.
 
 The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
 The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), Z.ai (`zai`), `agy`, Ollama (`ollama`), and Devin (`devin`).
-The Z.ai row reports `not_checked` unless the route is on. It checks only the environment key or Keychain item presence.
+The Z.ai row checks the key also with no `providers.zai` block, and the route stays off.
+With `enabled: false`, the row reports `not_checked`. It checks only the environment key or Keychain item presence.
 
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex and `false` for Gemini. For Devin, `true` only with `enabled: true`. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi and Cursor can serve direct requests in auto mode even when this field is `false`. |
+| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi, Cursor, `agy` and Devin can serve direct requests in auto mode even when this field is `false`. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
+| `program` | Only on the `agy` and `devin` rows. See the values below. |
+
+| `program` | Meaning |
+|-----------|---------|
+| `found` | The program passes the local installation check. |
+| `not_found` | Subswitch found no program. |
+| `unknown` | The check did not finish, or it found a different fault. |
+| `null` | The route is off. |
+
+The `program` check starts no program. The output has no path.
 
 | State | Meaning |
 |-------|---------|
@@ -238,9 +251,13 @@ For Cursor, it can also use one `lstat` to check for a regular sign-in file. It 
 The text doctor uses `cursor-agent status` for a configured Cursor provider. The JSON doctor never runs the Cursor CLI.
 The two views use different evidence and can report different states.
 The Gemini, Cursor and `agy` JSON rows always have `expiresAt: null` and `renewable: false`.
-The `agy` row reports `not_checked`. It does not check the executable or sign-in.
+The `agy` row has `state: "not_checked"`. It does not check the sign-in.
 The Devin row reports `not_checked` when off. When on, it checks for a regular sign-in file without opening it.
-Its `expiresAt` is `null` and its `renewable` is `false`. The text doctor checks the CLI version and calls `devin auth status`.
+Its `expiresAt` is `null` and its `renewable` is `false`.
+For Devin with a `providers.devin` block, the text doctor checks the CLI version and calls `devin auth status`.
+With no block, it looks only at the installation.
+For `agy` with a `providers.agy` block, the text doctor checks the version and the local start requirements.
+With no block, it looks only at the installation.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
 In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
@@ -339,7 +356,11 @@ Node reads the certificate file at each service start.
 Run install again if those paths or the port change.
 To remove the extra certificate path, run install again with `NODE_EXTRA_CA_CERTS` unset.
 For Together requests, use the [Keychain item](providers/together.md#together-key), not `TOGETHER_API_KEY`.
-The service does not use your shell's `PATH`. For Cursor, set `providers.cursor.binaryPath`
+The service does not use your shell's `PATH`.
+For `agy` and Devin, it also looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+If it cannot find one of them, set `providers.agy.binaryPath` or `providers.devin.binaryPath`
+to the absolute path of the program. Then restart the service.
+For Cursor, set `providers.cursor.binaryPath`
 to the absolute path of the CLI if the service cannot find it.
 
 `subswitch restart` does not restart the installed service. To restart it, run:

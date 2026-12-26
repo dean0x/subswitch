@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, IncomingMessage, ServerResponse } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { createAgyLeg } from "../../src/agy-leg.js";
 import { createAgyMcp, type AgyMcpTurn } from "../../src/agy-mcp.js";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
+import { object } from "../../src/plain-object.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
 import { err, ok } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
@@ -184,11 +185,11 @@ it("returns 200 for two parallel first agy requests", async (t) => {
   assert.equal(relay.starts, 2);
 });
 
-it("reloads agy opt-in without preparation and retains the started settings", async (t) => {
+it("turns agy off and on by a reload without preparation and retains the started settings", async (t) => {
   const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["before reload"] }],
-    [{ kind: "text", deltas: ["after reload"] }]] }, { initial: false });
+    [{ kind: "text", deltas: ["after reload"] }]] }, { initial: { enabled: false } });
   const opening = agyRequest("original prompt", false);
-  assert.match(await (await relay.post(opening)).text(), /Run `subswitch login agy`/);
+  assert.match(await (await relay.post(opening)).text(), /Set `providers\.agy\.enabled` to `true`\./);
   relay.reload({ binaryPath: "/fixture/before" });
   assert.match(await (await relay.post({ ...opening, messages: [] })).text(), /invalid format for agy/);
   assert.deepEqual(relay.prepares, []);
@@ -201,7 +202,7 @@ it("reloads agy opt-in without preparation and retains the started settings", as
   assert.equal(initial.length, 1);
   assert.deepEqual(relay.prepares, ["/fixture/active"]);
   relay.reload({ enabled: false });
-  assert.match(await (await relay.post(opening)).text(), /Run `subswitch login agy`/);
+  assert.match(await (await relay.post(opening)).text(), /Set `providers\.agy\.enabled` to `true`\./);
   relay.reload({ binaryPath: "/fixture/after" });
   assert.ok(relay.events.includes("config_restart_required"));
   const continuation = await relay.post({ ...opening, messages: [...opening.messages, assistant, { role: "user", content: "next" }] });
@@ -225,9 +226,9 @@ for (const agy of [undefined, { enabled: false }, {}]) {
     t.after(relay.close);
     const response = await fetch(`${relay.url}/v1/messages`, { method: "POST", body: JSON.stringify(agyRequest("x".repeat(200))),
       signal: AbortSignal.timeout(3000) });
-    assert.equal(response.status, agy?.enabled === undefined && agy !== undefined ? 413 : 400);
-    if (agy === undefined || agy.enabled === false) {
-      assert.match(await response.text(), /agy is not turned on\. Run `subswitch login agy`\./);
+    assert.equal(response.status, agy?.enabled === false ? 400 : 413);
+    if (agy?.enabled === false) {
+      assert.match(await response.text(), /agy is not turned on\. Set `providers\.agy\.enabled` to `true`\./);
     } else {
       assert.equal(response.headers.get("x-should-retry"), "false");
       assert.match(await response.text(), /request_too_large/);
@@ -585,7 +586,7 @@ it("uses the fixed agy error before headers and never copies the untrusted error
   const reply = await fixture.post(agyRequest("hello", false));
   assert.equal(reply.status, 502);
   assert.equal(reply.headers.get("x-should-retry"), "false");
-  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "agy ended the turn with an error." } });
+  assert.deepEqual(await reply.json(), { type: "error", error: { type: "api_error", message: "agy ended the turn with an error. If you are not signed in, sign in to agy, then try again." } });
 });
 
 for (const signInErrorAt of ["initialize", "session/new", "session/prompt"] as const) {
@@ -734,6 +735,40 @@ it("keeps the ACP argv, env and workspace private and leaves HOME unchanged", as
     kind: "spawn", argv: row?.argv, cwd: acp.cwd, envNames: ["HOME", "LANG", "LC_ALL", "PATH", "USER"],
   });
   assert.deepEqual((await readdir(home, { recursive: true })).sort(), before);
+});
+
+it("with no agy block, a turn starts agy with the same arguments, environment and controls as a configured turn", async (t) => {
+  const observed = async (initial: object | false) => {
+    const relay = await agyRelayFixture(t, { prompts: [[{ kind: "text", deltas: ["auto answer"] }]] }, { initial });
+    const rows = object(await (await relay.health()).json())?.providers;
+    assert.ok(Array.isArray(rows));
+    assert.deepEqual(rows.find((value: unknown) => object(value)?.id === "agy"),
+      { id: "agy", configured: initial !== false, state: "on", modelCount: 12 });
+    const reply = await relay.post(agyRequest("test", false));
+    assert.equal(reply.status, 200);
+    assert.match(await reply.text(), /auto answer/);
+    const root = join(relay.dir, "agy", String(relay.port));
+    const [workspace] = await readdir(root);
+    assert.ok(workspace);
+    const names = (await readdir(join(root, workspace), { recursive: true })).sort();
+    const files = await Promise.all(names.map(async name => [name, (await stat(join(root, workspace, name))).mode]));
+    const stable = (text: string) => text.replaceAll(relay.dir, "<dir>").replaceAll(String(relay.port), "<port>")
+      .replaceAll(workspace, "<workspace>").replace(/"ss[a-z0-9]{16}"/g, '"<bridge>"');
+    return { trace: stable(await relay.trace()), files: stable(JSON.stringify(files)) };
+  };
+  const auto = await observed(false);
+  assert.match(auto.trace, /"argv":\["acp"\]/);
+  assert.match(auto.trace, /"kind":"session\/new"/);
+  assert.deepEqual(auto, await observed({}));
+});
+
+it("with no agy block, an unverified install starts no program and gives the fixed error", async (t) => {
+  const relay = await agyRelayFixture(t, { layout: "sh" }, { initial: false });
+  const reply = await relay.post(agyRequest("test", false));
+  assert.equal(reply.status, 503);
+  assert.equal(reply.headers.get("x-should-retry"), "false");
+  assert.equal(object(object(await reply.json())?.error)?.message, AGY_ERRORS.launcher_unverified.text);
+  await assert.rejects(relay.trace(), { code: "ENOENT" });
 });
 
 it("stops agy after its reported write to the read-only cwd fails with EACCES", async (t) => {

@@ -10,14 +10,14 @@ export type { AcpStartTime as AgyStartTime } from "./acp-workspace.js";
 import { AGY_HOOK_CONTRACT } from "./agy-contract.js";
 import { AGY_ALLOW_RECORD_BYTES, AGY_DENIAL_MARKER, agyBridgeKey, type AgyHookEvidence } from "./agy-controls.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
-import { resolveTrustedExecutable, resolveTrustedFile, type BinaryTrustFs } from "./binary-trust.js";
+import { livePrivateGroup, resolveTrustedExecutable, resolveTrustedFile, type BinaryTrustFs } from "./binary-trust.js";
 import { err, ok, type Result } from "./result.js";
 
 const SAFE_ARG = /^[A-Za-z0-9._/-]+$/;
 const ENTRY = fileURLToPath(new URL("./agy-deny-hook.js", import.meta.url));
 const liveFileFs: BinaryTrustFs = {
   uid: process.getuid?.(), platform: process.platform, realpath: realpathSync, lstat: lstatSync,
-  checkExecutable: (path) => accessSync(path, constants.X_OK),
+  checkExecutable: (path) => accessSync(path, constants.X_OK), privateGroup: livePrivateGroup(process.getuid?.()),
 };
 
 const resolveTrustedNode = (nodePath: string, fs: BinaryTrustFs) =>

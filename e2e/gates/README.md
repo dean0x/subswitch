@@ -177,10 +177,21 @@ It writes a `report.json` with fixed outcomes in a new subfolder of the evidence
 The dry run tests a simulated `search_web` refusal first. It then tests text, cancel and follow-up, and two parallel Reads.
 A simulated refusal is not live evidence.
 
-The first live check (`agy` 1.6.2, 2026-12-22) stopped before a prompt.
-The second live check of that day stopped after the first run. `agy` refused the search, but the hook also refused each other tool.
-The check has not passed yet.
-It uses your real `agy` account and its quota. The runs use `agy:hydrogen`, which all Antigravity plans offer.
+The live check passed as a whole on 2026-12-26 with `agy` 1.6.4 on macOS.
+All four runs passed, with four ACP starts, five version checks and five prompts. The hook recorded both Read calls.
+`agy` sent the two Reads in two batches, so two calls at the same time have no live proof.
+The pass applies to that `agy` version, account and Mac. It does not prove these cases:
+
+- a user who is not signed in to `agy`
+- the other built-in tools
+- the tools of user MCP servers
+- a start with no `providers.agy` block, because the check writes its own block
+
+Three earlier live checks (`agy` 1.6.2, 2026-12-22) did not pass as a whole.
+The first one stopped before a prompt. The second one stopped after the first run, because the hook also refused each other tool.
+In the third one, the check could not confirm that Claude Code showed the error of the refused search.
+
+The live check uses your real `agy` account and its quota. The runs use `agy:hydrogen`, which all Antigravity plans offer.
 Build Subswitch first. Use a Node install that passes the route's local file checks.
 To start it, use `--live` in place of `--dry-run`.
 The complete plan needs five version checks. To permit them, add `--version-check-cap 5` after the evidence folder.

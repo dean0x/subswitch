@@ -62,7 +62,8 @@ const diagnostics = async (folders: CliChildFolders, args: string[]) => {
   const result = await runCliChild(folders, args, {
     offlineDarwin: true,
     recordFsUnder: keychains,
-    env: { NO_COLOR: "1", SUBSWITCH_TEST_DOCTOR_JSON: "darwin" },
+    // A PATH folder that does not exist: doctor can not find a program of this machine.
+    env: { NO_COLOR: "1", SUBSWITCH_TEST_DOCTOR_JSON: "darwin", PATH: join(folders.home, "no-programs") },
   });
   const calls = (await readExecLog(folders)).slice(before);
   assert.ok(calls.includes("preload"), `Install the call recorder for ${args.join(" ")}`);
@@ -93,6 +94,7 @@ it("records a doctor file call to the Codex fixture under Keychains", async (t) 
 
 const doctorReport = z.object({ providers: z.array(z.strictObject({
   id: z.string(), enabled: z.boolean(), state: z.string(), expiresAt: z.string().nullable(), renewable: z.boolean(),
+  program: z.string().nullable().optional(),
 })) });
 
 const blockForms = [
@@ -121,9 +123,10 @@ for (const [tp, label, block] of blockForms) {
     assert.equal(json.code, 0, json.stderr);
     assert.deepEqual(doctorReport.parse(JSON.parse(json.stdout)).providers.find(row => row.id === "gemini"),
       { id: "gemini", enabled: false, state: "removed", expiresAt: null, renewable: false });
-    // Cursor's presence probe proves that the darwin child records a real Keychain call attempt.
+    // The Cursor and Z.ai presence probes prove that the darwin child records a real Keychain call attempt.
     const login = join(keychainsPath(relay.folders), "login.keychain-db");
-    assert.deepEqual(json.calls, ["execFile /usr/bin/security",
+    assert.deepEqual(json.calls.sort(), ["execFile /usr/bin/security", "execFile /usr/bin/security",
+      `keychain ${JSON.stringify(["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"])}`,
       `keychain ${JSON.stringify(["find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", login])}`]);
     assert.deepEqual({ text: doctor.fileCalls, json: json.fileCalls }, { text: [], json: [] },
       "Doctor must not directly access Keychain files");

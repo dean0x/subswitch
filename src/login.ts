@@ -1,7 +1,3 @@
-import { runDevinLogin } from "./devin-login.js";
-import type { DevinCommandDeps } from "./devin-runner.js";
-import { runAgyLogin } from "./agy-login.js";
-import type { AgyRunner } from "./agy-runner.js";
 import { apiKeyEnvPresence, isApiKeyFormat, type ApiKeySpec } from "./api-key-reader.js";
 import { isKeychainWriteKey, type KeychainWriteError } from "./api-key-store.js";
 import {
@@ -18,14 +14,14 @@ export interface LoginDeps extends LoginConfigDeps {
   readonly prompts: () => Promise<LoginPrompts>;
   readonly store: (key: string, spec: ApiKeySpec) => Promise<Result<void, KeychainWriteError>>;
   readonly readBack: (spec: ApiKeySpec) => Promise<string | undefined>;
-  readonly checkAgyVersion: (binaryPath: string | undefined) => ReturnType<AgyRunner["checkVersion"]>;
-  readonly devin?: DevinCommandDeps;
   readonly write: (line: string) => void;
 }
 
 interface LoginProvider {
   readonly name: string;
   readonly flags: readonly string[];
+  /** Flags that the command accepts and ignores, so that old scripts do not fail. The usage text does not list them. */
+  readonly unlistedFlags?: readonly string[];
   run(flags: ReadonlySet<string>, deps: LoginDeps): Promise<number>;
 }
 
@@ -100,10 +96,19 @@ const runZaiLogin = async (flags: ReadonlySet<string>, deps: LoginDeps): Promise
   return 0;
 };
 
+/** The agy and Devin routes are on without a login step. */
+const autoRouteLogin = (name: "agy" | "devin") => ({
+  name, flags: [], unlistedFlags: [ACCEPT_TERMS],
+  run: async (_flags: ReadonlySet<string>, deps: LoginDeps): Promise<number> => {
+    deps.write(`Nothing to do: this route is on, unless \`providers.${name}.enabled\` is \`false\`.`);
+    return 0;
+  },
+});
+
 const LOGIN_PROVIDERS = [
   { name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin },
-  { name: "agy", flags: [ACCEPT_TERMS], run: runAgyLogin },
-  { name: "devin", flags: [ACCEPT_TERMS], run: runDevinLogin },
+  autoRouteLogin("agy"),
+  autoRouteLogin("devin"),
 ] as const satisfies readonly LoginProvider[];
 
 export const loginUsage = (table: readonly LoginProvider[] = LOGIN_PROVIDERS): readonly string[] =>
@@ -113,7 +118,8 @@ export const parseLogin = (args: readonly string[], table: readonly LoginProvide
   const [name, ...rest] = args;
   const provider = table.find(row => row.name === name);
   const flags = new Set(rest);
-  if (provider === undefined || rest.length !== flags.size || rest.some(flag => !provider.flags.includes(flag))) {
+  if (provider === undefined || rest.length !== flags.size
+    || rest.some(flag => !provider.flags.includes(flag) && provider.unlistedFlags?.includes(flag) !== true)) {
     return err(`Accepted login commands: ${loginUsage(table).join("; ")}.`);
   }
   return ok({ provider, flags });

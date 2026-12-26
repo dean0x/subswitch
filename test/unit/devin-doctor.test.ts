@@ -11,13 +11,14 @@ import { runDoctor } from "../../src/doctor.js";
 import { liveDevinRunner } from "../../src/server.js";
 import { cliChildFolders } from "../helpers/cli-child.js";
 import { prepareDevinFake } from "../helpers/devin-fake-acp.js";
+import { hideHostPrograms } from "../helpers/host-programs.js";
 
 const system = "/Library/Application Support/Devin/system.json";
-const terms = "You turned this route on without the login step. Cognition can suspend your Devin account without notice. Run `subswitch login devin` to read the terms.";
 const current = "2026-12-22";
 const fixture = async (t: TestContext, scenario = "leg:plain", managed = false) => {
   const { home, configFile } = await cliChildFolders();
   t.after(() => fsPromises.rm(home, { recursive: true, force: true }));
+  t.after(hideHostPrograms());
   const fake = await prepareDevinFake(home, scenario);
   const stateDir = join(home, "state"), starts: { args: string; cwd: string }[] = [];
   const presence = t.mock.method(fsPromises, "lstat", async (path: Parameters<typeof fsPromises.lstat>[0]) =>
@@ -30,7 +31,8 @@ const fixture = async (t: TestContext, scenario = "leg:plain", managed = false) 
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const env = { HOME: home, PATH: fake.path, XDG_DATA_HOME: join(home, "data") };
-  return { home, stateDir, starts, presence, opens, binary: join(fake.path, "devin"), async run(devin?: object) {
+  return { home, stateDir, starts, presence, opens, binary: join(fake.path, "devin"),
+    removePrograms() { env.PATH = join(home, "no-programs"); }, async run(devin?: object) {
     await fsPromises.writeFile(configFile, JSON.stringify({ providers: { ...(devin === undefined ? {} : { devin }),
       codex: { authFile: join(home, "absent-auth") }, ollama: { enabled: false } } }));
     const loaded = loadConfig({ configPath: configFile, env });
@@ -84,16 +86,49 @@ for (const [scenario, status, exit] of [["leg:plain", "signed in", 0], ["leg:sta
   });
 }
 
+const systemChecks = (f: Awaited<ReturnType<typeof fixture>>) => f.presence.mock.calls.filter(call => call.arguments[0] === system).length;
+const noProbe = async (f: Awaited<ReturnType<typeof fixture>>) => {
+  assert.equal(f.starts.length, 0);
+  assert.equal(systemChecks(f), 0);
+  await assert.rejects(fsPromises.stat(f.stateDir), { code: "ENOENT" });
+};
+
 it("TP-154 gives one off row and does not start or probe Devin", async t => {
   const f = await fixture(t);
-  for (const block of [undefined, { binaryPath: f.binary }, { enabled: false }]) {
+  for (const block of [{ enabled: false }, { enabled: false, binaryPath: f.binary }]) {
     const r = await f.run(block);
     assert.equal(r.rows.length, 1);
-    assert.match(r.rows[0] ?? "", /not turned on.*subswitch login devin/);
-    if (block !== undefined) assert.match(r.rows[0] ?? "", /enabled: true/);
-    assert.equal(f.starts.length, 0);
-    assert.equal(f.presence.mock.calls.filter(call => call.arguments[0] === system).length, 0);
+    assert.match(r.rows[0] ?? "", /not turned on \(set `providers\.devin\.enabled` to `true`\)/);
+    assert.equal(r.exit, 0);
+    await noProbe(f);
   }
+});
+
+for (const [name, arrange, found] of [
+  ["a program", async () => {}, "program found; sign-in not checked"],
+  ["no program", async (f: Awaited<ReturnType<typeof fixture>>) => f.removePrograms(), devinErrorReply({ code: "binary_missing" }).text],
+  ["an unverified program", async (f: Awaited<ReturnType<typeof fixture>>) => fsPromises.chmod(f.binary, 0o777),
+    devinErrorReply({ code: "launcher_unverified" }).text],
+] as const) {
+  it(`in auto with ${name}, checks only the program layout and keeps the exit code`, async t => {
+    const f = await fixture(t);
+    await arrange(f);
+    const r = await f.run();
+    assert.deepEqual(r.rows.map(row => row.replace(/:\s+/, ": ")), [`devin auth: auto (no block); ${found}`]);
+    assert.equal(r.exit, 0);
+    await noProbe(f);
+  });
+}
+
+it("a block with no enabled key keeps the full check, and no program fails the check", async t => {
+  const f = await fixture(t);
+  const found = await f.run({});
+  assert.deepEqual(f.starts.map(s => s.args), ["--version", "auth status --process-model in-process"]);
+  assert.equal(found.exit, 0);
+  f.removePrograms();
+  const missing = await f.run({});
+  assert.ok(missing.rows.some(line => line.startsWith("devin version:") && line.includes("FAIL")));
+  assert.equal(missing.exit, 1);
 });
 
 for (const [code, scenario] of [["binary_missing", "leg:plain"], ["launcher_unverified", "leg:plain"],
@@ -113,15 +148,14 @@ for (const [code, scenario] of [["binary_missing", "leg:plain"], ["launcher_unve
   });
 }
 
-it("TP-141 TP-158 notes the system file by presence and keeps the exit code for terms", async t => {
+it("TP-141 TP-158 notes the system file by presence and shows no terms row", async t => {
   const f = await fixture(t, "leg:plain", true);
   for (const termsNotice of [undefined, "old", current]) {
     const r = await f.run({ enabled: true, termsNotice });
     assert.ok(r.rows.some(line => line.startsWith("devin.binary:") && line.includes(f.binary)));
     assert.match(r.rows.find(line => line.startsWith("devin version:")) ?? "", /3000\.17\.27/);
     assert.match(r.rows.find(line => line.startsWith("devin system:")) ?? "", /system\.json.*host, the account and the proxy/);
-    const warning = r.rows.find(line => line.startsWith("devin terms:"));
-    assert.equal(warning?.replace(/^devin terms:\s+WARN /, ""), termsNotice === current ? undefined : terms);
+    assert.equal(r.rows.some(line => line.startsWith("devin terms:")), false);
     assert.equal(r.exit, 0);
   }
   assert.equal(f.presence.mock.calls.filter(call => call.arguments[0] === system).length, 3);

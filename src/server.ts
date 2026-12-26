@@ -7,7 +7,6 @@ import { homedir } from "node:os";
 import { createAgyLeg, replyAgyFailure, type AgyLegProbe, type AgyLegRuntime } from "./agy-leg.js";
 import { AGY_MCP_PATH, createAgyMcp, type AgyMcp } from "./agy-mcp.js";
 import { createAgyRunner, type AgyRunner, type AgyStartError } from "./agy-runner.js";
-import { AGY_LOGIN_COMMAND } from "./agy-contract.js";
 import { prepareAgyWorkspaces, type AgyStartTime, type AgyWorkspaceOptions } from "./agy-workspace.js";
 import type { AcpProcessQueryError, AcpStartTime } from "./acp-workspace.js";
 import { OLLAMA_ERRORS, renderOllamaError, type OllamaErrorCode } from "./ollama-errors.js";
@@ -18,7 +17,7 @@ import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
 import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { CursorConversations } from "./cursor-conversations.js";
-import { isTrustedBinaryFile, type AppBundleTrustFs, type LinkedBinaryTrustFs } from "./binary-trust.js";
+import { isTrustedBinaryFile, livePrivateGroup, type AppBundleTrustFs, type LinkedBinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
@@ -29,6 +28,7 @@ import {
   createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
 } from "./cursor-runner.js";
 import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
+import { cliInstallFolders } from "./cli-binary.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
@@ -73,7 +73,7 @@ import {
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
-import { ANTHROPIC_EVENTS, DEVIN_EVENTS, providerEvents } from "./provider-events.js";
+import { ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
@@ -104,10 +104,9 @@ import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
   type DevinLegError, type DevinLegRuntime } from "./devin-leg.js";
-import { createDevinRunner, type DevinRunnerIo } from "./devin-runner.js";
+import { createDevinRunner, type DevinCommandDeps, type DevinRunnerIo } from "./devin-runner.js";
 import { checkDevinState } from "./devin-workspace.js";
 import { devinRouteReport } from "./devin-models.js";
-import { DEVIN_TERMS_NOTICE, DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
 import type { CodexRepairResult } from "./codex-config-repair.js";
@@ -412,6 +411,8 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
     },
     probeKeychain: probe,
     lstat: (path) => lstat(path),
+    agyRunner: (binaryPath) => resolveLiveAgy(binaryPath, env),
+    devin: liveDevinCommandDeps(homedir(), env),
   };
 };
 
@@ -436,6 +437,7 @@ export interface LiveCursorDeps extends CursorFolders {
 const liveCliBinaryFs = () => ({
   realpath: realpathSync.native, lstat: (path) => lstatSync(path), readlink: readlinkSync,
   checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(), platform: process.platform,
+  privateGroup: livePrivateGroup(process.getuid?.()),
 } satisfies LinkedBinaryTrustFs);
 
 // Node copies the parent's coverage setting unless the child env owns the key.
@@ -498,7 +500,7 @@ const liveAcpBinaryFs = (): DevinRunnerIo["fs"] => {
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = fstatSync(fd);
-        if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid)) return { bytes: Buffer.alloc(0), stat };
+        if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid, fs)) return { bytes: Buffer.alloc(0), stat };
         const bytes = Buffer.alloc(maxBytes);
         const count = readSync(fd, bytes, 0, maxBytes, 0);
         return { bytes: bytes.subarray(0, count), stat };
@@ -514,12 +516,9 @@ export const resolveLiveAgy = (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
   admitSpawn?: (kind: "acp" | "version") => boolean, groups?: ReturnType<typeof createCliGroupOwner>,
 ): AgyRunner => createAgyRunner(binaryPath, { env, spawn: spawnCli,
+  installFolders: cliInstallFolders(env["HOME"] ?? homedir()),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", processIdentity: acpProcessIdentity,
   ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: liveAcpBinaryFs() });
-
-/** Login can run only the version command. The runner checks the real file before the start. */
-export const checkAgyLoginVersion = (binaryPath: string | undefined, home: string, env: Readonly<NodeJS.ProcessEnv>) =>
-  resolveLiveAgy(binaryPath, env).checkVersion(home);
 
 /** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
 const resolveLiveCursor = async (
@@ -719,8 +718,13 @@ type DevinPrepared = Omit<DevinLegRuntime, "port">;
 type DevinServerIo = Pick<DevinRunnerIo, "env" | "home" | "spawn">;
 export const liveDevinRunner = (binaryPath: string | undefined, io: Omit<DevinServerIo, "spawn"> & { readonly spawn?: CliSpawn },
   groups?: ReturnType<typeof createCliGroupOwner>) => createDevinRunner(binaryPath, {
-  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
+  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(), installFolders: cliInstallFolders(io.home),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
+});
+
+/** The Devin checks of both doctor forms. */
+export const liveDevinCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>): DevinCommandDeps => ({
+  stateDir: subswitchStatePath(env, home), runner: (binaryPath) => liveDevinRunner(binaryPath, { home, env }),
 });
 
 type DevinProviderDeps = Partial<AcpPrepareTest<DevinPrepared, DevinLegError>> & {
@@ -985,8 +989,8 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 }
 
 const acpOff = {
-  agy: notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`),
-  devin: notOptedInHandler("Devin", "devin", "Run `subswitch login devin`."),
+  agy: notOptedInHandler("agy", "agy", "Set `providers.agy.enabled` to `true`."),
+  devin: notOptedInHandler("Devin", "devin", "Set `providers.devin.enabled` to `true`."),
 };
 const isAcpRoute = (id: ProviderId): id is keyof typeof acpOff => id === "agy" || id === "devin";
 
@@ -1010,10 +1014,6 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   }, directRequestable(config, "cursor"), directRequestable(config, "agy"),
   { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs }, directRequestable(config, "devin"));
   if (!generation.ok) return generation;
-  if (directRequestable(config, "devin") && config.providers.devin.termsNotice !== DEVIN_TERMS_NOTICE_ID &&
-      (current === undefined || !directRequestable(current.config, "devin"))) {
-    logger.log("warn", DEVIN_EVENTS.termsNoticeMissing, { notice: DEVIN_TERMS_NOTICE });
-  }
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
   // Each snapshot closes over its own routing table.
@@ -1186,8 +1186,7 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
         : candidate.providers.agy,
       devin: directRequestable(candidate, "devin") && started.devin !== undefined
         ? { ...started.devin, optedIn: devin.optedIn, aliases: devin.aliases,
-          ...(devin.enabled === undefined ? {} : { enabled: devin.enabled }),
-          ...(devin.termsNotice === undefined ? {} : { termsNotice: devin.termsNotice }) }
+          ...(devin.enabled === undefined ? {} : { enabled: devin.enabled }) }
         : devin,
       ollama: { ...candidate.providers.ollama, address: ollamaAddress },
     },
@@ -1379,7 +1378,9 @@ const buildHealthBody = (
       const modelCount = routableModelCount(MODEL_REGISTRY, id);
       const keyProvider = credentialKeyProvider(id, credential);
       if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
-      if (isAcpRoute(id)) return { id, configured: d.active, ...(id === "agy" ? agyRouteReport(d.active) : devinRouteReport(d.active)) };
+      if (isAcpRoute(id)) {
+        return { id, configured: d.active, ...(id === "agy" ? agyRouteReport(d.requestable) : devinRouteReport(d.requestable)) };
+      }
       // A provider without its block is not configured, and health does not stat its file.
       if (!d.active) return { id, configured: false, modelCount };
       const apiKeyStatus = (): { configured: boolean; keySource: "env" | null } => {

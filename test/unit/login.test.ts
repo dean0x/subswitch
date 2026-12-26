@@ -72,7 +72,6 @@ const fixture = async (t: TestContext, content = "{}") => {
     readBack: async spec => { recordReadBack(spec); return key; },
     serviceConfigPath: () => undefined,
     validateConfig: config => vetConfig(config, { log() {} }).ok,
-    checkAgyVersion: async () => assert.fail("The Z.ai login must not check agy"),
     write: line => { lines.push(line); events.push("output"); },
   };
   const run = (changes: Partial<LoginDeps> = {}, accept = false) => {
@@ -409,6 +408,24 @@ it("selects the user file and refuses relative, project and linked targets", asy
   assert.equal(await readFile(hard, "utf8"), '{"port":5533}');
   assert.equal(await readFile(project, "utf8"), '{"port":5533}');
 });
+
+for (const name of ["agy", "devin"]) {
+  it(`accepts the ${name} script flag without listing it, and uses no login dependency`, async t => {
+    const f = await fixture(t, "not a config");
+    const unused = async () => assert.fail(`The ${name} login must not use this dependency`);
+    for (const args of [[name], [name, "--accept-terms"]]) {
+      const parsed = parseLogin(args);
+      assert.ok(parsed.ok);
+      assert.equal(await runLogin(parsed.value, { ...f.deps, fs: { readFile: unused, stageWrite: unused }, prompts: unused }), 0);
+    }
+    assert.deepEqual(f.lines, Array.from({ length: 2 },
+      () => `Nothing to do: this route is on, unless \`providers.${name}.enabled\` is \`false\`.`));
+    assert.deepEqual(f.events, ["output", "output"]);
+    assert.ok(loginUsage().includes(`subswitch login ${name}`));
+    assert.equal(parseLogin([name, "--other"]).ok, false);
+    assert.equal(parseLogin([name, "--accept-terms", "--accept-terms"]).ok, false);
+  });
+}
 
 it("uses only the exact flags of the selected provider and lists fake and real rows", () => {
   const table = [{ name: "fixture", flags: ["--other"], run: async () => 0 },

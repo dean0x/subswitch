@@ -1,11 +1,16 @@
 import type { Stats } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, sep } from "node:path";
+import { readBoundedRegularFile } from "./bounded-file.js";
 import { err, ok, type Result } from "./result.js";
 
 export const MAX_BINARY_PARENT_DEPTH = 1024;
 const MAX_SYMLINKS = 40;
 const APP_BUNDLE_SUFFIX = ".app";
 const MAC_ADMIN_GID = 80;
+const PASSWD_FILE = "/etc/passwd";
+const GROUP_FILE = "/etc/group";
+const MAX_ACCOUNT_FILE_BYTES = 1024 * 1024;
+const ACCOUNT_ID = /^(?:0|[1-9][0-9]{0,9})$/;
 const HOMEBREW_PREFIXES = ["/opt/homebrew", "/usr/local"] as const;
 export type HomebrewPrefix = typeof HOMEBREW_PREFIXES[number];
 type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode"> & Partial<Pick<Stats, "gid">>;
@@ -34,6 +39,8 @@ export interface BinaryTrustFs {
   readonly checkExecutable: (path: string) => void;
   readonly uid: number | undefined;
   readonly platform?: NodeJS.Platform;
+  /** The gid of the private group of the user, or undefined. Only the Linux checks call it. */
+  readonly privateGroup?: () => number | undefined;
 }
 
 export interface LinkedBinaryTrustFs extends BinaryTrustFs {
@@ -53,8 +60,59 @@ export interface TrustedAppBundle {
 
 const ownedByUserOrRoot = (stat: Pick<BinaryStat, "uid">, uid: number): boolean => stat.uid === uid || stat.uid === 0;
 const sharedWrite = (stat: Pick<BinaryStat, "mode">): boolean => (stat.mode & 0o022) !== 0;
-export const isTrustedBinaryFile = (stat: Pick<BinaryStat, "isFile" | "uid" | "mode">, uid: number): boolean =>
-  stat.isFile() && ownedByUserOrRoot(stat, uid) && !sharedWrite(stat);
+
+type GroupTrust = Pick<BinaryTrustFs, "platform" | "privateGroup">;
+// On Linux, the private group of the user can write to a file or folder that the user owns. Root and all other users cannot.
+const privateGroupWrite = (stat: Pick<BinaryStat, "uid" | "gid" | "mode">, uid: number, fs: GroupTrust): boolean =>
+  fs.platform === "linux" && (stat.mode & 0o022) === 0o020 && stat.uid === uid && stat.uid !== 0
+  && stat.gid !== undefined && stat.gid === fs.privateGroup?.();
+
+/** Without `fs`, no group can write to the file. */
+export const isTrustedBinaryFile = (
+  stat: Pick<BinaryStat, "isFile" | "uid" | "gid" | "mode">, uid: number, fs: GroupTrust = {},
+): boolean => stat.isFile() && ownedByUserOrRoot(stat, uid) && (!sharedWrite(stat) || privateGroupWrite(stat, uid, fs));
+
+// The fields of each entry of a passwd or group file. Undefined if one line is not clear.
+const accountEntries = (text: string, fields: number): readonly (readonly string[])[] | undefined => {
+  const entries = text.split("\n").filter((line) => line !== "" && !line.startsWith("#")).map((line) => line.split(":"));
+  // A name cannot be empty, start with a space, or start a compat line with `+` or `-`.
+  return entries.every((entry) => entry.length === fields && /^[^\s+-]/.test(entry[0] ?? "")) ? entries : undefined;
+};
+
+/**
+ * The gid of the private group of `uid`: its primary group, with the name of the user, and with no other user in it.
+ * Undefined if a fact is missing or not clear.
+ */
+export const privateGroupOf = (uid: number, passwd: string, group: string): number | undefined => {
+  const users = accountEntries(passwd, 7)?.map(([name = "", , id = "", gid = ""]) => ({ name, id, gid }));
+  const groups = accountEntries(group, 4)?.map(([name = "", , gid = "", members = ""]) => ({ name, gid, members }));
+  if (users === undefined || groups === undefined || !users.every((entry) => ACCOUNT_ID.test(entry.id))
+    || ![...users, ...groups].every((entry) => ACCOUNT_ID.test(entry.gid))) return undefined;
+  const [user, ...sameUid] = users.filter((entry) => Number(entry.id) === uid);
+  if (user === undefined || sameUid.length > 0) return undefined;
+  const { name, gid } = user;
+  const sameUser = users.filter((entry) => entry.name === name || entry.gid === gid);
+  const [own, ...sameGroup] = groups.filter((entry) => entry.name === name || entry.gid === gid);
+  if (sameUser.length !== 1 || own === undefined || sameGroup.length > 0) return undefined;
+  return own.name === name && own.gid === gid && (own.members === "" || own.members === name) ? Number(gid) : undefined;
+};
+
+/** Undefined if the file is missing, too large or not readable. */
+export const readAccountFile = (path: string): string | undefined => {
+  const read = readBoundedRegularFile(path, MAX_ACCOUNT_FILE_BYTES);
+  // One character for each byte: two different names stay different.
+  return read.ok ? read.value?.toString("latin1") : undefined;
+};
+
+/** Each call reads the two files again, so a new member of the group has an effect with no restart. */
+export const livePrivateGroup = (
+  uid: number | undefined, read: (path: string) => string | undefined = readAccountFile,
+) => (): number | undefined => {
+  if (uid === undefined) return undefined;
+  const passwd = read(PASSWD_FILE);
+  const group = read(GROUP_FILE);
+  return passwd === undefined || group === undefined ? undefined : privateGroupOf(uid, passwd, group);
+};
 
 const isMissingPath = (cause: unknown): boolean =>
   cause instanceof Error && "code" in cause && (cause.code === "ENOENT" || cause.code === "ENOTDIR");
@@ -88,7 +146,8 @@ const allowsSharedParent = (parent: string, stat: BinaryStat, fs: BinaryTrustFs,
 };
 
 const trustedParent = (path: string, stat: BinaryStat, fs: BinaryTrustFs, uid: number, policy: ParentPolicy): boolean =>
-  stat.isDirectory() && ownedByUserOrRoot(stat, uid) && (!sharedWrite(stat) || allowsSharedParent(path, stat, fs, policy));
+  stat.isDirectory() && ownedByUserOrRoot(stat, uid)
+  && (!sharedWrite(stat) || allowsSharedParent(path, stat, fs, policy) || privateGroupWrite(stat, uid, fs));
 
 const checkBinaryParents = (
   directory: string, fs: BinaryTrustFs, uid: number, policy: ParentPolicy,
@@ -121,7 +180,7 @@ const checkFile = (
   }
   try {
     const directory = dirname(real);
-    if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid)) {
+    if (!isAbsolute(real) || directory.includes(delimiter) || !isTrustedBinaryFile(fs.lstat(real), uid, fs)) {
       return err("untrusted_path");
     }
     const caskroom = caskPackage === undefined ? undefined : homebrewCaskroomFor(real);
@@ -183,7 +242,7 @@ export const checkExecutableLinks = (
         if (isAbsolute(target)) parent = sep;
         for (const segment of next) pending.push(segment);
       } else if (pending.length === 0) {
-        return path === real && isTrustedBinaryFile(stat, uid);
+        return path === real && isTrustedBinaryFile(stat, uid, fs);
       } else {
         const allowBin = path === bin && candidate === `${bin}${sep}${pending[0]}` && pending.length === 1;
         if (!trustedParent(path, stat, fs, uid, allowBin ? binPolicy : policy)) return false;

@@ -1,6 +1,4 @@
 import { createColors } from "picocolors";
-import { DEVIN_TERMS_NOTICE } from "./devin-contract.js";
-import { DEVIN_EVENTS } from "./provider-events.js";
 import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
 import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
 import type { AcpSkipSource, AcpStopRecord } from "./acp-profile.js";
@@ -39,7 +37,6 @@ export const isAuthFallbackLogTarget = (value: unknown): value is AuthFallbackLo
  */
 export interface LogFields extends AcpStopRecord {
   readonly skipSource?: AcpSkipSource;
-  readonly notice?: typeof DEVIN_TERMS_NOTICE;
   readonly model?: string;
   readonly path?: string;
   readonly route?: string;
@@ -132,7 +129,6 @@ export const FIELD_KEYS = [
   "version",
   "requesterPid",
   "requesterPpid",
-  "notice",
   "stopSource",
   "skipSource",
   "errorOutputBytes",
@@ -173,7 +169,6 @@ export function renderLogLine(level: LogLevel, event: string, fields?: LogFields
     for (const key of FIELD_KEYS) {
       const value = fields[key];
       if (value === undefined) continue;
-      if (key === "notice" && (event !== DEVIN_EVENTS.termsNoticeMissing || value !== DEVIN_TERMS_NOTICE)) continue;
       if (key === "entry" && !isEntry(value)) continue;
       if (key === "target" && !isAuthFallbackLogTarget(value)) continue;
       parts.push(`${key}=${renderToken(String(value))}`);
@@ -226,8 +221,7 @@ export const createConsoleLogger = (
 
   return {
     log(level, event, fields) {
-      const termsReminder = level === "warn" && event === DEVIN_EVENTS.termsNoticeMissing && fields?.notice === DEVIN_TERMS_NOTICE;
-      if (!termsReminder && LEVEL_ORDER[level] < LEVEL_ORDER[minLevel]) return;
+      if (LEVEL_ORDER[level] < LEVEL_ORDER[minLevel]) return;
       const line = renderLogLine(level, event, fields);
       if (!color) {
         write(line);

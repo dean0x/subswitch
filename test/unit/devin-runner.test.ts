@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
+import { cliInstallFolders } from "../../src/cli-binary.js";
 import type { CliSpawn } from "../../src/cli-process.js";
 import { devinErrorReply } from "../../src/devin-errors.js";
 import { createDevinRunner, type DevinRunnerIo } from "../../src/devin-runner.js";
 import { err, ok } from "../../src/result.js";
+import { liveDevinRunner } from "../../src/server.js";
 
 const folders = { cwd: "/private/job/cwd", home: "/private/job/home", configHome: "/private/job/config",
   sessions: "/private/job/sessions" };
@@ -29,7 +33,7 @@ const fixture = (options: {
   binary?: string; entry?: string; version?: string; env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform; header?: string; missingHelper?: boolean; hangVersion?: boolean;
   stats?: Readonly<Record<string, { uid?: number; gid?: number; mode?: number; link?: boolean }>>;
-  onVersion?: () => void;
+  onVersion?: () => void; installFolders?: readonly string[];
 } = {}) => {
   let binary = options.binary ?? curlPath;
   let ino = 2;
@@ -47,7 +51,7 @@ const fixture = (options: {
   const calls: Parameters<CliSpawn>[] = [];
   const signals: (NodeJS.Signals | 0)[] = [];
   const io: DevinRunnerIo = {
-    home: "/account/home", env: { PATH: dirname(entry), ...options.env },
+    home: "/account/home", env: { PATH: dirname(entry), ...options.env }, installFolders: options.installFolders ?? [],
     signalGroup: (_pid, signal) => { signals.push(signal); return false; },
     fs: { uid: 100, platform: options.platform ?? "darwin", lstat: stat, checkExecutable: () => {},
       readlink: (path) => path === entry ? binary : assert.fail(`Unexpected link: ${path}`),
@@ -251,4 +255,54 @@ it("supplies the platform and link methods at the live CLI file boundary", () =>
   assert.match(adapter, /platform: process\.platform/);
   assert.match(adapter, /readlink: readlinkSync/);
   assert.match(adapter, /lstat:.*lstatSync/);
+  assert.match(adapter, /privateGroup: livePrivateGroup\(process\.getuid\?\.\(\)\)/);
+  assert.match(source, /!isTrustedBinaryFile\(stat, fs\.uid, fs\)\) return \{ bytes: Buffer\.alloc\(0\), stat \};/);
+});
+
+const installFolders = cliInstallFolders("/account/home");
+// The curl installer puts a link in ~/.local/bin. Homebrew puts a link in <prefix>/bin to the Caskroom.
+const curlInstall = { entry: "/account/home/.local/bin/devin",
+  binary: "/account/home/.local/share/devin/cli/_versions/current/bin/devin", layout: "curl", stats: {} } as const;
+const brewInstall = (prefix: string) => ({ entry: `${prefix}/bin/devin`,
+  binary: `${prefix}/Caskroom/devin-cli/ver/bin/devin`, layout: "homebrew", stats: {
+    [`${prefix}/Caskroom`]: { uid: 0, gid: 80, mode: 0o775 }, [`${prefix}/bin`]: { gid: 80, mode: 0o775 },
+  } } as const);
+
+for (const { layout, ...install } of [curlInstall, brewInstall("/opt/homebrew"), brewInstall("/usr/local")]) {
+  const found = { ...install, installFolders, env: { PATH: "" } };
+  it(`finds the ${layout} install at ${install.entry} when PATH does not have it`, async () => {
+    const { runner, calls } = fixture(found);
+    assert.deepEqual(runner.checkLayout(), ok({ binaryPath: install.binary, layout }));
+    assert.equal((await runner.start(acp)).ok, true);
+    const path = `${dirname(install.binary)}:/usr/bin:/bin:/usr/sbin:/sbin`;
+    assert.deepEqual(calls.map(([file, , options]) => [file, options.env["PATH"]]),
+      [[install.binary, path], [install.binary, path]]);
+  });
+
+  it(`refuses an untrusted ${layout} install at ${install.entry}, and does not report it as missing`, () => {
+    const { runner } = fixture({ ...found, stats: { ...install.stats, [install.binary]: { mode: 0o775 } } });
+    assert.deepEqual(runner.checkLayout(), untrusted);
+  });
+}
+
+it("reports the program as missing when there is no install folder to search", () => {
+  const { runner } = fixture({ ...curlInstall, env: { PATH: "" } });
+  assert.deepEqual(runner.checkLayout(), err({ code: "binary_missing" }));
+});
+
+it("finds a curl install in ~/.local/bin through the live wiring", async (t) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), "devin-folders-")));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const versions = join(home, ".local", "share", "devin", "cli", "_versions");
+  const release = join(versions, "3000.18.2");
+  for (const folder of [join(release, "bin"), join(release, "libexec"), join(home, ".local", "bin")]) {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+  }
+  for (const program of [join(release, "bin", "devin"), join(release, "libexec", "devin-telemetry")]) {
+    await writeFile(program, Buffer.from("7f454c46", "hex"), { mode: 0o700 });
+  }
+  await symlink("3000.18.2", join(versions, "current"));
+  await symlink(join(versions, "current", "bin", "devin"), join(home, ".local", "bin", "devin"));
+  assert.deepEqual(liveDevinRunner(undefined, { home, env: { PATH: "" } }).checkLayout(),
+    ok({ binaryPath: join(release, "bin", "devin"), layout: "curl" }));
 });

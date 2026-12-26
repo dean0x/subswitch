@@ -16,6 +16,8 @@
  * the fake Cursor executable next to the test log. SUBSWITCH_TEST_DEVIN_FAKE=1 permits
  * only spawn of the devin-test-bin executable next to the test log.
  *
+ * The preload always hides the `agy` and Devin programs in the shared install folders (host-programs.ts).
+ *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".
  * SUBSWITCH_TEST_FS_SYNC_READS=1 also records synchronous descriptor read attempts and successful reads of bytes.
@@ -27,6 +29,7 @@ import { dirname, join } from "node:path";
 import { isMainThread, Worker } from "node:worker_threads";
 import { recordNetwork } from "./network-recorder.js";
 import { recordFsPaths } from "./fs-path-recorder.js";
+import { hideHostPrograms } from "./host-programs.js";
 
 const log = process.env["SUBSWITCH_TEST_EXEC_LOG"];
 if (log === undefined) throw new Error("SUBSWITCH_TEST_EXEC_LOG must name the exec log file");
@@ -82,6 +85,7 @@ for (const name of DENIED) {
     throw new Error(`${name} is disabled in this test process`);
   };
 }
+hideHostPrograms();
 // Report commands must not inspect the host Ollama installation.
 const installFixture = process.env["SUBSWITCH_TEST_OLLAMA_INSTALL"];
 if (process.argv[2] === "doctor" || process.argv[2] === "models" || installFixture !== undefined) {

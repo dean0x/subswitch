@@ -138,8 +138,8 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
   configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }),
 });
 
-it("requires an explicit block for Together, Z.ai, agy and Ollama", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "opt-in", ollama: "opt-in", devin: "explicit" });
+it("requires an explicit block for Together, Z.ai and Ollama", () => {
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -180,7 +180,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, false, false, false]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -224,7 +224,7 @@ for (const id of ["kimi", "cursor"] as const) {
   });
 }
 
-describe("agy opt-in", () => {
+describe("agy config", () => {
   const loadAgy = (agy: unknown) => loadConfig({ configPath: "/fixture/config.json", env: {},
     readFile: () => JSON.stringify({ providers: { agy } }) });
   const limits = [
@@ -272,13 +272,17 @@ describe("agy opt-in", () => {
     }
   });
 
-  for (const [redirect, message] of [
-    [{ target: "agy:neon" }, "target provider does not accept redirects"],
-    [{ primary: "anthropic", fallbacks: [{ target: "agy:neon" }] }, "target does not support fallback"],
+  const redirect = { target: "agy:neon" };
+  const fallback = { primary: "anthropic", fallbacks: [{ target: "agy:neon" }] };
+  for (const [state, providers, rule, message] of [
+    ["auto", {}, redirect, "target provider is inactive"],
+    ["auto", {}, fallback, "target provider is inactive"],
+    ["configured", { agy: {} }, redirect, "target provider does not accept redirects"],
+    ["configured", { agy: {} }, fallback, "target does not support fallback"],
   ] as const) {
-    it(`refuses an active agy target: ${message}`, () => {
+    it(`refuses an agy ${"target" in rule ? "redirect" : "fallback"} target in the ${state} state`, () => {
       const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({
-        providers: { agy: {} }, modelRedirects: { "claude-opus-5-5": redirect },
+        providers, modelRedirects: { "claude-opus-5-5": rule },
       }) });
       assert.ok(loaded.ok);
       const vetted = vetConfig(loaded.value.config, { log: () => {} });
@@ -287,7 +291,7 @@ describe("agy opt-in", () => {
     });
   }
   for (const [label, agy, state] of [
-    ["absent", undefined, "off"], ["empty", {}, "configured"],
+    ["absent", undefined, "auto"], ["empty", {}, "configured"],
     ["enabled", { enabled: true }, "configured"], ["disabled", { enabled: false }, "off"],
   ] as const) {
     it(`sets admission to ${state} for an ${label} block`, () => {
@@ -295,7 +299,7 @@ describe("agy opt-in", () => {
         readFile: () => JSON.stringify({ providers: { agy } }) });
       assert.ok(loaded.ok);
       const { config } = loaded.value;
-      assert.deepEqual(providerState("agy", config.providers.agy), { kind: state, requestable: state === "configured" });
+      assert.deepEqual(providerState("agy", config.providers.agy), { kind: state, requestable: state !== "off" });
       assert.deepEqual(providerConfigFor(config, "agy"), { kind: "acp-cli", displayName: "agy", active: state === "configured" });
     });
   }

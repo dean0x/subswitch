@@ -3,6 +3,7 @@ import { it } from "node:test";
 import {
   resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedExecutable, resolveTrustedFile, type AppBundleTrustFs,
 } from "../../src/binary-trust.js";
+import { cliInstallFolders } from "../../src/cli-binary.js";
 import { resolveCliBinary, resolveCursorBinary } from "../../src/cursor-runner.js";
 import { err, ok } from "../../src/result.js";
 import * as trust from "../../src/binary-trust.js";
@@ -428,4 +429,26 @@ it("does not admit a Caskroom program for other trust rules", () => {
   assert.deepEqual(resolveTrustedAppCli(caskFile, fs, allowMacApplications), refused);
   assert.deepEqual(resolveTrustedExecutable(caskFile, fs, allowHomebrewCellar), refused);
   assert.deepEqual(resolveTrustedFile(caskFile, fs, allowHomebrewLib), refused);
+});
+
+it("applies the same Caskroom rule to a Homebrew link that the install folder search finds", () => {
+  const entry = "/opt/homebrew/bin/program";
+  const fs = { ...caskFs({ "/opt/homebrew/bin": adminDirectory, [entry]: link }), realpath: (path: string) => {
+    if (path === entry) return caskFile;
+    throw Object.assign(new Error("No entry"), { code: "ENOENT" });
+  } };
+  const search = (options: typeof caskOptions | undefined) =>
+    resolveCliBinary(undefined, "", fs, ["program"], undefined, options, cliInstallFolders("/account/home"));
+  assert.deepEqual(search(caskOptions), ok(caskFile));
+  assert.deepEqual(search(undefined), refused);
+});
+
+it("gives the Cursor lookup no install folder", () => {
+  const asked: string[] = [];
+  const fs = { ...caskFs(), realpath: (path: string) => {
+    asked.push(path);
+    throw Object.assign(new Error("No entry"), { code: "ENOENT" });
+  } };
+  assert.deepEqual(resolveCursorBinary(undefined, "/tools", fs), err("binary_missing"));
+  assert.deepEqual(asked, ["/tools/agent", "/tools/cursor-agent"]);
 });

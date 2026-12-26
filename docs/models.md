@@ -166,7 +166,7 @@ subswitch models --json | jq .models[].id
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
 - Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, `agy`, and `devin`.
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
-  The `agy` provider reports opt-in state, not sign-in or readiness.
+  The `agy` provider reports route state, not sign-in or readiness.
   The Devin provider reports route state and family count. When on, the top-level `devin` object lists the compiled families.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
   For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.

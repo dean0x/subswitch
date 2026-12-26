@@ -1,7 +1,9 @@
 import { isUtf8 } from "node:buffer";
 import { isAbsolute, join } from "node:path";
 import { abortable } from "./abortable.js";
-import { devinDataHome } from "./devin-runner.js";
+import type { AgyRunner } from "./agy-runner.js";
+import { devinDataHome, type DevinCommandDeps } from "./devin-runner.js";
+import { inspectDevinLayout } from "./devin-sign-in.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
@@ -64,6 +66,10 @@ export interface DoctorJsonDeps {
   readonly probeKeychain: (item: KeychainItem, signal: AbortSignal) => Promise<Result<{ readonly modifiedAtMs: number }, KeychainReadError>>;
   /** Check the directory entry once. Do not open or follow the file. */
   readonly lstat: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
+  /** For the layout check only. The type gives no way to start the program. */
+  readonly agyRunner?: (binaryPath: string | undefined) => Pick<AgyRunner, "checkLayout">;
+  /** For the layout check only: `inspectDevinLayout` starts no program. */
+  readonly devin?: DevinCommandDeps;
 }
 
 type OllamaRow = { readonly name: string; readonly verdict: OllamaSnapshot["rows"][number]["verdict"]
@@ -202,7 +208,10 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     return signIn("unknown");
   },
   together: apiKeyProbe("together", true),
-  zai: apiKeyProbe("zai", false),
+  // Check the GLM key also with no block, but never when the config says `enabled: false`.
+  // The row and the route stay off.
+  zai: (config, deps, _enabled, budget) =>
+    apiKeyProbe("zai", false)(config, deps, config.providers.zai.enabled !== false, budget),
   gemini: async () => signIn("removed"),
   agy: async () => signIn("not_checked"),
   devin: async (config, deps, _enabled, { signal }) => {
@@ -233,6 +242,34 @@ const withDeadline = async <T>(ms: number, run: (budget: OllamaHttpBudget) => Pr
   }
 };
 
+type Program = "found" | "not_found" | "unknown";
+type ProgramId = Extract<ProviderId, "agy" | "devin">;
+
+/** The install layout check of each CLI route. An error is its fault code. */
+const layoutChecks: Readonly<Record<ProgramId, (config: LoadConfigResult["config"], deps: DoctorJsonDeps) => Result<unknown, string>>> = {
+  agy: (config, deps) => deps.agyRunner?.(config.providers.agy.binaryPath).checkLayout() ?? err("unwired"),
+  devin: (config, deps) => {
+    const layout = inspectDevinLayout(config.providers.devin, deps.devin);
+    return layout.ok ? layout : err(layout.error.code);
+  },
+};
+
+/** Null means that the route is off. A check that did not run, or found another fault, gives `unknown`. */
+const checkProgram = (
+  id: ProgramId, config: LoadConfigResult["config"], deps: DoctorJsonDeps, expired: () => boolean,
+): Program | null => {
+  if (!directProviderState(config, id).requestable) return null;
+  if (expired()) return "unknown";
+  try {
+    const layout = layoutChecks[id](config, deps);
+    if (layout.ok) return "found";
+    return layout.error === "binary_missing" ? "not_found" : "unknown";
+  } catch {
+    // A failed dependency can include paths.
+    return "unknown";
+  }
+};
+
 /** Return one complete line or a fixed failure. The caller owns stdout and the exit code. */
 export const runDoctorJson = async (
   { config, configuredProviders }: Pick<LoadConfigResult, "config" | "configuredProviders">,
@@ -242,15 +279,22 @@ export const runDoctorJson = async (
   if (PROVIDER_IDS.length > MAX_PROVIDERS) return err("provider_limit");
   const checkedAt = isoDate(deps.now());
   if (checkedAt === undefined) return err("invalid_clock");
-  const providers = await withDeadline(TOTAL_MS, (total) => Promise.all(PROVIDER_IDS.map((id) =>
-    withDeadline(PROBE_MS, async (probe) => {
+  const providers = await withDeadline(TOTAL_MS, async (total) => {
+    const rows = await Promise.all(PROVIDER_IDS.map((id) => withDeadline(PROBE_MS, async (probe) => {
       const enabled = id === "codex" || configuredProviders.has(id);
       const signals = [total.signal, probe.signal];
       if (cancel !== undefined) signals.push(cancel);
       const budget = { deadline: Math.min(total.deadline, probe.deadline), signal: AbortSignal.any(signals) };
       const state = await probes[id](config, deps, enabled, budget);
       return { id, enabled, ...state };
-    }))));
+    })));
+    // Layout checks are synchronous, so the timer can not stop them. Run them last, one at a time,
+    // and read the clock before each one.
+    const expired = () => total.signal.aborted || cancel?.aborted === true || Date.now() >= total.deadline;
+    return rows.map((row) => row.id === "agy" || row.id === "devin"
+      ? { ...row, program: checkProgram(row.id, config, deps, expired) }
+      : row);
+  });
   const line = `${JSON.stringify({ schema: 1, version: SUBSWITCH_VERSION, checkedAt, providers })}\n`;
   return Buffer.byteLength(line, "utf8") <= MAX_OUTPUT_BYTES ? ok(line) : err("output_limit");
 };

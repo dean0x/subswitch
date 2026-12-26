@@ -472,7 +472,7 @@ export const fakeAgyInMemory = (scenario: FakeAgyScenario, io: PeerIo, env: Node
     return child;
   };
   return {
-    runner: createAgyRunner(path, { env, spawn, ...(io.admitSpawn === undefined ? {} : { admitSpawn: io.admitSpawn }),
+    runner: createAgyRunner(path, { env, spawn, installFolders: [], ...(io.admitSpawn === undefined ? {} : { admitSpawn: io.admitSpawn }),
       fs: { uid: 100, realpath: (input) => input, lstat: statFixture,
       checkExecutable: () => {}, readHeader: (_file, limit) => ({ bytes: bytes.subarray(0, limit), stat: statFixture(path) }) },
     signalGroup: (id, signal) => {
