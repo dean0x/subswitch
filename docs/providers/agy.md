@@ -103,28 +103,38 @@ A hook record, a local refusal or a fake test does not show that the tool did no
 | Class | Controls that can prevent the call | Detection or stop | Evidence | Prevention |
 | --- | --- | --- | --- | --- |
 | A: Built-ins with a permission request | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live refusal yet | `unknown` |
-| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | Two live refusals of a web search (`agy` 1.6.2). No live refusal of the other tools | `unknown` |
+| B: Built-ins without a permission request, such as web search, image generation and subagents | Private deny hook | Stop on the first tool outside the bridge | Three live refusals of a web search (`agy` 1.6.2 and 1.6.4). No live refusal of the other tools | `unknown` |
 | C: Built-ins that user rules permit | Private deny hook | Stop on the first tool outside the bridge | No live case planned | `unknown` |
 | D: Workspace reads and writes | Read-only workspace for writes; private deny hook | Stop on the first tool outside the bridge | The planned start check does not test a read or write refusal | `unknown` |
 | E: Tools of user MCP servers | Reject once; private deny hook | Stop on the first tool outside the bridge or on a rejected request | No live case planned | `unknown` |
-| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Two live Read calls, one after the other, each with its hook record (`agy` 1.6.2). No live calls at the same time | `unknown` |
+| F: Relay bridge tools | Current tool set; bounded input; one-time approval for a verified call | A new hook record per call; one answer per held call | Live Read calls, one after the other, each with its hook record (`agy` 1.6.2 and 1.6.4). No live calls at the same time | `unknown` |
 | G: Client-side ACP methods | No client capability; method refusal | No client method dispatch | A local refusal does not prove that `agy` refused a tool | `unknown` |
 
-Live check: it ran three times (`agy` 1.6.2, 2026-12-22). It has not passed as a whole yet.
-The first check stopped before a prompt. In the second check, `agy` refused the web search, but the hook also refused each other tool.
-Both causes are fixed. In the third check, three of the four runs passed:
+**The live check passed as a whole on 2026-12-26** with `agy` 1.6.4 on macOS. Three earlier checks (`agy` 1.6.2, 2026-12-22) did not pass as a whole.
+All four runs passed:
 
-- **Passed:** a text reply, a cancel with a follow-up in the same session, and two Read calls of Claude Code with their results.
-- **Not confirmed:** the run with the blocked web search. `agy` refused the search, and `agy` reported that it did not run.
-  The check could not confirm that Claude Code showed the error. In a rehearsal with a simulated `agy`, Claude Code sent the failed request a second time, and the check did not permit that.
-  Subswitch answers the second request itself. This has no live proof yet.
-- **Not shown:** two tool calls at the same time. `agy` sent the two Read calls one after the other. Only tests with a simulated `agy` cover calls at the same time.
-- **Not tested:** a tool search in Claude Code during an `agy` conversation.
+- **Blocked web search:** the hook ran, `agy` refused the search, and `agy` did not report that the search ran.
+  Claude Code sent the failed request a second time, got the same error and showed it.
+- **Text:** a fixed reply with its usage record and a clean exit.
+- **Cancel:** a cancel and a follow-up reply.
+- **Reads:** two Read calls of Claude Code with their results, each with its hook record.
+
+The pass applies to this `agy` version, account and Mac. It does not prove these cases:
+
+- a user who is not signed in to `agy`
+- the other built-in tools of `agy`
+- the tools of your own MCP servers
+- two tool calls at the same time. `agy` sent the two Read calls one after the other
+- a start with no `providers.agy` block, because the check writes its own block
+- a tool search in Claude Code during an `agy` conversation
+
+Tests with a simulated `agy` cover a start with no block and two tool calls at the same time.
+One refused tool does not prove a whole class, so the table keeps `unknown` for each class.
 
 The message order in the tests follows recorded `agy` 1.5.21 sessions and those checks.
 The hook format comes from the [Antigravity hooks docs](https://antigravity.google/docs/hooks).
-Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 the hook ran, its refusal had effect, and it permitted the Read calls.
-Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The live check read the refusal and the usage of `agy` 1.6.2. It does not record which of the two forms `agy` used. The `agy` sign-in error shape still needs live evidence.
+Subswitch follows these docs as of 2026-12-21. On `agy` 1.6.2 and 1.6.4 the hook ran, its refusal had effect, and it permitted the Read calls.
+Subswitch accepts a bridge call by its own name or as `call_mcp_tool` with the bridge and the tool in its input. The live check read the refusal and the usage of `agy` 1.6.2 and 1.6.4. It does not record which of the two forms `agy` used. The `agy` sign-in error shape still needs live evidence.
 
 ### agy config keys and limits
 

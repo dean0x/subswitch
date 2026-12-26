@@ -219,7 +219,11 @@ it("keeps agy setup and undo instructions without a hand-written block", () => {
 
 it("keeps the agy control matrix explicit about the live check", () => {
   const matrix = section("### agy tool controls and live status");
-  assert.match(matrix, /Live check: it ran three times .* It has not passed as a whole yet\./);
+  assert.match(matrix, /\*\*The live check passed as a whole on 2026-12-26\*\* with `agy` 1\.6\.4 on macOS\./);
+  for (const limit of ["It does not prove these cases:", "a user who is not signed in to `agy`", "the other built-in tools of `agy`",
+    "the tools of your own MCP servers", "two tool calls at the same time", "a start with no `providers.agy` block"]) {
+    assert.ok(matrix.includes(limit), limit);
+  }
   assert.deepEqual([...matrix.matchAll(/\| ([A-G]): [^|]+\|[^|]+\|[^|]+\|[^|]+\| `unknown` \|/g)].map(row => row[1]),
     ["A", "B", "C", "D", "E", "F", "G"]);
 });
