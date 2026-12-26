@@ -78,7 +78,7 @@ export const DEVIN_ERRORS = {
   binary_missing: row(503, event.binaryMissing,
     "Subswitch could not find the Devin CLI. Install it with curl or Homebrew. If it is installed, set `providers.devin.binaryPath` to its absolute path and restart the relay."),
   launcher_unverified: row(503, event.launcherUnverified,
-    "Subswitch found Devin but did not accept the installation. Use the native CLI from curl or Homebrew. You or root must own the program and each folder above it."),
+    "Subswitch found Devin but did not accept the installation. Use the native CLI from curl or Homebrew. You or root must own the program and each folder above it, and other users must not have write access."),
   version_unsupported: row(503, event.versionUnsupported, versionText("curl")),
   start_timeout: row(504, event.startupTimeout, "Subswitch timed out before Devin was ready."),
   turn_timeout: row(504, event.turnTimeout,

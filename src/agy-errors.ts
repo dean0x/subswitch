@@ -148,7 +148,7 @@ export const AGY_ERRORS = {
   },
   launcher_unverified: {
     status: 503, type: "api_error", event: AGY_EVENTS.launcherUnverified, headers: NO_RETRY,
-    text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. You or root must own the program and each folder above it.",
+    text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. You or root must own the program and each folder above it, and other users must not have write access.",
   },
   version_unsupported: {
     status: 503, type: "api_error", event: AGY_EVENTS.versionUnsupported, headers: NO_RETRY,

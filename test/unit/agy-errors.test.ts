@@ -40,7 +40,7 @@ it("gives a fixed sign-in hint and no CLI detail in a turn failure", () => {
         + "If it is installed, set `providers.agy.binaryPath` to its absolute path and restart the relay." },
     launcher_unverified: { status: 503, type: "api_error", headers: { "x-should-retry": "false" },
       text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. "
-        + "You or root must own the program and each folder above it." },
+        + "You or root must own the program and each folder above it, and other users must not have write access." },
     start_failed: { status: 503, type: "api_error",
       text: "Subswitch could not start agy. Subswitch can try again after 30 seconds." },
   });
