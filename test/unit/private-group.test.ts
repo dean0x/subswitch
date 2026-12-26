@@ -49,6 +49,8 @@ for (const [name, passwdText, groupText] of [
   ["two user entries with the user name", file(user, passwdLine("ada", 1001, 1001)), group],
   ["a compat line in the user file", file(user, "+::::::"), group],
   ["a compat line in the group file", passwd, file(own, "-eve:::")],
+  ["a compat line with numbers in the user file", file(user, passwdLine("+eve", 1001, 1001)), group],
+  ["a compat line with numbers in the group file", passwd, file(own, groupLine("-eve", 1001))],
   ["a short user line", file(user, "eve:x:1001"), group],
   ["a long user line", file(`${user}:extra`), group],
   ["a short group line", passwd, file(own, "eve:x:1001")],
