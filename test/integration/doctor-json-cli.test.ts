@@ -131,9 +131,12 @@ it("reports installed agy and Devin programs from their files and starts neither
   assert.ok(!(result.stdout + result.stderr).includes(folders.home), "Do not print a path");
 
   // Positive control: the recorder logs the start of a program in this folder by the text doctor.
-  // Use Devin only. The agy start also needs trusted modes on the checkout and on the Node install.
-  await runCliChild(folders, ["doctor"], options);
-  assert.ok((await programStarts()).includes(`spawn ${devin}`), "Record the Devin start");
+  // Devin must start. The agy start also needs trusted modes on the checkout and on the Node install.
+  // If agy does not start, the doctor must give that reason.
+  const text = await runCliChild(folders, ["doctor"], options);
+  const started = await programStarts();
+  assert.ok(started.includes(`spawn ${devin}`), text.stdout);
+  assert.ok(started.includes(`spawn ${agy}`) || text.stdout.includes("hook_path_unsafe"), text.stdout);
 });
 
 it("reads the default Kimi record with no provider blocks and makes no Keychain calls on Linux", async (t) => {
