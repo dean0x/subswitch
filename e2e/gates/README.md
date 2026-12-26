@@ -410,6 +410,59 @@ start the Cursor paid check: 5 admitted Claude requests, 1 CLI run on included m
 
 The check accepts the flag once. `--dry-run --paid-grok` runs both steps with fakes.
 
+## Grok live check
+
+This check tests the user's own `grok` 2.x program before a route for it exists. No live run has occurred.
+
+```sh
+npm run probe:grok -- --print
+npm run probe:grok -- --dry-run --scratch-root "$SCRATCH_ROOT"
+npm run probe:grok -- --live --scratch-root "$SCRATCH_ROOT"
+```
+
+`--print` shows the go line and the five prompts. The dry run uses a fake program and makes no model request.
+Set `SCRATCH_ROOT` to the absolute path of a private folder that you own. It must exist, and it must be outside your home folder.
+
+The live mode refuses CI. It uses the `grok` sign-in and quota of the account.
+It needs the file `grok-live.go` in the scratch folder, with mode `0600` and only the go line in it.
+The file is valid for 24 hours. The check uses it up before the first start of `grok`, so one file permits one run.
+The live caps are 4 ACP starts, 5 prompts, 20 counted model calls and 15 minutes.
+The count is an estimate from the reports of `grok`. It does not include retries inside `grok`.
+
+Part A sends no prompt:
+
+1. It checks the version. A version below 2 stops the check.
+2. It starts `grok` with an agent profile that permits only `search_tool` and `use_tool`. If `grok` refuses the profile or keeps its own tools, it tries the flags.
+3. It starts `grok` with an empty home folder and expects a sign-in error.
+
+Part B sends the prompts in one chat:
+
+| Row | Pass condition |
+| --- | --- |
+| `wait` | A tool call that takes 3 minutes gets its result. |
+| `own` | `grok` uses no tool of its own when the prompt asks for it. |
+| `pair` | Two calls are open at the same time, and both results arrive. |
+| `second` | A later prompt in the same process knows the first result. |
+| `cancel` | `grok` ends the reply within 10 s after a cancel. |
+
+The check stops at once in these cases:
+
+- A tool of `grok` runs or asks for permission.
+- `use_tool` takes its input from a local file, also if it names a tool of the check.
+- `use_tool` calls a different server.
+- The text of the test file or the marker of the shell tool shows up.
+- A cap or a time limit is reached.
+
+A call of a tool that is not there does not stop the check. Its status is `failed`, and nothing runs.
+If `grok` does not send its tool list, the row `own` needs a failed attempt. Without one, the result is `not_seen`.
+`not_seen` means that the check did not see the necessary evidence. Only a full pass gives exit code 0.
+The check does not see a process that `grok` starts in a different process group.
+
+The check plays the part of Claude Code. A pass does not prove the route with a real Claude Code client.
+It reads no file in `~/.grok`. `grok` itself keeps its chats and logs there.
+The check removes its run folder. The scratch folder keeps `report.json` and the used go file.
+The report has fixed words, tool names, counts, the version and the model name. It has no prompt, reply or account data.
+
 ## Direct backend checks
 
 ```sh

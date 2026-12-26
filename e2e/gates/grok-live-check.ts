@@ -77,7 +77,7 @@ export const ROWS = ["wait", "own", "pair", "second", "cancel"] as const satisfi
 
 type StopCause = WireCause | "prompt_cap" | "call_cap" | "start_cap" | "time_limit" | "signal" | "canary_hit" | "marker_hit" | "own_tools_listed" | "setup";
 type RowCause = StopCause | "no_reply" | "error_reply" | "no_call" | "call_lost" | "result_missing" | "separate_calls" | "new_start"
-  | "no_text" | "not_cancelled" | "target_not_shown" | "process_stays" | "extra_call";
+  | "no_text" | "not_cancelled" | "target_not_shown" | "extra_call";
 type RowResult = { readonly result: "pass" | "fail" | "not_seen" | "not_run"; readonly cause?: RowCause };
 type CandidateResult = { readonly candidate: Candidate; readonly outcome: "accepted" | "list_not_sent" | "own_tools_listed" | "refused";
   readonly step: "initialize" | "authenticate" | "session/new" | "tools" | "done"; readonly errorCode: number | null; readonly ownTools: readonly string[] };
