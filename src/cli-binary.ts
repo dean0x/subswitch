@@ -58,7 +58,8 @@ Result<string, "version_unsupported"> => {
   return ok(version);
 };
 
-export type CliBinaryStat = Pick<Stats, "isFile" | "uid" | "mode" | "dev" | "ino" | "ctimeMs" | "mtimeMs" | "size">;
+export type CliBinaryStat = Pick<Stats, "isFile" | "uid" | "mode" | "dev" | "ino" | "ctimeMs" | "mtimeMs" | "size">
+  & Partial<Pick<Stats, "gid">>;
 export interface CliBinaryFs extends BinaryTrustFs {
   readonly lstat: (path: string) => CliBinaryStat & Pick<Stats, "isDirectory">;
   readonly readHeader: (path: string, maxBytes: number) => { readonly bytes: Buffer; readonly stat: CliBinaryStat };
@@ -74,7 +75,7 @@ export const readNativeBinaryStat = (binaryPath: string, fs: CliBinaryFs, { head
 }): Result<CliBinaryStat, "untrusted_path"> => {
   try {
     const { bytes, stat } = fs.readHeader(binaryPath, headerBytes);
-    if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid) || bytes.length < 4 || bytes.length > headerBytes) {
+    if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid, fs) || bytes.length < 4 || bytes.length > headerBytes) {
       return err("untrusted_path");
     }
     const magic = bytes.readUInt32BE(0);

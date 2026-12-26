@@ -18,7 +18,7 @@ import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
 import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
 import { CursorConversations } from "./cursor-conversations.js";
-import { isTrustedBinaryFile, type AppBundleTrustFs, type LinkedBinaryTrustFs } from "./binary-trust.js";
+import { isTrustedBinaryFile, livePrivateGroup, type AppBundleTrustFs, type LinkedBinaryTrustFs } from "./binary-trust.js";
 import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
 import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
 import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
@@ -438,6 +438,7 @@ export interface LiveCursorDeps extends CursorFolders {
 const liveCliBinaryFs = () => ({
   realpath: realpathSync.native, lstat: (path) => lstatSync(path), readlink: readlinkSync,
   checkExecutable: (path) => accessSync(path, constants.X_OK), uid: process.getuid?.(), platform: process.platform,
+  privateGroup: livePrivateGroup(process.getuid?.()),
 } satisfies LinkedBinaryTrustFs);
 
 // Node copies the parent's coverage setting unless the child env owns the key.
@@ -500,7 +501,7 @@ const liveAcpBinaryFs = (): DevinRunnerIo["fs"] => {
       const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = fstatSync(fd);
-        if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid)) return { bytes: Buffer.alloc(0), stat };
+        if (fs.uid === undefined || !isTrustedBinaryFile(stat, fs.uid, fs)) return { bytes: Buffer.alloc(0), stat };
         const bytes = Buffer.alloc(maxBytes);
         const count = readSync(fd, bytes, 0, maxBytes, 0);
         return { bytes: bytes.subarray(0, count), stat };

@@ -255,6 +255,8 @@ it("supplies the platform and link methods at the live CLI file boundary", () =>
   assert.match(adapter, /platform: process\.platform/);
   assert.match(adapter, /readlink: readlinkSync/);
   assert.match(adapter, /lstat:.*lstatSync/);
+  assert.match(adapter, /privateGroup: livePrivateGroup\(process\.getuid\?\.\(\)\)/);
+  assert.match(source, /!isTrustedBinaryFile\(stat, fs\.uid, fs\)\) return \{ bytes: Buffer\.alloc\(0\), stat \};/);
 });
 
 const installFolders = cliInstallFolders("/account/home");

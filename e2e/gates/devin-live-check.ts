@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createAcpBridge } from "../../src/acp-bridge.js";
-import { isTrustedBinaryFile } from "../../src/binary-trust.js";
+import { isTrustedBinaryFile, livePrivateGroup } from "../../src/binary-trust.js";
 import { createCliGroupOwner, trackCliProcess, type CliSpawn } from "../../src/cli-process.js";
 import { isSameBinaryFile, type CliBinaryStat } from "../../src/cli-binary.js";
 import { DEVIN_CONFIG_PATH, DEVIN_TELEMETRY_PATH, DEVIN_VERSION_LINE, DEVIN_VERSION_MAX_BYTES } from "../../src/devin-contract.js";
@@ -97,7 +97,8 @@ export const hostFs = (home: string, env: GateIO["env"]): DevinRunnerIo["fs"] =>
     if (forbidden(normalize(path))) throw new Error("private_path");
     return use(path);
   };
-  return { uid, platform: process.platform, lstat: path => inspect(path, file => lstatSync(file)),
+  const trust = { platform: process.platform, privateGroup: livePrivateGroup(uid) };
+  return { uid, ...trust, lstat: path => inspect(path, file => lstatSync(file)),
     realpath: path => resolveChecked(path, forbidden), readlink: path => inspect(path, file => readlinkSync(file)),
     checkExecutable: path => inspect(path, file => accessSync(file, constants.X_OK)),
     readHeader: (path, maxBytes) => inspect(path, file => {
@@ -105,7 +106,7 @@ export const hostFs = (home: string, env: GateIO["env"]): DevinRunnerIo["fs"] =>
       const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = fstatSync(fd);
-        if (uid === undefined || !isTrustedBinaryFile(stat, uid)) return { bytes: Buffer.alloc(0), stat };
+        if (uid === undefined || !isTrustedBinaryFile(stat, uid, trust)) return { bytes: Buffer.alloc(0), stat };
         const bytes = Buffer.alloc(maxBytes);
         return { bytes: bytes.subarray(0, readSync(fd, bytes, 0, maxBytes, 0)), stat };
       } finally { closeSync(fd); }

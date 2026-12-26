@@ -26,7 +26,7 @@ const checkLauncherFiles = (launcher: string, directory: string, fs: BinaryTrust
   if (basename(launcher) !== "cursor-agent" || basename(versions) !== "versions"
     || basename(dirname(versions)) !== "cursor-agent") return true;
   const node = join(directory, "node");
-  if (!isTrustedBinaryFile(fs.lstat(node), uid) || !isTrustedBinaryFile(fs.lstat(join(directory, "index.js")), uid)) {
+  if (!isTrustedBinaryFile(fs.lstat(node), uid, fs) || !isTrustedBinaryFile(fs.lstat(join(directory, "index.js")), uid, fs)) {
     return false;
   }
   fs.checkExecutable(node);

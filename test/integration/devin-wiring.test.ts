@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { chownSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { chmod, mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { it } from "node:test";
+import { livePrivateGroup } from "../../src/binary-trust.js";
 import { object } from "../../src/plain-object.js";
 import { loadConfig } from "../../src/config.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
@@ -97,6 +98,21 @@ for (const [code, missing] of [["binary_missing", true], ["launcher_unverified",
     assert.equal(f.commands.length, 0);
   });
 }
+
+// Only Linux CI runs the live check with the modes of umask 0002. The result depends on the groups of the host.
+it("an auto route accepts group write on the program exactly when the group is private",
+  { skip: process.platform !== "linux" }, async t => {
+    const f = await devinRelay(t, { auto: true });
+    const uid = process.getuid?.() ?? 0, gid = process.getgid?.() ?? 0;
+    const bin = dirname(f.binary), helper = join(bin, "..", "libexec");
+    for (const path of [join(bin, ".."), bin, helper, join(bin, "devin"), join(helper, "devin-telemetry")]) {
+      chownSync(path, uid, gid);
+      await chmod(path, 0o775);
+    }
+    const reply = await f.post();
+    if (uid !== 0 && livePrivateGroup(uid)() === gid) assert.equal(reply.status, 200, await reply.clone().text());
+    else await message(reply, "launcher_unverified");
+  });
 
 it("a reload turns the route off and on with no restart, and a refused candidate keeps the old state", async t => {
   const f = await devinRelay(t, { auto: true });
