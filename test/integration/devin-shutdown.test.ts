@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import type { ChildProcess } from "node:child_process";
 import { access, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { it } from "node:test";
 import { object } from "../../src/plain-object.js";
-import { devinRelay, toolRequest } from "../helpers/devin-relay-fixture.js";
+import { devinRelay, ended, offReply, toolRequest } from "../helpers/devin-relay-fixture.js";
 
-const ended = (child: ChildProcess) => child.signalCode !== null || child.exitCode !== null;
 const promptStarted = async (f: Awaited<ReturnType<typeof devinRelay>>) => {
   for (let attempt = 0; attempt < 200; attempt++) {
     const command = f.commands.at(-1);
@@ -17,19 +15,27 @@ const promptStarted = async (f: Awaited<ReturnType<typeof devinRelay>>) => {
   return undefined;
 };
 
-for (const scenario of ["plain", "wait"] as const) {
-  it(`shutdown ends the Devin process of ${scenario === "plain" ? "an idle chat" : "an open prompt"}`, async t => {
+for (const [scenario, off] of [["plain", false], ["wait", false], ["wait", true]] as const) {
+  it(`shutdown ends the Devin process of ${scenario === "plain" ? "an idle chat" : "an open prompt"}${off ? " with the route off" : ""}`, async t => {
     const listeners = process.listenerCount("exit");
     const f = await devinRelay(t, { scenario });
     const reply = f.post();
     if (scenario === "plain") assert.equal((await reply).status, 200);
     const child = scenario === "plain" ? f.commands.at(-1)?.child : await promptStarted(f);
-    assert.ok(child);
+    assert.ok(child?.pid !== undefined);
+    const group = -child.pid;
+    if (off) {
+      await f.writeUser({ enabled: false });
+      await offReply(await f.later());
+    }
     assert.equal(ended(child), false);
     // An exit of the relay also ends the process group.
     assert.equal(process.listenerCount("exit"), listeners + 1);
+    const start = performance.now();
     await f.shutdown();
+    assert.ok(performance.now() - start < 3500);
     assert.ok(ended(child));
+    assert.throws(() => process.kill(group, 0), { code: "ESRCH" });
     await reply;
     assert.equal(process.listenerCount("exit"), listeners);
   });
