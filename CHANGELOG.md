@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The README is a short overview. The setup, limits, terms and data notes of each provider are in [docs/providers.md](docs/providers.md) and the pages that it links.
 
+### Fixed
+
+- A waiting Antigravity or Devin chat now continues if Claude Code changes the input of an earlier tool call in its history.
+
 ## [0.17.1] - 2026-12-25
 
 ### Changed
