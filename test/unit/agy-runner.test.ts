@@ -8,7 +8,7 @@ import { it } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createAgyRunner, type AgyBinaryStat } from "../../src/agy-runner.js";
 import { cliInstallFolders } from "../../src/cli-binary.js";
-import type { CursorSpawn } from "../../src/cursor-runner.js";
+import type { CliSpawn as CursorSpawn } from "../../src/cli-process.js";
 import { err, ok } from "../../src/result.js";
 import * as server from "../../src/server.js";
 

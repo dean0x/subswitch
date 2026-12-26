@@ -3,7 +3,7 @@ import { lstat, mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isTrustedBinaryFile, type BinaryTrustFs } from "./binary-trust.js";
 import { resolveCliBinary } from "./cli-binary.js";
-import { readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup } from "./cli-process.js";
+import { cliChildEnv, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup } from "./cli-process.js";
 import { CURSOR_FOLDERS, CURSOR_MAX_STDERR_BYTES, CURSOR_MCP_SERVER_NAME } from "./cursor-contract.js";
 import type { CursorErrorCode } from "./cursor-errors.js";
 import { isCursorModelId } from "./cursor-models.js";
@@ -16,9 +16,7 @@ export { CLOSE_AFTER_KILL_MS, type CliSpawn } from "./cli-process.js";
 const MODELS_TIMEOUT_MS = 10_000;
 const MAX_MODELS_BYTES = 256 * 1024;
 const MAX_MODEL_IDS = 2000;
-const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
 const UUID = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
-const ENV_NAME = /^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/;
 
 const checkLauncherFiles = (launcher: string, directory: string, fs: BinaryTrustFs, uid: number): boolean => {
   const versions = dirname(directory);
@@ -130,14 +128,6 @@ export type CursorProcess = CliProcess<CursorErrorCode>;
 export interface CursorRunner {
   readonly start: (form: CursorArgv) => Result<CursorProcess, CursorErrorCode>;
 }
-export const cliChildEnv = (source: Readonly<NodeJS.ProcessEnv>, binary: string): NodeJS.ProcessEnv => {
-  const env: NodeJS.ProcessEnv = { ...source };
-  for (const name of Object.keys(env)) {
-    if (!ENV_NAME.test(name)) Reflect.deleteProperty(env, name);
-  }
-  env["PATH"] = `${dirname(binary)}:${SYSTEM_PATH}`;
-  return env;
-};
 
 export const createCursorRunner = (binary: string, folders: CursorFolders, io: {
   readonly env: Readonly<NodeJS.ProcessEnv>;
