@@ -7,11 +7,15 @@ import { err, ok, type Result } from "./result.js";
 
 const MAX_PATH_ENTRIES = 1024;
 
+/** The usual install folders of a CLI, in search order. A login service does not have them on its PATH. */
+export const cliInstallFolders = (home: string): readonly string[] =>
+  [join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+
 type CheckLayout = (binary: string, directory: string, fs: BinaryTrustFs, uid: number, candidate: string) => boolean;
 
 export const resolveCliBinary = (
   binaryPath: string | undefined, path: string | undefined, fs: BinaryTrustFs, names: readonly [string] | readonly [string, string],
-  checkLayout?: CheckLayout, options?: ExecutableTrustOptions,
+  checkLayout?: CheckLayout, options?: ExecutableTrustOptions, installFolders: readonly string[] = [],
 ): Result<string, BinaryTrustError> => {
   const check = (candidate: string): Result<string, BinaryTrustError> => {
     const trusted = resolveTrustedExecutable(candidate, fs, options);
@@ -24,13 +28,17 @@ export const resolveCliBinary = (
     }
   };
   if (binaryPath !== undefined) return check(binaryPath);
-  const directories = (path ?? "").split(delimiter, MAX_PATH_ENTRIES).filter(isAbsolute);
+  const onPath = (path ?? "").split(delimiter, MAX_PATH_ENTRIES);
   let failure: BinaryTrustError = "missing_path";
-  for (const name of names) {
-    for (const directory of directories) {
-      const result = check(join(directory, name));
-      if (result.ok) return result;
-      if (result.error === "untrusted_path") failure = result.error;
+  // An install folder comes after all PATH folders, for each name.
+  for (const folders of [onPath, installFolders]) {
+    const directories = folders.filter(isAbsolute);
+    for (const name of names) {
+      for (const directory of directories) {
+        const result = check(join(directory, name));
+        if (result.ok) return result;
+        if (result.error === "untrusted_path") failure = result.error;
+      }
     }
   }
   return err(failure);

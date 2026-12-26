@@ -312,7 +312,8 @@ async function runStep1(root: string, mode: Mode, caller: GateIO["env"], realHom
     const fs = hostFs(realHome, { ...caller, PATH: lookup["PATH"] });
     const installFiles = (path: string) => [path, fs.realpath(join(dirname(path), DEVIN_TELEMETRY_PATH))];
     const identity = new Map<string, CliBinaryStat>();
-    const runner = createDevinRunner(undefined, { env: lookup, home: scratch, groups, signalGroup, fs, spawn: (path, args, options) => {
+    const runner = createDevinRunner(undefined, { env: lookup, home: scratch, installFolders: [], groups, signalGroup, fs,
+      spawn: (path, args, options) => {
         for (const file of installFiles(path)) identity.set(file, fs.lstat(file));
         if (!mayStart("version")) throw new Error("start_cap");
         const child = startCli(path, args, options);

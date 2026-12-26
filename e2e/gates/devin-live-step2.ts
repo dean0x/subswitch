@@ -297,7 +297,7 @@ export async function runStep2(root: string, mode: Mode, caller: GateIO["env"], 
       devin: { ...configured.providers.devin, enabled: true } } }, logger);
     if (!built.ok) throw Error("relay_failed");
     const deps = built.value;
-    const runner = createDevinRunner(undefined, { env, home, fs: hostFs(dry ? home : realHome, { ...caller, PATH: env.PATH }),
+    const runner = createDevinRunner(undefined, { env, home, installFolders: [], fs: hostFs(dry ? home : realHome, { ...caller, PATH: env.PATH }),
       signalGroup: (pid, name) => {
         if (name === "SIGTERM" && pid === currentPid && !acpClosed) relayStoppedPid = pid;
         return signalGroup(pid, name);

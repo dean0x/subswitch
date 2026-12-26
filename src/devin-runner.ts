@@ -44,6 +44,8 @@ export type DevinProcess = CliProcess<ProcessFault> & { readonly pid: number | u
 export interface DevinRunnerIo {
   readonly env: Readonly<NodeJS.ProcessEnv>;
   readonly home: string;
+  /** The lookup searches these folders after PATH. The child does not get them. */
+  readonly installFolders: readonly string[];
   readonly fs: CliBinaryFs & LinkedBinaryTrustFs;
   readonly spawn: CliSpawn;
   readonly signalGroup: SignalGroup;
@@ -74,7 +76,8 @@ const noControls = err({ code: "controls_unavailable" } as const);
 
 const checkInstall = (binaryPath: string | undefined, io: DevinRunnerIo): Result<CheckedInstall, LayoutFault> => {
   const resolve = (path: string | undefined) => resolveCliBinary(path, io.env["PATH"], io.fs, ["devin"],
-    (real, _directory, _fs, _uid, candidate) => checkExecutableLinks(candidate, real, io.fs, trustOptions), trustOptions);
+    (real, _directory, _fs, _uid, candidate) => checkExecutableLinks(candidate, real, io.fs, trustOptions), trustOptions,
+    io.installFolders);
   const binary = resolve(binaryPath);
   if (!binary.ok) return binary.error === "missing_path" ? err({ code: "binary_missing" }) : untrusted;
   const helper = resolve(join(dirname(binary.value), DEVIN_TELEMETRY_PATH));

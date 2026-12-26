@@ -29,6 +29,7 @@ import {
   createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
 } from "./cursor-runner.js";
 import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
+import { cliInstallFolders } from "./cli-binary.js";
 import { CursorUsageRecorder } from "./cursor-usage.js";
 import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
@@ -515,6 +516,7 @@ export const resolveLiveAgy = (
   binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv> = process.env,
   admitSpawn?: (kind: "acp" | "version") => boolean, groups?: ReturnType<typeof createCliGroupOwner>,
 ): AgyRunner => createAgyRunner(binaryPath, { env, spawn: spawnCli,
+  installFolders: cliInstallFolders(env["HOME"] ?? homedir()),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", processIdentity: acpProcessIdentity,
   ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: liveAcpBinaryFs() });
 
@@ -720,7 +722,7 @@ type DevinPrepared = Omit<DevinLegRuntime, "port">;
 type DevinServerIo = Pick<DevinRunnerIo, "env" | "home" | "spawn">;
 export const liveDevinRunner = (binaryPath: string | undefined, io: Omit<DevinServerIo, "spawn"> & { readonly spawn?: CliSpawn },
   groups?: ReturnType<typeof createCliGroupOwner>) => createDevinRunner(binaryPath, {
-  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
+  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(), installFolders: cliInstallFolders(io.home),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
 });
 

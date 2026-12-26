@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { dirname } from "node:path";
 import { it } from "node:test";
-import { isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, type CliBinaryFs } from "../../src/cli-binary.js";
+import {
+  cliInstallFolders, isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, type CliBinaryFs,
+} from "../../src/cli-binary.js";
 import { err, ok } from "../../src/result.js";
 
 const binary = "/install/bin/sample";
@@ -81,4 +84,65 @@ it("refuses changed file identity before start", () => {
   for (const key of ["dev", "ino", "ctimeMs", "mtimeMs", "size"] as const) {
     assert.equal(isSameBinaryFile(file, { ...file, [key]: file[key] + 1 }), false, key);
   }
+});
+
+const installFolders = cliInstallFolders("/account/home");
+const inUser = "/account/home/.local/bin/sample";
+const inBrew = "/opt/homebrew/bin/sample";
+const inLocal = "/usr/local/bin/sample";
+const onPath = "/path/sample";
+/** One program at each named path, with its mode. Mode 0o775 is not trusted. */
+const programs = (modes: Readonly<Record<string, number>>): CliBinaryFs => fixture({
+  realpath: (path) => {
+    if (Object.hasOwn(modes, path)) return path;
+    throw Object.assign(new Error("Missing sample file"), { code: "ENOENT" });
+  },
+  lstat: (path) => {
+    const mode = modes[path];
+    return mode === undefined ? directory : { ...file, mode };
+  },
+});
+const search = (modes: Readonly<Record<string, number>>, binaryPath?: string, folders = installFolders) =>
+  resolveCliBinary(binaryPath, "/path", programs(modes), ["sample"], undefined, undefined, folders);
+
+it("lists the user folder before the two Homebrew folders", () => {
+  assert.deepEqual(installFolders, ["/account/home/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]);
+});
+
+for (const path of [inUser, inBrew, inLocal]) {
+  it(`finds a program in ${dirname(path)} when PATH does not have it`, () => {
+    assert.deepEqual(search({ [path]: 0o755 }), ok(path));
+  });
+}
+
+it("selects binaryPath, then PATH, then each install folder in order", () => {
+  const all = { "/pinned/sample": 0o755, [onPath]: 0o755, [inUser]: 0o755, [inBrew]: 0o755, [inLocal]: 0o755 };
+  assert.deepEqual(search(all, "/pinned/sample"), ok("/pinned/sample"));
+  assert.deepEqual(search(all), ok(onPath));
+  assert.deepEqual(search({ [inLocal]: 0o755, [inBrew]: 0o755, [inUser]: 0o755 }), ok(inUser));
+  assert.deepEqual(search({ [inLocal]: 0o755, [inBrew]: 0o755 }), ok(inBrew));
+});
+
+it("checks only binaryPath when it is set", () => {
+  assert.deepEqual(search({ [inUser]: 0o755 }, "/pinned/sample"), err("missing_path"));
+});
+
+it("searches each PATH folder for each name before an install folder", () => {
+  const fs = programs({ "/path/second": 0o755, "/account/home/.local/bin/first": 0o755 });
+  assert.deepEqual(resolveCliBinary(undefined, "/path", fs, ["first", "second"], undefined, undefined, installFolders),
+    ok("/path/second"));
+});
+
+it("goes on to a later folder after a program that it does not accept", () => {
+  assert.deepEqual(search({ [onPath]: 0o775, [inBrew]: 0o755 }), ok(inBrew));
+  assert.deepEqual(search({ [inUser]: 0o775, [inLocal]: 0o755 }), ok(inLocal));
+});
+
+it("reports an untrusted program in an install folder as untrusted, not as missing", () => {
+  assert.deepEqual(search({ [inBrew]: 0o775 }), err("untrusted_path"));
+});
+
+it("does not search a relative install folder", () => {
+  const folders = cliInstallFolders("relative");
+  assert.deepEqual(search({ "relative/.local/bin/sample": 0o755 }, undefined, folders), err("missing_path"));
 });

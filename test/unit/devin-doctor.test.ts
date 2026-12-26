@@ -11,12 +11,14 @@ import { runDoctor } from "../../src/doctor.js";
 import { liveDevinRunner } from "../../src/server.js";
 import { cliChildFolders } from "../helpers/cli-child.js";
 import { prepareDevinFake } from "../helpers/devin-fake-acp.js";
+import { hideHostPrograms } from "../helpers/host-programs.js";
 
 const system = "/Library/Application Support/Devin/system.json";
 const current = "2026-12-22";
 const fixture = async (t: TestContext, scenario = "leg:plain", managed = false) => {
   const { home, configFile } = await cliChildFolders();
   t.after(() => fsPromises.rm(home, { recursive: true, force: true }));
+  t.after(hideHostPrograms());
   const fake = await prepareDevinFake(home, scenario);
   const stateDir = join(home, "state"), starts: { args: string; cwd: string }[] = [];
   const presence = t.mock.method(fsPromises, "lstat", async (path: Parameters<typeof fsPromises.lstat>[0]) =>

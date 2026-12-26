@@ -9,6 +9,7 @@ import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { prepareDevinFake } from "./devin-fake-acp.js";
+import { hideHostPrograms } from "./host-programs.js";
 import { buildTestDeps } from "./server-deps.js";
 
 export const model = "swe-1-6-slow";
@@ -23,6 +24,7 @@ export interface DevinSpawn {
 export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled?: boolean; signIn?: boolean; scenario?: string;
   repository?: boolean; unbound?: boolean; missing?: boolean; onSpawn?: (spawn: DevinSpawn) => void } = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "devin-wiring-")));
+  t.after(hideHostPrograms());
   const fake = await prepareDevinFake(dir, `leg:${opts.scenario ?? "plain"}`);
   const path = join(dir, "programs"), user = join(dir, "user.json"), project = join(dir, "subswitch.config.json");
   const cache = opts.repository ? join(dir, "repo") : dir;

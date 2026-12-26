@@ -44,7 +44,7 @@ const fixture = async (t: TestContext, scenario: string, options: {
     try { return process.kill(-pid, signal); } catch { return false; }
   };
   const gone = (pid: number) => !group(pid, 0);
-  const runner = createDevinRunner(undefined, { env, home: dir, fs: hostFs(dir, env), signalGroup: group,
+  const runner = createDevinRunner(undefined, { env, home: dir, installFolders: [], fs: hostFs(dir, env), signalGroup: group,
     spawn: (file, args, opts) => {
       const child = fake.spawn(file, args, opts);
       commands.push({ args, cwd: opts.cwd, pid: child.pid });
