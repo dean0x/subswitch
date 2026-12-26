@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { cliChildCommand, cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
 
 const PRELOAD = new URL("../helpers/deny-exec-file.ts", import.meta.url).href;
+const NETWORK_GUARD = new URL("../helpers/network-guard.mjs", import.meta.url).href;
 const ATTEMPTS = fileURLToPath(new URL("../fixtures/child-process-attempts.ts", import.meta.url));
 const DENIED = ["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"] as const;
 
@@ -66,6 +67,14 @@ describe("CLI child helper", () => {
     assert.equal(command.args.at(-1), "models");
     assert.equal(command.env["SUBSWITCH_TEST_EXEC_LOG"], folders.execLog);
     assert.equal(command.env["SUBSWITCH_TEST_EXEC_ALLOW"], undefined);
+  });
+
+  it("loads the network guard in the child, from source and from the built program", async (t) => {
+    const folders = await freshFolders(t);
+    for (const built of [false, true]) {
+      const { args } = cliChildCommand(folders, ["models"], { built });
+      assert.deepEqual(args.slice(-4, -2), ["--import", NETWORK_GUARD]);
+    }
   });
 
   it("keeps the preload and names the one allowed command in allow-list mode", async (t) => {
