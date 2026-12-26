@@ -1603,7 +1603,7 @@ describe("doctor Z.ai plan", () => {
     ["without a key", {}, "missing"],
   ] as const;
   for (const [label, zai, source] of cases) {
-    it(`reports auth, TLS, terms and pins ${label}`, async () => {
+    it(`reports auth, TLS and pins, and no terms row, ${label}`, async () => {
       const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { zai } }) });
       assert.ok(loaded.ok);
       const lines: string[] = [];
@@ -1632,9 +1632,7 @@ describe("doctor Z.ai plan", () => {
       const active = source !== "off";
       assert.equal(reads, active ? 1 : 0);
       assert.equal(hosts.includes("api.z.ai"), active);
-      const terms = lines.filter(line => line.startsWith("  zai terms:"));
-      assert.equal(terms.length, active ? 1 : 0);
-      assert.equal(terms.some(line => /\bFAIL\b/.test(line)), false, "The Z.ai terms row must not show FAIL");
+      assert.equal(lines.some(line => line.startsWith("  zai terms:")), false);
       const authText = (provider: string) => {
         const prefix = `  ${provider} auth:`;
         return lines.find(line => line.startsWith(prefix))?.slice(prefix.length).trim();

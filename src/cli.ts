@@ -7,7 +7,7 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows, serveTermsNotice } from "./cli-report.js";
+import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
 import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinRunner, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
@@ -623,8 +623,6 @@ const serve = async (
   const ollamaCount = routableOllamaModels(readModelsSnapshot(effectiveConfig, home)?.snapshot).length;
   errOut(`\nsubswitch ready — http://127.0.0.1:${effectiveConfig.port}`);
   for (const id of PROVIDER_IDS) errOut(formatServeProviderBanner(effectiveConfig, id, ollamaCount));
-  const terms = serveTermsNotice(effectiveConfig);
-  if (terms !== undefined) errOut(terms);
   for (const entry of deps.modelRedirects.rules) errOut(formatRedirectBanner(entry));
   for (const notice of retiredConfigNotices(reload.initial)) errOut(`  ${notice}`);
   errOut(`  run \`subswitch doctor\` to verify setup\n`);

@@ -1,4 +1,4 @@
-import { directRequestable, directProviderState, isRemovedProvider, providerConfigFor, providerState, type Config, type LoadConfigResult, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
+import { directProviderState, isRemovedProvider, providerConfigFor, providerState, type Config, type LoadConfigResult, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
 import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
@@ -9,7 +9,6 @@ import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } f
 import { devinRouteReport } from "./devin-models.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { redactCredentials } from "./errors.js";
-import { ZAI_TERMS_NOTICE } from "./zai-constants.js";
 
 const bannerHost = (credential: ProviderRuntimeConfig): string => {
   switch (credential.kind) {
@@ -63,9 +62,6 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
   // A metered redirect has its own line. This line reports the direct route.
   return formatProviderBanner(id, count, { ...credential, active: credential.active && state.requestable }, state.kind);
 };
-
-export const serveTermsNotice = (config: Config): string | undefined =>
-  directRequestable(config, "zai") ? `  zai terms: ${ZAI_TERMS_NOTICE}` : undefined;
 
 export const displayConfigPath = (path: string): string =>
   redactCredentials(path.replace(CONTROL_CHARS, "").replace(/[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, ""));

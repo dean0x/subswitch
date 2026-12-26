@@ -32,7 +32,7 @@ import type { KeyProvider, KeyProviderId } from "./api-key-specs.js";
 import { createTogetherKeyReader } from "./together-auth.js";
 import { retiredPinAdvice } from "./together-models.js";
 import { ZAI_KEY_HINT, ZAI_KEY_SPEC } from "./zai-auth.js";
-import { ZAI_LOGIN_COMMAND, ZAI_TERMS_NOTICE } from "./zai-constants.js";
+import { ZAI_LOGIN_COMMAND } from "./zai-constants.js";
 import { checkAgentModels } from "./agent-scan.js";
 import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
@@ -806,7 +806,6 @@ export const runDoctor = async (
     const result = providerResults[i];
     if (result === undefined) continue;
     for (const line of result.lines) io.write(redactCredentials(line));
-    if (id === "zai" && directProviderState(config, id).requestable) io.write(row("zai terms:", ZAI_TERMS_NOTICE));
     if (result.failed) failures++;
     if (result.credentialUsable) providersWithCredentials.add(id);
   }

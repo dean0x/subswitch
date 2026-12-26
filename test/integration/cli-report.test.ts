@@ -55,7 +55,7 @@ for (const [mode, config, expected] of cases) {
       id: "devin", configured: enabled, modelCount: mode === "off" ? 0 : 7, state: mode === "off" ? "off" : "on",
     });
     assert.equal((await classifyRelay(relay.port, { home: relay.folders.home })).kind, "verified");
-    assert.equal(rows.filter(row => /^  zai terms:/.test(row)).length, mode === "configured" ? 1 : 0);
+    assert.equal(rows.some(row => /^  zai terms:/.test(row)), false);
     assert.deepEqual(rows.filter((row) => /^  (together|kimi|gemini|cursor|zai|agy|devin) +\d+ models?/.test(row)), expected);
     assert.deepEqual(await readExecLog(relay.folders), ["preload"], "Serve and health run no provider command");
   });
