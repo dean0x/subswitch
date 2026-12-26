@@ -137,14 +137,14 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 }`,
 
   doctorJsonOn: `{"id":"cursor","enabled":true,"state":"unknown","expiresAt":null,"renewable":false}
-{"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false}`,
+{"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false,"program":"not_found"}`,
 
   doctorOff: `1
   cursor auth:        not turned on (add a "providers.cursor" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)
   agy auth:           not turned on (run \`subswitch login agy\`)`,
 
   doctorJsonOff: `{"id":"cursor","enabled":false,"state":"unknown","expiresAt":null,"renewable":false}
-{"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false}`,
+{"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false,"program":null}`,
 
   doctorReady: `1
   cursor.binary:      "/fixture/bin/cursor-agent"

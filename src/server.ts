@@ -104,7 +104,7 @@ import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
   type DevinLegError, type DevinLegRuntime } from "./devin-leg.js";
-import { createDevinRunner, type DevinRunnerIo } from "./devin-runner.js";
+import { createDevinRunner, type DevinCommandDeps, type DevinRunnerIo } from "./devin-runner.js";
 import { checkDevinState } from "./devin-workspace.js";
 import { devinRouteReport } from "./devin-models.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
@@ -411,6 +411,8 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
     },
     probeKeychain: probe,
     lstat: (path) => lstat(path),
+    agyRunner: (binaryPath) => resolveLiveAgy(binaryPath, env),
+    devin: liveDevinCommandDeps(homedir(), env),
   };
 };
 
@@ -720,6 +722,11 @@ export const liveDevinRunner = (binaryPath: string | undefined, io: Omit<DevinSe
   groups?: ReturnType<typeof createCliGroupOwner>) => createDevinRunner(binaryPath, {
   ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
+});
+
+/** The Devin checks of both doctor forms. */
+export const liveDevinCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>): DevinCommandDeps => ({
+  stateDir: subswitchStatePath(env, home), runner: (binaryPath) => liveDevinRunner(binaryPath, { home, env }),
 });
 
 type DevinProviderDeps = Partial<AcpPrepareTest<DevinPrepared, DevinLegError>> & {

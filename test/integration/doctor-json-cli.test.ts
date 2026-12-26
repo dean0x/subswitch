@@ -17,7 +17,7 @@ const reportSchema = z.strictObject({
   schema: z.literal(1), version: z.literal(SUBSWITCH_VERSION), checkedAt: ISO,
   providers: z.array(z.strictObject({
     id: z.string(), enabled: z.boolean(), state: z.enum(["signed_in", "signed_out", "expired", "unknown", "not_checked", "removed"]),
-    expiresAt: ISO.nullable(), renewable: z.boolean(),
+    expiresAt: ISO.nullable(), renewable: z.boolean(), program: z.enum(["found", "not_found", "unknown"]).nullable().optional(),
   })),
 });
 const report = (result: CliChildResult) => {
@@ -28,12 +28,17 @@ const report = (result: CliChildResult) => {
 };
 const row = (id: string, enabled: boolean, state: string, expiresAt: string | null = null, renewable = false) =>
   ({ id, enabled, state, expiresAt, renewable });
+const programRow = (id: "agy" | "devin", enabled: boolean, state: string, program: string | null) =>
+  ({ ...row(id, enabled, state), program });
 const args = ["doctor", "--json"];
+/** A PATH folder that does not exist: no test can find a program of this machine. */
+const noPrograms = (home: string) => join(home, "no-programs");
 const fixture = async (t: TestContext) => {
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   const base = await offlineDoctorConfig();
-  const opts = { built: true, offlineDarwin: true, env: { SUBSWITCH_TEST_DOCTOR_JSON: "darwin", FORCE_COLOR: "1" } };
+  const opts = { built: true, offlineDarwin: true,
+    env: { SUBSWITCH_TEST_DOCTOR_JSON: "darwin", FORCE_COLOR: "1", PATH: noPrograms(folders.home) } };
   const configure = (config: Record<string, unknown>) => writeFile(folders.configFile, JSON.stringify({ ...base, providers: {}, ...config }));
   return { folders, configure, opts };
 };
@@ -42,6 +47,14 @@ const fakeRefresh = randomUUID();
 const fakeAccount = "fixture-account-marker";
 const cursorService = "cursor-access-token";
 const cursorAccount = "cursor-user";
+const zaiService = "Subswitch Z.ai Coding Plan key";
+const keychainLookup = (...item: readonly string[]) => `keychain ${JSON.stringify(["find-generic-password", ...item])}`;
+// Attribute lookups only: no `-w` and no `-g`.
+const bothLookups = (home: string) => [
+  keychainLookup("-s", cursorService, "-a", cursorAccount, join(home, "Library", "Keychains", "login.keychain-db")),
+  keychainLookup("-s", zaiService, "-a", "subswitch"),
+].sort();
+const starts = /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/;
 
 for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"], [true, undefined, "not_checked"],
   [false, "relative", "signed_in"], [false, "absolute", "signed_out"]] as const) {
@@ -76,25 +89,51 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
       row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
-      row("zai", false, "not_checked"),
-      row("agy", enabled, "not_checked"), row("ollama", enabled, enabled ? "signed_out" : "not_checked"), row("devin", devinData !== undefined, devinState),
+      row("zai", false, "unknown"),
+      programRow("agy", enabled, "not_checked", enabled ? "not_found" : null),
+      row("ollama", enabled, enabled ? "signed_out" : "not_checked"),
+      programRow("devin", devinData !== undefined, devinState, enabled && devinData === undefined ? null : "not_found"),
     ]);
     const calls = await readExecLog(folders);
-    const login = join(folders.home, "Library", "Keychains", "login.keychain-db");
-    const probe = (service: string, account: string) => `keychain ${JSON.stringify(["find-generic-password", "-s", service, "-a", account, login])}`;
-    assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(),
-      [probe(cursorService, cursorAccount)]);
-    assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/.test(line)).sort(),
-      ["execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
+    assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(), bothLookups(folders.home));
+    // No provider program starts. The Keychain lookups show that the recorder logs a start.
+    assert.deepEqual(calls.filter(line => starts.test(line)).sort(),
+      ["execFile /usr/bin/security", "execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
     if (devinData !== "relative") assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
     assert.deepEqual(calls.filter(line => line.endsWith(` ${devinFile}`)),
       devinData === undefined ? [] : [`fs/promises.lstat ${devinFile}`]);
-    assert.ok(!calls.some(line => line.includes(devin.binaryPath)));
     if (devinData !== "relative") assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
     assert.ok(!calls.some(line => line.includes(binaryPath) || line.endsWith(` ${join(pathDir, "agent")}`) || line.includes(".mkdir")));
-    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, cursorService, cursorAccount]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
+    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, cursorService, cursorAccount, zaiService]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
   });
 }
+
+it("reports installed agy and Devin programs from their files and starts neither", async (t) => {
+  const { folders, configure, opts } = await fixture(t);
+  const install = join(folders.home, "programs");
+  const bin = join(install, "bin"), libexec = join(install, "libexec");
+  const agy = join(bin, "agy"), devin = join(bin, "devin");
+  // A native file header is all that the layout check reads. No test step can run these files.
+  const header = Buffer.from([0xfe, 0xed, 0xfa, 0xcf, 0, 0, 0, 0]);
+  for (const folder of [bin, libexec]) await mkdir(folder, { recursive: true, mode: 0o700 });
+  for (const file of [agy, devin, join(libexec, "devin-telemetry")]) await writeFile(file, header, { mode: 0o700 });
+  await configure({ providers: { agy: {}, devin: { enabled: true } } });
+  const options = { ...opts, recordFsUnder: install, env: { ...opts.env, PATH: bin } };
+  const programStarts = async () => (await readExecLog(folders))
+    .filter(line => /^(?:exec|spawn|fork)\w* /.test(line) && line.includes(install));
+
+  const result = await runCliChild(folders, args, options);
+  const rows = report(result).providers.filter(({ id }) => id === "agy" || id === "devin");
+  assert.deepEqual(rows, [programRow("agy", true, "not_checked", "found"), programRow("devin", true, "signed_out", "found")]);
+  const calls = await readExecLog(folders);
+  for (const file of [agy, devin]) assert.ok(calls.includes(`fs.openSync ${file}`), `Record the layout check of ${file}`);
+  assert.deepEqual(await programStarts(), []);
+  assert.ok(!(result.stdout + result.stderr).includes(folders.home), "Do not print a path");
+
+  // Positive control: the text doctor of the same folder starts each program, and the recorder logs it.
+  await runCliChild(folders, ["doctor"], options);
+  assert.deepEqual([...new Set(await programStarts())].sort(), [`spawn ${agy}`, `spawn ${devin}`]);
+});
 
 it("reads the default Kimi record with no provider blocks and makes no Keychain calls on Linux", async (t) => {
   const { folders, configure } = await fixture(t);
@@ -106,7 +145,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
     expires_in: 3600, token_type: "Bearer", scope: "kimi-code" };
   await writeFile(path, JSON.stringify(credential), { mode: 0o600 });
   await configure({});
-  const check = { built: true, recordFsUnder: home, env: { SUBSWITCH_TEST_DOCTOR_JSON: "linux" } };
+  const check = { built: true, recordFsUnder: home, env: { SUBSWITCH_TEST_DOCTOR_JSON: "linux", PATH: noPrograms(folders.home) } };
   // Exclude access times. A read can change them without a write.
   const storeState = async () => Promise.all(["", ...(await readdir(home, { recursive: true })).sort()].map(async (entry) => {
     const { ino, ctimeNs, mtimeNs } = await lstat(join(home, entry), { bigint: true });
@@ -117,8 +156,9 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
-    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
-    row("agy", false, "not_checked"), row("ollama", false, "not_checked"), row("devin", false, "signed_out")]);
+    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "unknown"),
+    programRow("agy", false, "not_checked", null), row("ollama", false, "not_checked"),
+    programRow("devin", false, "signed_out", "not_found")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), []);

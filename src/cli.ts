@@ -8,7 +8,7 @@ import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
 import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinRunner, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { checkAgyLoginVersion, liveAgyDoctorDeps, liveDevinCommandDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
 import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
@@ -657,10 +657,6 @@ const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> 
 const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
   cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
 
-const devinCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>) => ({
-  stateDir: subswitchStatePath(env, home), runner: (binaryPath: string | undefined) => liveDevinRunner(binaryPath, { home, env }),
-});
-
 const doctor = async (result: LoadConfigResult): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
@@ -683,7 +679,7 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
       ollama: liveOllamaDoctorDeps(),
       cursorRunner: await prepareCursorCommand(result.config),
       agy: liveAgyDoctorDeps(result.config),
-      devin: devinCommandDeps(homedir(), process.env),
+      devin: liveDevinCommandDeps(homedir(), process.env),
       httpGet: makeLiveHttpGet(),
       tlsConnect: makeLiveTlsConnect(),
       color,
