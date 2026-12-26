@@ -413,7 +413,13 @@ The check accepts the flag once. `--dry-run --paid-grok` runs both steps with fa
 ## Grok live check
 
 This check tests the user's own `grok` 2.x program before a route for it exists.
-One live run occurred on 2026-12-26 with an older form of the check and `grok` 2.0.25. It sent no prompt and did not pass, because `grok` kept its own tools.
+Two live runs occurred on 2026-12-26 with `grok` 2.0.25:
+
+- The first run used an older form of the check. It sent no prompt and did not pass, because `grok` kept its own tools in the list.
+- The second run used this form, with the guard only. It sent 5 prompts. The rows `own`, `wait`, `second` and `cancel` passed, and the hook refused 11 calls.
+  The row `pair` was `not_seen`: both results arrived, but the two calls were not open at the same time. So the exit code of the run was 1.
+
+No prompt has asked for the web, subagent or image tools yet. So no run shows that the hook sees them.
 
 ```sh
 npm run probe:grok -- --print
