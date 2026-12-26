@@ -995,7 +995,10 @@ describe("source-text guards: removed Gemini route", () => {
   });
 
   it("TP-15: current Gemini docs do not name a quota or rate limit cause", () => {
-    const docs = ["README.md", "e2e/gates/README.md"];
+    const docs = globSync(["README.md", "docs/**/*.md", "e2e/gates/README.md"], { cwd: REPO_DIR });
+    for (const name of ["README.md", "docs/providers.md", "docs/providers/agy.md", "e2e/gates/README.md"]) {
+      assert.ok(docs.includes(name), `The search must find ${name}`);
+    }
     assert.deepEqual(docs.filter(file => docsNameGeminiCause(readRepo(file))), []);
   });
 
@@ -1174,7 +1177,7 @@ describe("source-text guards: live checks", () => {
 
 // G6: Public text must not hold home paths, workspace IDs or private plan paths.
 const CLI_KNOWLEDGE = ".devflow/features/cli-ux/KNOWLEDGE.md";
-const PUBLIC_TEXT = ["*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", ...LIVE_CHECK_FILES, CLI_KNOWLEDGE];
+const PUBLIC_TEXT = ["*.md", "docs/**/*.md", "e2e/**/*.md", "src/**/*.{ts,mts,cts,js,mjs,cjs}", ...LIVE_CHECK_FILES, CLI_KNOWLEDGE];
 const PRIVATE_SHAPES: readonly RegExp[] = [
   /\/(?:Users|home)\/[A-Za-z0-9._-]+/,
   /\b[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+/,
@@ -1191,7 +1194,7 @@ const privateText = (text: string, paths: readonly string[] = machinePaths()): b
 describe("source-text guards: public text", () => {
   it("G6: no public doc, source file or live check file holds local text", () => {
     const files = globSync(PUBLIC_TEXT, { cwd: REPO_DIR });
-    for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", CLI_KNOWLEDGE,
+    for (const name of ["README.md", "SECURITY.md", "CHANGELOG.md", "docs/cli.md", "docs/providers/devin.md", CLI_KNOWLEDGE,
       "src/cli.ts", "src/logger.ts", "src/server.ts", "src/relay-detach.ts", "src/relay-exec.ts", "src/relay-log.ts",
       "src/relay-record.ts", "src/relay-service.ts", "src/relay-stop.ts", "src/kimi-native-auth.ts", ...LIVE_CHECKS]) {
       assert.ok(files.includes(name), `The search must find ${name}`);

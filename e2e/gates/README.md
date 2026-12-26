@@ -294,7 +294,7 @@ Only the rows `skill` and `read` can show this. A call of `skill` or `read` with
 For each start, `hookEvidence` gives the start proof, the block record and the names of changed config keys.
 The block record does not name the tool. The relay can stop Devin before the hook runs, and then the record is also absent.
 None of these results is a pass. A dry run cannot prove a result with the real CLI.
-See the [Devin live status](../../README.md#devin-tool-controls-and-live-status).
+See the [Devin live status](../../docs/providers/devin.md#devin-tool-controls-and-live-status).
 
 ## Cursor live check
 

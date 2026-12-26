@@ -1,6 +1,7 @@
 # Contributing to subswitch
 
-Thanks for your interest in improving subswitch.
+Thanks for your interest in improving subswitch. By participating you agree to the
+[Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Prerequisites
 
@@ -78,6 +79,7 @@ routing) should be verified against the real CLI and real upstreams. See
 
 | Path | Contents |
 |------|----------|
+| `docs/` | User docs. The README links to them |
 | `src/` | Proxy source — router, Anthropic passthrough, Codex leg (auth, request/response translation), reasoning cache, config, logger, CLI |
 | `test/unit/` | Unit tests |
 | `test/integration/` | Integration tests against fake upstreams |
@@ -91,7 +93,7 @@ Lowercase `type: subject` — for example:
 ```
 feat: forward reasoning effort on the Codex leg
 fix: preserve unknown keys when rewriting auth.json
-docs: clarify per-subagent routing in the README
+docs: clarify per-subagent routing in the CLI guide
 ci: pin actions to commit SHAs
 chore: bump zod to 4.4.3
 ```

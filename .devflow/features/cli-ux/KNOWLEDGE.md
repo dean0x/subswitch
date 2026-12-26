@@ -75,7 +75,7 @@ After a successful load, the launcher uses the explicit `--port` if the caller g
 If the macOS service plist exists, detach waits for a launchd relay on the selected port. It does not start a child.
 Without `--port`, stop ignores the project config port and uses `4141` if config load fails.
 
-**USAGE invariant.** The `USAGE` constant in `src/cli.ts` must stay byte-identical to the CLI reference block in the README. If you update one, update the other.
+**USAGE invariant.** The `USAGE` constant in `src/cli.ts` must stay byte-identical to the CLI reference block in `docs/cli.md`. If you update one, update the other.
 
 ## Component Architecture
 
@@ -260,7 +260,7 @@ Pure planning layer (no side effects): `resolveInitDispatch`, `resolveOptionsFro
 - Key found → `OK (env)` or `OK (keychain)`.
 - No usable key and no `providers.together` block → `unconfigured` (informational).
 - No usable key with a block → `UNAVAILABLE` (failure). A malformed key adds `(key is malformed)`.
-- An agent pin that resolves to Together with no key → `agent model: FAIL` (see agent-scan). With a usable key, doctor lists the pin only as `retired` (info), for a row with `removedOn`. A project `.claude/agents/*.md` file or a project Claude Code setting can name a Together model (a `together:` name, or the id or family of a catalog row), so README and SECURITY.md tell users to check a cloned repository.
+- An agent pin that resolves to Together with no key → `agent model: FAIL` (see agent-scan). With a usable key, doctor lists the pin only as `retired` (info), for a row with `removedOn`. A project `.claude/agents/*.md` file or a project Claude Code setting can name a Together model (a `together:` name, or the id or family of a catalog row), so `docs/providers/together.md` and SECURITY.md tell users to check a cloned repository.
 - The hint comes from `togetherKeyHintFor(platform)`: on macOS it names the env var and the Keychain item; elsewhere it says "environment variable only on this platform".
 
 **Kimi (`oauth-file` kind, `inspectKimiAuth`).**
@@ -280,7 +280,7 @@ Both rule types accept `enabled`, which defaults to `true`. `ModelRedirectKeySch
 
 **Model JSON.** `modelRedirectRows` in `src/cli-report.ts` uses the same resolver for all rules, even disabled ones. Rows keep config key order. A `primary` row always reports its `triggers` list. A `target` row reports `[]`. A named rule reports its `claudeModel`. Other rules report `null` in that field. An invalid row has a closed reason code and no targets. A config load error is different: the CLI exits 1 with empty stdout.
 
-The `cursorPolicy` helper reports config and the compiled base pool, not a live catalog. See the [schema 1 contract](../../../README.md#subswitch-models---json) for the field and code lists.
+The `cursorPolicy` helper reports config and the compiled base pool, not a live catalog. See the [schema 1 contract](../../../docs/models.md#subswitch-models---json) for the field and code lists.
 
 **Serve banner.** `src/cli.ts` writes one redirect row per rule after the provider rows. `formatRedirectRule` shows a resolved direct target as `source → provider:id`, with ` (metered)` for a metered target. A disabled direct rule shows `source → target (off)`. An enabled primary rule lists its fallbacks in order. A disabled primary rule shows the count and off status. Both primary rows add `; triggers: …` only for a non-default list.
 

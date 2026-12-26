@@ -315,7 +315,7 @@ Tests pin the cancel rules of the shared status check. One waiter that cancels g
 ### Other checks to remember
 
 - Each Cursor change needs a RED run against a named mutation before you trust the test. Run the mutation in a copy of the tree.
-- A change to a constant value in code (a cap, a window, a default) needs a sweep of the docs by value: `README.md`, `SECURITY.md`, `subswitch.config.example.json` and `e2e/gates/README.md` state some of them.
+- A change to a constant value in code (a cap, a window, a default) needs a sweep of the docs by value: `docs/providers/grok.md`, `docs/configuration.md`, `docs/limits.md`, `SECURITY.md`, `subswitch.config.example.json` and `e2e/gates/README.md` state some of them.
 - The live CLI output shapes in this KB come from spike samples of one CLI release. The fake agent proves the relay logic. It does not prove the CLI shape. Re-check a shape against a real sample before you change a denial schema.
 
 ## Key Files
