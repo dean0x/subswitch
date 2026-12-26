@@ -1,8 +1,8 @@
 {
   "name": "subswitch",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "type": "module",
-  "description": "Local subscription-routing proxy for Claude Code, with Codex as a destination. Model-based routing with native tool execution.",
+  "description": "The most powerful model router for Claude Code. Put Codex, Kimi, Grok, Devin, Antigravity and GLM on your team, on the subscriptions you already pay for, with a backup for the day Claude hits its limit.",
   "bin": {
     "subswitch": "dist/cli.js"
   },
@@ -14,10 +14,17 @@
   "keywords": [
     "claude",
     "claude-code",
+    "model-router",
     "proxy",
     "subagent",
     "codex",
     "openai",
+    "kimi",
+    "grok",
+    "devin",
+    "antigravity",
+    "glm",
+    "ollama",
     "anthropic",
     "llm",
     "ai",
