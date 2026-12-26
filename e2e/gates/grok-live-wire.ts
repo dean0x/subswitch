@@ -7,10 +7,11 @@ const MAX_TOTAL = 16 * 1024 * 1024;
 const MAX_TEXT = 256 * 1024;
 const MAX_CALLS = 64;
 const TOOL_META = "x.ai/tool";
+export const nameMeta = (name: unknown) => ({ [TOOL_META]: { name } });
 /** The two tools that reach the tools of a server. The model can not reach our bridge without them. */
 export const BRIDGE_WAYS: ReadonlySet<string> = new Set(["search_tool", "use_tool"]);
 /** `use_tool` can read its input from a local file. That is a file read of Grok, not a call of the client. */
-const FILE_FORMS = ["file", "tool_input_file"] as const;
+export const FILE_FORMS = ["file", "tool_input_file"] as const;
 
 export type WireCause = "own_tool" | "own_tool_asked" | "file_form" | "other_server" | "client_method" | "protocol"
   | "output_limit" | "call_limit" | "second_session";
