@@ -405,7 +405,7 @@ it("lists the Cursor billing groups and the rules for paid models", () => {
 
 it("describes auto mode and the explicit off key for each auto provider", () => {
   assertClaims("## Configuration", [
-    "Without a provider block, Kimi (global), Cursor and Devin use auto mode for direct requests.",
+    "Without a provider block, Kimi (global), Cursor, Antigravity and Devin use auto mode for direct requests.",
     "An empty block or `enabled: true` configures the provider explicitly.",
     "Remove the block to return to auto mode.",
   ]);
