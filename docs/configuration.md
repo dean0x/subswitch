@@ -5,7 +5,7 @@
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](../subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-Without a provider block, Kimi (global), Cursor and Devin use auto mode for direct requests.
+Without a provider block, Kimi (global), Cursor, Antigravity and Devin use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
 Ollama is off without a `providers.ollama` block. See [Ollama configuration](providers/ollama.md#ollama-local-models).
 See [Removed Gemini route](providers.md#removed-gemini-route) for old `providers.gemini` blocks.
