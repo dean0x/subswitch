@@ -8,21 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **The Antigravity and Devin routes are on by default.** If you are signed in to the `agy` CLI or the Devin CLI, its `agy:` or `devin:` names work with no login command, notice or question. The request text goes to Google or to Cognition. Both routes stay experimental.
-  To turn a route off, put its line in your user config:
-  - Antigravity: `"providers": { "agy": { "enabled": false } }`
-  - Devin: `"providers": { "devin": { "enabled": false } }`
+- **The Antigravity and Devin routes are on by default.** If you are signed in to the `agy` CLI or the Devin CLI, its `agy:` or `devin:` names work with no login command, notice or question. The text of a request that uses such a name goes to Google or to Cognition. Both routes stay experimental.
+  To turn a route off, add its line to the `providers` object of the config file that your relay reads. The default file is `~/.config/subswitch/config.json`. A project config file cannot hold these lines.
+  - Antigravity: `"agy": { "enabled": false }`
+  - Devin: `"devin": { "enabled": false }`
 
-  To turn off both, use `"providers": { "agy": { "enabled": false }, "devin": { "enabled": false } }`.
+  If the file has no other settings, this text turns off both: `{ "providers": { "agy": { "enabled": false }, "devin": { "enabled": false } } }`.
+  If you have a `providers.agy` or `providers.devin` block, set `enabled` to `false` in it.
   Check your config, because a route is on now in these cases:
   - You removed the `providers.agy` or `providers.devin` block to turn the route off.
-  - Your `providers.devin` block has no `enabled` key.
+  - Your `providers.devin` block has no `enabled` key. Text `subswitch doctor` now also checks the version and the sign-in of Devin, and exits 1 if a check fails.
 
   After the update, stop the old relay and start it again.
 - Antigravity needs `agy` 1.6.1 or later, from the installer of Antigravity. The route does not accept the start script of the Homebrew cask `antigravity-cli`. The live check passed on 2026-12-26 with `agy` 1.6.4 on macOS. See [agy terms and data](docs/providers/agy.md#agy-terms-and-data) and [what the check does not prove](docs/providers/agy.md#agy-tool-controls-and-live-status).
 - Devin needs the Devin CLI 3000.17.27 or later. Its live check is not complete. See [Devin terms and data](docs/providers/devin.md#devin-terms-and-data) and the [live check status](docs/providers/devin.md#devin-tool-controls-and-live-status).
 - A local program, or an agent file or settings file in a cloned repository, can start `agy` or Devin with your sign-in. With no block for the provider, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its check of the provider then looks only at the installation and does not change the exit code.
-- `subswitch models --json` shows the `agy` and `devin` rows as `on` by default, also when the program is not installed.
+- `subswitch models`, its `--json` form, the start banner and the health reply of the relay show the models of both routes by default, also when the program is not installed. With no block, the health reply has `state: "on"` and `configured: false`.
 - `subswitch login agy` and `subswitch login devin` have no step to do. Each prints one line and exits 0.
 - Your user config can hold the Devin settings in any folder, also when `SUBSWITCH_CONFIG` selects it.
 - The start banner, the relay log and the provider rows of `subswitch doctor` show no terms or data flow lines for Antigravity, Devin and GLM. The docs page of each provider keeps these facts. For a project agent file with a `zai:` model, `doctor` still says that it can send workspace content to your plan.
