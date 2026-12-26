@@ -3,7 +3,7 @@
 ## Devin (per-conversation route)
 
 **This route is experimental.** A change in the Devin CLI can stop a chat at any time.
-Use this route from Claude Code. The route is off by default.
+Use this route from Claude Code. The route is on by default.
 Read [Devin terms and data](#devin-terms-and-data) before you turn it on.
 
 1. Install the [native Devin CLI](https://docs.devin.ai/cli) with curl or Homebrew (`brew install --cask devin-cli`). Use Devin CLI 3000.17.27 or later.
@@ -16,7 +16,7 @@ An old relay can refuse the new config or send a `devin:` request to Anthropic.
 
 Subswitch checks the executable and version before it saves the config. The command does not check the Devin sign-in.
 Alternatively, set `providers.devin.enabled` to `true` in an [accepted config file](../../SECURITY.md#devin-cli-sign-in).
-Without a current notice record, `subswitch doctor` and the relay log show a terms reminder.
+Without a current notice record, `subswitch doctor` shows a terms reminder for a config with a Devin block.
 Another admin user of the same Mac can replace the Devin CLI from Homebrew. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 
 ### Devin terms and data
@@ -105,7 +105,7 @@ No built-in tool reported a start. The check found no change to a test file.
 No live run has confirmed the block of `read`, `edit`, `exec` or any other specific built-in tool.
 See the [Devin live check](../../e2e/gates/README.md#devin-live-check).
 
-To turn the route off, remove `providers.devin` or set its `enabled` field to `false`.
+To turn the route off, set `providers.devin.enabled` to `false`. If you only remove `providers.devin`, the route stays on.
 See [Devin config keys and limits](#devin-config-keys-and-limits).
 
 ### Devin usage records

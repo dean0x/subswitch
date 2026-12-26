@@ -249,11 +249,12 @@ const policy = readFileSync(new URL("../../SECURITY.md", import.meta.url), "utf8
 const homebrewEffect = "Another admin user of the same Mac can replace the Devin CLI from Homebrew.";
 
 it("TP-82 states how to turn Devin on and off and which CLI to install", () => {
-  assert.equal(providerState("devin", { optedIn: false }).requestable, false);
-  assertClaims(devinHeading, ["The route is off by default.", `subswitch login devin [${ACCEPT_TERMS}]`,
+  assert.equal(providerState("devin", { optedIn: false }).kind, "auto");
+  assertClaims(devinHeading, ["The route is on by default.", `subswitch login devin [${ACCEPT_TERMS}]`,
     "`devin auth login`", "does not check the Devin sign-in", `Devin CLI ${DEVIN_MIN_VERSION.join(".")} or later`,
-    "`providers.devin.enabled` to `true`", "`subswitch doctor` and the relay log show a terms reminder", homebrewEffect]);
-  assertClaims(devinControls, ["remove `providers.devin` or set its `enabled` field to `false`"]);
+    "`providers.devin.enabled` to `true`",
+    "`subswitch doctor` shows a terms reminder for a config with a Devin block", homebrewEffect]);
+  assertClaims(devinControls, ["set `providers.devin.enabled` to `false`. If you only remove `providers.devin`, the route stays on."]);
   const order = section("### `subswitch doctor --json`").match(/The rows are in this order: (.+?`\))\./)?.[1] ?? "";
   assert.deepEqual([...order.matchAll(/`([^`]+)`/g)].map(([, id]) => id), [...PROVIDER_IDS]);
 });

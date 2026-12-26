@@ -7,7 +7,7 @@ import { createColors } from "picocolors";
 import { DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { devinErrorReply } from "./devin-errors.js";
 import type { DevinCommandDeps } from "./devin-runner.js";
-import { DEVIN_SYSTEM_FILE, inspectDevin } from "./devin-sign-in.js";
+import { DEVIN_SYSTEM_FILE, inspectDevin, inspectDevinLayout } from "./devin-sign-in.js";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
@@ -87,6 +87,7 @@ export type DoctorAuthInspection =
   | { readonly kind: "acp-cli"; readonly check: AgyInspection }
   | { readonly kind: "agy-off" }
   | { readonly kind: "devin-off" }
+  | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
   | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>>; readonly terms: boolean }
   | { readonly kind: "removed" }
   | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
@@ -281,9 +282,13 @@ export const PROVIDER_AUTH_INSPECTORS: {
   cursor: inspectCursor,
   zai: inspectZaiKey,
   agy: inspectAgy,
-  devin: async (slice, io) => providerState("devin", slice).requestable
-    ? { kind: "devin", check: await inspectDevin(slice, io.devin), terms: slice.termsNotice === DEVIN_TERMS_NOTICE_ID }
-    : { kind: "devin-off" },
+  devin: async (slice, io) => {
+    const { kind, requestable } = providerState("devin", slice);
+    if (!requestable) return { kind: "devin-off" };
+    // Auto mode is not a choice of the user. Look at the install only.
+    if (kind === "auto") return { kind: "devin-auto", layout: inspectDevinLayout(slice, io.devin) };
+    return { kind: "devin", check: await inspectDevin(slice, io.devin), terms: slice.termsNotice === DEVIN_TERMS_NOTICE_ID };
+  },
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
@@ -703,9 +708,14 @@ export const runDoctor = async (
         };
       }
       case "devin-off": return {
-        lines: [row("devin auth:", pc.dim("not turned on") + " (needs `enabled: true`; run `subswitch login devin`)")],
+        lines: [row("devin auth:", pc.dim("not turned on") + " (set `providers.devin.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
+      case "devin-auto": {
+        const { layout } = inspection;
+        const found = layout.ok ? "program found; sign-in not checked" : devinErrorReply(layout.error).text;
+        return { lines: [row("devin auth:", `${pc.dim("auto (no block)")}; ${found}`)], failed: false, credentialUsable: false };
+      }
       case "devin": {
         const { check: { binaryPath, version, signIn, managed }, terms } = inspection;
         const lines: string[] = [];

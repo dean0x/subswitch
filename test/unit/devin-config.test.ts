@@ -4,9 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
-import { directRequestable, loadConfig } from "../../src/config.js";
+import { directRequestable, loadConfig, providerConfigFor, providerState } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
-import { createConsoleLogger } from "../../src/logger.js";
 import { buildDeps } from "../../src/server.js";
 
 for (const devin of [{ enabled: true }, { enabled: false }, {}, null]) {
@@ -37,7 +36,6 @@ for (const [key, value, valid] of [["streamIdleTimeoutMs", 1_800_000, true], ["s
   });
 }
 
-const enabled = { providers: { devin: { enabled: true } } };
 const prefs = (home: string) => join(home, ".config/subswitch/config.json");
 const write = (path: string, value: object) => {
   mkdirSync(dirname(path), { recursive: true });
@@ -49,17 +47,20 @@ const fixture = (t: TestContext) => {
   return { home, path: prefs(home) };
 };
 
-for (const [name, devin, on] of [
-  ["absent", undefined, false], ["off", { enabled: false }, false], ["empty", {}, false],
-  ["no enabled key", { requestTimeoutMs: 50 }, false], ["on", { enabled: true }, true],
+for (const [name, devin, state] of [
+  ["absent", undefined, "auto"], ["off", { enabled: false }, "off"], ["empty", {}, "configured"],
+  ["no enabled key", { requestTimeoutMs: 50 }, "configured"], ["on", { enabled: true }, "configured"],
 ] as const) {
-  it(`TP-41 TP-153 TP-154 only explicit true turns the route on: ${name}`, t => {
+  it(`TP-41 TP-153 TP-154 only enabled false turns the route off: ${name}`, t => {
     const f = fixture(t);
     write(f.path, { providers: { devin } });
     const result = loadConfig({ env: { HOME: f.home }, userOnly: true });
     assert.ok(result.ok);
-    assert.equal(directRequestable(result.value.config, "devin"), on);
-    assert.equal(result.value.configuredProviders.has("devin"), on);
+    const { config } = result.value;
+    assert.equal(providerState("devin", config.providers.devin).kind, state);
+    assert.equal(directRequestable(config, "devin"), state !== "off");
+    assert.equal(result.value.configuredProviders.has("devin"), state === "configured");
+    assert.equal(providerConfigFor(config, "devin").active, state === "configured");
   });
 }
 
@@ -82,56 +83,60 @@ for (const [kind, file] of [
 }
 
 it("TP-157 takes no Devin settings from env", () => {
-  const result = loadConfig({ env: { SUBSWITCH_DEVIN_ENABLED: "true", DEVIN_ENABLED: "true", SUBSWITCH_DEVIN_BINARY_PATH: "/fixture/bin" },
+  const result = loadConfig({ env: { SUBSWITCH_DEVIN_ENABLED: "false", DEVIN_ENABLED: "false", SUBSWITCH_DEVIN_BINARY_PATH: "/fixture/bin" },
     globalConfigPath: false, readFile: () => "{}" });
   assert.ok(result.ok);
-  assert.equal(directRequestable(result.value.config, "devin"), false);
+  assert.equal(providerState("devin", result.value.config.providers.devin).kind, "auto");
   assert.equal(result.value.config.providers.devin.binaryPath, undefined);
 });
 
-it("TP-155 TP-159 retains the old config on refusal and warns once per turn-on at logLevel error", async t => {
+it("a reload applies each off and on change in a repository, and a refused candidate keeps the old state", async t => {
   const f = fixture(t);
+  write(join(f.home, ".git"), {});
   const project = join(f.home, "project", "subswitch.config.json");
   const options = { cwd: dirname(project), env: { HOME: f.home } };
-  write(project, { logLevel: "error" });
-  write(f.path, enabled);
+  const off = { providers: { devin: { enabled: false } } };
+  write(project, {});
+  write(f.path, {});
   const source = prepareConfigReload({ paths: [project, f.path], load: parse => parse(options) });
   assert.ok(source.ok);
-  const lines: string[] = [];
-  const relay = buildDeps(source.value.initial.config, createConsoleLogger(source.value.initial.config.logLevel, line => lines.push(line), false));
+  const events: string[] = [];
+  const relay = buildDeps(source.value.initial.config, { log: (_level, event) => events.push(event) });
   assert.ok(relay.ok);
   t.after(() => relay.value.shutdownProviders());
   let now = 0;
   const snapshot = relay.value.watchConfig(source.value, { monotonic: () => now });
-  const initial = snapshot();
-  const notice = 'level=warn event=devin_terms_notice_missing notice="Cognition can suspend your Devin account without notice. Run subswitch login devin to read the terms."';
-  assert.deepEqual(lines, [notice]);
-  write(project, { logLevel: "error", providers: { devin: null } });
-  now += 1000;
-  assert.equal(snapshot(), initial);
-  write(project, { logLevel: "error" });
-  write(f.path, { providers: { devin: { enabled: false } } });
-  now += 1000;
-  assert.equal(directRequestable(snapshot().config, "devin"), false);
-  write(f.path, enabled);
-  now += 1000;
-  assert.equal(directRequestable(snapshot().config, "devin"), true);
-  write(f.path, { providers: { devin: { enabled: true, maxLiveProcesses: 2 } } });
-  now += 1000;
+  const reload = () => { now += 1000; return snapshot(); };
+  const state = () => providerState("devin", reload().config.providers.devin).kind;
+  assert.equal(state(), "auto");
+  write(f.path, off);
+  assert.equal(state(), "off");
+  const whileOff = snapshot();
+  write(f.path, {});
+  write(project, { providers: { devin: null } });
+  assert.equal(reload(), whileOff);
+  write(project, {});
+  assert.equal(state(), "auto");
+  const whileOn = snapshot();
+  write(project, off);
+  assert.equal(reload(), whileOn);
+  write(project, {});
+  write(f.path, { providers: { devin: { maxLiveProcesses: 2 } } });
+  assert.equal(state(), "configured");
   assert.equal(snapshot().config.providers.devin.maxLiveProcesses, 2);
-  assert.deepEqual(lines, [notice, notice]);
+  assert.equal(events.filter(event => event === "config_reload_rejected").length, 2);
 });
 
-for (const [id, warned] of [["2026-12-22", false], ["2026-12-21", true]] as const) {
-  it(`TP-159 only the current notice ID suppresses the reminder: ${id}`, async t => {
+for (const termsNotice of [undefined, "2026-12-21", "2026-12-22"]) {
+  it(`the relay accepts the stored notice ID ${termsNotice} and logs no terms reminder`, async t => {
     const f = fixture(t);
-    write(f.path, { providers: { devin: { enabled: true, termsNotice: id } } });
+    write(f.path, { providers: { devin: { enabled: true, termsNotice } } });
     const loaded = loadConfig({ configPath: f.path, env: {} });
     assert.ok(loaded.ok);
     const events: string[] = [];
     const relay = buildDeps(loaded.value.config, { log: (_level, event) => events.push(event) });
     assert.ok(relay.ok);
     t.after(() => relay.value.shutdownProviders());
-    assert.equal(events.filter(event => event === "devin_terms_notice_missing").length, Number(warned));
+    assert.deepEqual(events.filter(event => event.startsWith("devin_")), []);
   });
 }

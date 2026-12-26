@@ -138,7 +138,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "not_checked"),
     expected("agy", false, "not_checked"),
-    expected("ollama", false, "not_checked"), expected("devin", false, "not_checked"),
+    expected("ollama", false, "not_checked"), expected("devin", false, "signed_out"),
   ] });
 });
 
@@ -250,7 +250,9 @@ test("Cursor on and off use one lstat and one exact attribute-only lookup", asyn
     const deps = defaults({ probeKeychain: (item, signal) => item.service === "cursor-access-token" ? probe(item, signal) : Promise.resolve(err("missing")),
       lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); },
     });
-    assert.deepEqual(await row("cursor", deps, config(enabled ? { cursor: {} } : {})), expected("cursor", enabled, "signed_in"));
+    // Devin is off, so each lstat belongs to Cursor.
+    const loaded = config({ devin: { enabled: false }, ...(enabled ? { cursor: {} } : {}) });
+    assert.deepEqual(await row("cursor", deps, loaded), expected("cursor", enabled, "signed_in"));
     assert.deepEqual(calls, [checkedLookup("cursor-access-token", "cursor-user")]);
     assert.deepEqual(paths, [cursorPath]);
   }
@@ -286,6 +288,13 @@ test("Cursor combines presence, absence and faults without following a file link
     assert.deepEqual(await row("cursor", deps), expected("cursor", false, "unknown"));
     assert.deepEqual(paths, []);
   }
+});
+
+test("does not look for the Devin sign-in file when the route is off", async () => {
+  const paths: string[] = [];
+  const deps = defaults({ lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); } });
+  assert.deepEqual(await row("devin", deps, config({ devin: { enabled: false } })), expected("devin", false, "not_checked"));
+  assert.deepEqual(paths.filter(path => path.endsWith("credentials.toml")), []);
 });
 
 for (const [label, providers] of [["off", { ollama: { enabled: false } }], ["not configured", {}]] as const) test(`does not check Ollama when ${label}`, async () => {
@@ -452,7 +461,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "not_checked"),
-    expected("agy", false, "not_checked"), expected("ollama", false, "not_checked"), expected("devin", false, "not_checked")]);
+    expected("agy", false, "not_checked"), expected("ollama", false, "not_checked"), expected("devin", false, "signed_in")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

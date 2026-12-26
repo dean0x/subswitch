@@ -43,7 +43,7 @@ const fakeAccount = "fixture-account-marker";
 const cursorService = "cursor-access-token";
 const cursorAccount = "cursor-user";
 
-for (const [enabled, devinData, devinState] of [[false, undefined, "not_checked"], [true, undefined, "not_checked"],
+for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"], [true, undefined, "not_checked"],
   [false, "relative", "signed_in"], [false, "absolute", "signed_out"]] as const) {
   it(`${devinData === undefined ? "" : "TP-20 TP-35 TP-36: "}reports local presence without a CLI (Cursor: ${enabled}, Devin data: ${devinData})`, async (t) => {
     const { folders, configure, opts } = await fixture(t);
@@ -69,7 +69,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "not_checked"
     const devin = { enabled: true, binaryPath: join(pathDir, "devin-bin") };
     await configure({ providers: {
       codex: { authFile: codex }, kimi: { authFile: kimi }, ...(enabled ? { cursor: { binaryPath }, agy: {}, ollama: {} } : {}),
-      ...(devinData === undefined ? {} : { devin }),
+      ...(devinData === undefined ? (enabled ? { devin: { enabled: false } } : {}) : { devin }),
     } });
     const result = await runCliChild(folders, args, { ...opts, recordFsUnder: devinData === "relative" ? dataHome : marker, env: { ...opts.env, PATH: pathDir,
       WINDSURF_API_KEY: fakeAccess, XDG_DATA_HOME: devinData === "absolute" ? pathDir : ".relative" } });
@@ -118,7 +118,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "not_checked"),
-    row("agy", false, "not_checked"), row("ollama", false, "not_checked"), row("devin", false, "not_checked")]);
+    row("agy", false, "not_checked"), row("ollama", false, "not_checked"), row("devin", false, "signed_out")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), []);

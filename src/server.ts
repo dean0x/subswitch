@@ -73,7 +73,7 @@ import {
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
-import { ANTHROPIC_EVENTS, DEVIN_EVENTS, providerEvents } from "./provider-events.js";
+import { ANTHROPIC_EVENTS, providerEvents } from "./provider-events.js";
 import { decideRoute } from "./router.js";
 import { createAnthropicForwarder, type AnthropicForwarder, type ForwardedBody } from "./anthropic-passthrough.js";
 import { hasOllamaModelLiteral, sniffLeadingModel, sniffLeadingModelHead, MODEL_SNIFF_BYTES } from "./anthropic-parse.js";
@@ -107,7 +107,6 @@ import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
 import { createDevinRunner, type DevinRunnerIo } from "./devin-runner.js";
 import { checkDevinState } from "./devin-workspace.js";
 import { devinRouteReport } from "./devin-models.js";
-import { DEVIN_TERMS_NOTICE, DEVIN_TERMS_NOTICE_ID } from "./devin-contract.js";
 import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
 import type { CodexRepairResult } from "./codex-config-repair.js";
@@ -986,7 +985,7 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 
 const acpOff = {
   agy: notOptedInHandler("agy", "agy", `Run \`${AGY_LOGIN_COMMAND}\`.`),
-  devin: notOptedInHandler("Devin", "devin", "Run `subswitch login devin`."),
+  devin: notOptedInHandler("Devin", "devin", "Set `providers.devin.enabled` to `true`."),
 };
 const isAcpRoute = (id: ProviderId): id is keyof typeof acpOff => id === "agy" || id === "devin";
 
@@ -1010,10 +1009,6 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   }, directRequestable(config, "cursor"), directRequestable(config, "agy"),
   { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs }, directRequestable(config, "devin"));
   if (!generation.ok) return generation;
-  if (directRequestable(config, "devin") && config.providers.devin.termsNotice !== DEVIN_TERMS_NOTICE_ID &&
-      (current === undefined || !directRequestable(current.config, "devin"))) {
-    logger.log("warn", DEVIN_EVENTS.termsNoticeMissing, { notice: DEVIN_TERMS_NOTICE });
-  }
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
   // Each snapshot closes over its own routing table.
@@ -1379,7 +1374,9 @@ const buildHealthBody = (
       const modelCount = routableModelCount(MODEL_REGISTRY, id);
       const keyProvider = credentialKeyProvider(id, credential);
       if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
-      if (isAcpRoute(id)) return { id, configured: d.active, ...(id === "agy" ? agyRouteReport(d.active) : devinRouteReport(d.active)) };
+      if (isAcpRoute(id)) {
+        return { id, configured: d.active, ...(id === "agy" ? agyRouteReport(d.requestable) : devinRouteReport(d.requestable)) };
+      }
       // A provider without its block is not configured, and health does not stat its file.
       if (!d.active) return { id, configured: false, modelCount };
       const apiKeyStatus = (): { configured: boolean; keySource: "env" | null } => {

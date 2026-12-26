@@ -926,8 +926,8 @@ export const PROVIDER_ADMISSION = {
   zai: "opt-in",
   agy: "opt-in",
   ollama: "opt-in",
-  devin: "explicit",
-} as const satisfies Record<ProviderId, "auto" | "opt-in" | "explicit" | "removed">;
+  devin: "auto",
+} as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
   configured: { kind: "configured", requestable: true },
@@ -943,7 +943,6 @@ export const providerState = (id: ProviderId,
   { optedIn, enabled }: { readonly optedIn: boolean; readonly enabled?: boolean | undefined },
 ) => {
   if (isRemovedProvider(id)) return PROVIDER_STATES.removed;
-  if (PROVIDER_ADMISSION[id] === "explicit") return enabled === true ? PROVIDER_STATES.configured : PROVIDER_STATES.off;
   if (enabled === false) return PROVIDER_STATES.off;
   if (optedIn) return PROVIDER_STATES.configured;
   return PROVIDER_ADMISSION[id] === "auto" ? PROVIDER_STATES.auto : PROVIDER_STATES.off;
@@ -1051,7 +1050,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
   ollama: (config) => ({ displayName: "Ollama", active: directRequestable(config, "ollama"), kind: "local" }),
   devin: ({ providers: { devin } }) => ({
     displayName: "Devin CLI",
-    active: providerState("devin", devin).requestable,
+    active: providerState("devin", devin).kind === "configured",
     kind: "acp-cli",
     ...(devin.binaryPath === undefined ? {} : { binaryPath: devin.binaryPath }),
   }),
@@ -1115,6 +1114,8 @@ export type RoutingDestination =
       readonly displayName: string;
       /** See ProviderRuntimeConfig.active. */
       readonly active: boolean;
+      /** True when a direct request can use the route. Reports show such a route as on. */
+      readonly requestable: boolean;
       readonly credential: Credential;
     };
 
@@ -1133,7 +1134,7 @@ export const enumerateDestinations = (
   { routing: "passthrough", id: "anthropic", displayName: "Anthropic" },
   ...PROVIDER_IDS.map((id): RoutingDestination => {
     const { displayName, active, ...credential } = resolveProvider(config, id);
-    return { routing: "registry", id, displayName, active, credential };
+    return { routing: "registry", id, displayName, active, requestable: directRequestable(config, id), credential };
   }),
 ];
 

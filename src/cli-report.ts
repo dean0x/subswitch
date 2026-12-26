@@ -138,8 +138,8 @@ export const modelProviderRows = (destinations: readonly RoutingDestination[]) =
     const row = { id, displayName, routing };
     if (routing !== "registry") return row;
     if (isRemovedProvider(id)) return { ...row, state: "removed" as const };
-    if (id === "agy") return { ...row, ...agyRouteReport(destination.active) };
-    if (id === "devin") return { ...row, ...devinRouteReport(destination.active) };
+    if (id === "agy") return { ...row, ...agyRouteReport(destination.requestable) };
+    if (id === "devin") return { ...row, ...devinRouteReport(destination.requestable) };
     return row;
   });
 

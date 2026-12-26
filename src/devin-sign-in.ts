@@ -28,8 +28,13 @@ const checkSignIn = async (runner: DevinRunner, folders: DevinCommandFolders) =>
   return result.ok ? result : err(unknown);
 };
 
+const unavailable = err({ code: "controls_unavailable" } as const);
+
+/** Read the install layout only: start no program and make no folder. */
+export const inspectDevinLayout = (slice: ProviderConfigs["devin"], deps: DevinCommandDeps | undefined) =>
+  deps === undefined ? unavailable : deps.runner(slice.binaryPath).checkLayout();
+
 export const inspectDevin = async (slice: ProviderConfigs["devin"], deps: DevinCommandDeps | undefined) => {
-  const unavailable = err({ code: "controls_unavailable" } as const);
   if (deps === undefined) return { version: unavailable, managed: false, signIn: unknown } as const;
   const state = checkDevinState(deps.stateDir);
   const managed = await lstat(DEVIN_SYSTEM_FILE).then(() => true, () => false);
