@@ -99,7 +99,7 @@ const client = {
   // The relay offers no terminal and no files. A request for one comes from a tool of Grok that already runs.
   clientMethod: method => method === "elicitation/create" ? "decline" : /^(?:terminal|fs)\//u.test(method) ? "stop" : "continue",
   transportEnd: "process_exited",
-  peerError: error => grokPeerError(error).code,
+  peerError: (error, command) => command === "authenticate" ? "grok_not_signed_in" : grokPeerError(error).code,
   // The leg has more error codes than the profile, so the code is only text here.
   // A listed model can fail the check too. The text must not list it as a choice.
   failureDetail: (error: string, model: string, listed: readonly string[]) => error === "model_unavailable"

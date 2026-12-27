@@ -816,6 +816,7 @@ const ENGINE_SIGN_IN_LINES: Readonly<Record<string, readonly string[]>> = {
   "acp-client.ts": ['| { readonly kind: "authenticate"; readonly params: ObjectValue }', 'case "authenticate": return command.params;',
     'const authenticated = await startRequest({ kind: "authenticate", params: profile.authenticate });'],
   "acp-profile.ts": ['export type AcpRequestKind = "initialize" | "authenticate" | "session/new" | "session/set_model" | "session/prompt";'],
+  "grok-profile.ts": ['peerError: (error, command) => command === "authenticate" ? "grok_not_signed_in" : grokPeerError(error).code,'],
 };
 const withoutEngineSignIn = (file: string, source: string): string =>
   source.split("\n").filter(line => !ENGINE_SIGN_IN_LINES[file]?.includes(line.trim())).join("\n");

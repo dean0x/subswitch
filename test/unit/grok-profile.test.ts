@@ -94,6 +94,12 @@ for (const method of ["authenticate", "session/new", "session/set_model"]) {
   });
 }
 
+it("gives the sign-in fault for each error of the sign-in request", async t => {
+  const f = client(t, { refuse: { method: "authenticate", code: -32_603 } });
+  assert.deepEqual(await f.open(), err("grok_not_signed_in"));
+  assert.equal(f.methods().at(-1), "authenticate");
+});
+
 it("gives the plain program fault for another peer error", async t => {
   const f = client(t, { refuse: { method: "session/new", code: -32_603 } });
   assert.deepEqual(await f.open(), err("grok_error"));
