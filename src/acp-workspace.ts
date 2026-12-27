@@ -301,7 +301,11 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
         if (stale === undefined) return active() ? unsafe : ok(undefined);
         for (const root of stale) {
           if (!active()) break;
-          if (!await privateParents() || !folderMode(await lstat(root), 0o700)) return unsafe;
+          if (!await privateParents()) return unsafe;
+          // The owner of a folder can remove it during the scan.
+          const folder = await lstat(root).catch((cause: unknown) => hasCode(cause, "ENOENT") ? undefined : Promise.reject(cause));
+          if (folder === undefined) continue;
+          if (!folderMode(folder, 0o700)) return unsafe;
           const gone = await staleOwnerGone(join(root, OWNER_RECORD), options, active).catch(() => false);
           if (!gone || !active()) continue;
           const removed = await removeRoot(root, active);
