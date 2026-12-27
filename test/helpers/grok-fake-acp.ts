@@ -31,7 +31,7 @@ export type GrokFakeStep =
   | ({ readonly do: "call" } & GrokFakeCall)
   /** Calls of one tool window. */
   | { readonly do: "calls"; readonly calls: readonly GrokFakeCall[] }
-  | { readonly do: "lookup"; readonly end?: "failed" }
+  | { readonly do: "lookup"; readonly end?: "failed"; readonly endTitle?: string }
   /** A tool of Grok. With no `end`, the hooks decide. `title` is the report name, if it is not the hook name. */
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
       readonly end?: "completed" | "failed" | "unfinished" }
@@ -65,6 +65,8 @@ export interface GrokFakeOptions {
   readonly chats?: readonly GrokFakeOptions[];
   /** Forward tool results on the bridge but do not echo them in the user reply. */
   readonly quietResults?: boolean;
+  /** Confirm the selected model in the reply metadata. */
+  readonly confirmModel?: boolean;
   /** The steps of each prompt. The last entry serves all later prompts. */
   readonly turns?: readonly (readonly GrokFakeStep[])[];
   /** Ignore the end of the input and SIGTERM. */
@@ -158,7 +160,10 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   record({ kind: "start", args, env: process.env, cwd: process.cwd(), pid: process.pid });
   const lifetime = setTimeout(() => process.kill(process.pid, "SIGKILL"), LIFETIME_MS);
   if (args[0] === "--version") {
-    if (options.versionHangs === true) return;
+    if (options.versionHangs === true) {
+      process.stderr.write("waiting for version\n");
+      return;
+    }
     lifetime.unref();
     process.stdout.write(options.version ?? "grok 2.0.25 (d45bc0d81417)\n");
     process.exitCode = options.versionExit ?? 0;
@@ -182,7 +187,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   let server: Server | undefined, connected: Promise<void> = Promise.resolve();
   let mcpSession: string | undefined, mcpId = 0, calls = 0, prompts = 0, requests = 0;
   let pending: unknown;
-  const model = options.model ?? "grok-4.7";
+  let model = options.model ?? "grok-4.7";
   const answers = new Map<unknown, () => void>();
 
   const mcp = async (method: string, params: object, notify = false): Promise<unknown> => {
@@ -216,12 +221,13 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   };
 
   /** Report a call. The full form repeats the name and the input in each report. */
-  const report = (name: string, rawInput: Fields) => {
+  const report = (name: string, rawInput: Fields, endTitle?: string) => {
     const toolCallId = `call-${++calls}`;
     const full = options.full === true
       ? { _meta: { "x.ai/tool": { name } }, title: name, rawInput } : {};
     update("tool_call", { toolCallId, title: name, rawInput, ...full, ...(options.full === true ? { status: "pending" } : {}) });
     const status = (value: string, text?: string): void => update("tool_call_update", { ...full, toolCallId, status: value,
+      ...(endTitle === undefined || value === "in_progress" ? {} : { title: endTitle }),
       ...(options.full === true && text !== undefined ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) });
     // The program can report this before it asks the hook.
     if (options.full === true) status("in_progress");
@@ -255,7 +261,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         return undefined;
       }
       case "lookup": {
-        const status = report("search_tool", { query: "tools" });
+        const status = report("search_tool", { query: "tools" }, step.endTitle);
         const denied = await refused("GetDynamicTools", {});
         status(denied || step.end === "failed" ? "failed" : "completed");
         return undefined;
@@ -328,7 +334,12 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         connected = connect().catch(() => {}).then(() => { if (options.listBeforeSession !== true) sendList(); });
         return;
       }
-      case "session/set_model": send({ id, result: {} }); return;
+      case "session/set_model":
+        if (options.confirmModel === true && typeof params.modelId === "string") {
+          model = params.modelId;
+          send({ id, result: { _meta: { model: { Ok: model } } } });
+        } else send({ id, result: {} });
+        return;
       case "session/prompt": await prompt(id); return;
       default: send({ id, error: { code: -32_601, message: "Method not found" } });
     }

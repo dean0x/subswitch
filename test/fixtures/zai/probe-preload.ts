@@ -18,7 +18,7 @@ recordNetwork(record, path => {
   const config = join(parent, "probe.json");
   assert.equal(statSync(config).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(config, "utf8")), { providers: {
-    zai: { enabled: true, region: "international" }, kimi: { enabled: false }, cursor: { enabled: false },
+    zai: { enabled: true, region: "international" }, kimi: { enabled: false }, grok: { enabled: false },
   } });
   const folders = readdirSync(parent).filter(name => name.startsWith("client-"));
   assert.equal(folders.length, 1);

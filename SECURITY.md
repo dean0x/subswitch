@@ -246,11 +246,11 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Kimi, Z.ai, `agy`, `ollama:` and `devin:` model names.
+cloned repository for Together, Kimi, Z.ai, `agy`, `ollama:`, `devin:`, `grok:` and bare `grok` model names.
 An `ollama:` name sends the conversation only to the Ollama server on this computer.
 Subswitch refuses a model that Ollama marks as remote, but it cannot prove where Ollama processes a prompt. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
-Text `subswitch doctor` lists agent pins that use your Kimi, `agy` or Devin sign-in in
+Text `subswitch doctor` lists agent pins that use your Kimi, `agy`, Devin or Grok sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key or when Together removes the model.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`

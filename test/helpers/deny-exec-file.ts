@@ -74,13 +74,15 @@ const hookCommandsOf = (folder: string): readonly string[] => {
   const deny = '{"decision":"deny","reason":"Only the tools of the connected server can run here."}';
   return [
     `${post("SessionStart")} -o /dev/null; exit 0`,
-    `${post("PreToolUse")} | /usr/bin/grep -qxF -f '${folder}/guard.reply' && echo '${allow}' || { echo '${deny}'; exit 2; }`,
+    `answer=$(${post("PreToolUse")} --max-filesize 64 -w '%{http_code}') && [ "\${#answer}" = 67 ]`
+      + ` && printf '%s\\n' "\${answer%200}" | /usr/bin/grep -qxF -f '${folder}/guard.reply'`
+      + ` && echo '${allow}' || { echo '${deny}'; exit 2; }`,
   ];
 };
 const isHookCommand = (command: unknown): boolean => {
   if (typeof command !== "string") return false;
   // A folder with a quote would end the quoted word, so the pattern takes none.
-  const folder = /^\/usr\/bin\/curl -q -K '([^']+)\/guard\.curl' /.exec(command)?.[1];
+  const folder = /^(?:answer=\$\()?\/usr\/bin\/curl -q -K '([^']+)\/guard\.curl' /.exec(command)?.[1];
   return folder !== undefined && resolve(folder) === folder && folder.startsWith(`${dirname(log)}${sep}`)
     && CHAT_FOLDERS.has(basename(folder)) && hookCommandsOf(folder).includes(command);
 };

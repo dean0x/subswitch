@@ -132,11 +132,30 @@ for (const end of ["completed", "unfinished"] as const) {
   });
 }
 
+it("ends the stream with an error if the last report names an own tool instead of a lookup", async t => {
+  const f = await relay(t, [[{ do: "say", text: "first" }, { do: "lookup", endTitle: "read_file" }, { do: "say", text: "last" }]]);
+  const response = await f.fetch("/v1/messages", { method: "POST",
+    body: JSON.stringify({ model: "grok:grok", stream: true, max_tokens: 64, messages: [user("hello")] }) });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /^text\/event-stream/);
+  const wire = await response.text();
+  assert.ok(wire.includes('"text":"first"') && wire.includes("event: error"), "The stream must start and then fail");
+  assert.ok(wire.includes(GROK_ERRORS.builtin_tool_blocked.text), "The error must name the tool restriction");
+  assert.ok(!wire.includes('"text":"last"') && !wire.includes("event: message_stop"), "No more text or success after a stop");
+  assert.deepEqual(hooks(await f.records()).map(record => record["denied"]), [false]);
+});
+
 it("gives the blocked-message text for a prompt that the program cancels by itself", async t => {
   const f = await relay(t, [[{ do: "stop", reason: "cancelled" }]]);
   const reply = await f.post();
   failedWith(reply, "prompt_blocked");
   assert.deepEqual(reply.content, []);
+});
+
+it("serves the selected model when the program confirms it in the reply metadata", async t => {
+  const f = await relay(t, [[{ do: "say", text: "Selected model reply" }]], { confirmModel: true });
+  const reply = await f.post({}, { id: "grok:grok-4.6" });
+  assert.deepEqual([reply.status, textOf(reply)], [200, "Selected model reply"]);
 });
 
 it("sends no prompt for a model that the program does not confirm, and names the other listed models", async t => {

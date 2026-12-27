@@ -15,7 +15,8 @@ and the qualified [Z.ai models](providers/zai.md#zai-glm-coding-plan).
 Routing follows the registry so a new model becomes available on upgrade with no config edit.
 An undeclared, non-reserved model ID that has no other route goes to Anthropic unchanged.
 The relay logs one `model_unresolved` warning for it.
-Bare `grok` selects Grok Build. Bare `composer` and the `cursor:` names belong to a [removed route](providers.md#removed-cursor-route).
+Bare `grok` and saved Grok names such as `cursor:grok-4.7-high` select Grok Build.
+Bare `composer` and other `cursor:` names belong to a [removed route](providers.md#removed-cursor-route).
 The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias

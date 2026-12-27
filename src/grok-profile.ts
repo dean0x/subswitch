@@ -60,8 +60,8 @@ const keptInput = (input: unknown): unknown => {
 const awaitsInput = (call: ObjectValue): boolean => nameOf(call) === WRAPPER && call.rawInput === undefined;
 const partialCalls: AcpPartialCalls = {
   merge: (update, prior) => {
-    // The first title is the name of a call without a stamp. A later report can change the title.
-    const title = prior?.title ?? update.title;
+    // Without a stamp, a new title is the only evidence that the tool changed.
+    const title = update.title ?? prior?.title;
     const stamp = stampOf(update) ?? stampOf(prior);
     const input = update.rawInput ?? prior?.rawInput;
     return { ...(title == null ? {} : { title: keptText(title) }),
@@ -78,7 +78,8 @@ const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string)
 };
 // The program asks for no permission for a client call. A request with one of these facts describes different work.
 const describesOwnWork = (request: ObjectValue): boolean =>
-  request.kind != null || request.rawOutput != null || !isEmpty(request.content) || !isEmpty(request.locations);
+  (request.title != null && request.title !== WRAPPER) || request.kind != null || request.rawOutput != null
+  || !isEmpty(request.content) || !isEmpty(request.locations);
 const namesOwnTool: NonNullable<Policy["namesOwnTool"]> = (parts, bridge, request) =>
   (request !== undefined && describesOwnWork(request))
   || ((nameOf(parts) !== undefined || !isEmpty(parts.rawInput)) && !isClientCall(parts, bridge));
@@ -123,6 +124,17 @@ const namedModel = (frame: ObjectValue): string | undefined => {
   return typeof named === "string" ? named : undefined;
 };
 
+const modelReplyNames = (frame: ObjectValue): readonly string[] => {
+  const meta = ownValue(object(ownValue(frame, "_meta")), "model");
+  const result = object(meta);
+  const metaName = typeof meta === "string" ? meta : ownValue(result, "Ok");
+  return [
+    ownValue(object(ownValue(frame, "models")), "currentModelId"),
+    ownValue(frame, "currentModelId"),
+    ownValue(result, "Err") === undefined ? metaName : undefined,
+  ].filter((name): name is string => typeof name === "string");
+};
+
 /** Confirm the model of one chat. A model that nothing names must be the current model of the new session. */
 const modelCheck = (logger: Pick<Logger, "log">) => {
   let current: string | undefined, told: string | undefined, confirmed: string | undefined;
@@ -131,14 +143,17 @@ const modelCheck = (logger: Pick<Logger, "log">) => {
     confirmed: () => confirmed,
     check: (kind: "reply" | "model_reply" | "update", frame: ObjectValue, model: string, foreign: boolean):
     AcpProfileFault<GrokProfileError> | undefined => {
-      const named = namedModel(frame);
-      if (kind === "reply") { current = named; return undefined; }
       if (kind === "model_reply") {
-        if ((named ?? told ?? current) !== model || !isGrokModelId(model)) return unavailable;
+        const names = modelReplyNames(frame);
+        if (!isGrokModelId(model) || (names.length === 0 ? (told ?? current) !== model : names.some(name => name !== model))) {
+          return unavailable;
+        }
         confirmed = model;
         logger.log("info", GROK_EVENTS.modelConfirmed, { model });
         return undefined;
       }
+      const named = namedModel(frame);
+      if (kind === "reply") { current = named; return undefined; }
       if (named === undefined) return undefined;
       if (confirmed !== undefined) return named === confirmed ? undefined : unavailable;
       if (!foreign) told = named;
