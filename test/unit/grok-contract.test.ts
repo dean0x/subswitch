@@ -6,7 +6,7 @@ it("the version line gives three numbers, whatever follows them", () => {
   assert.deepEqual(GROK_MIN_VERSION, [2, 0, 25]);
   for (const line of ["grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]\n", "grok 2.0.25", "grok 2.0.25\r\n",
     "grok 2.1.0 some other words", `grok 2.0.25 ${"a".repeat(79)}`]) {
-    assert.deepEqual(GROK_VERSION_LINE.exec(line)?.slice(1, 4), line.match(/\d+/g)?.slice(0, 3), JSON.stringify(line));
+    assert.deepEqual(GROK_VERSION_LINE.exec(line)?.slice(2, 5), line.match(/\d+/g)?.slice(0, 3), JSON.stringify(line));
   }
 });
 
@@ -37,5 +37,6 @@ it("the environment turns off updates, telemetry, memory, other vendors' setting
     ...Object.fromEntries(["GROK_WEB_FETCH", "GROK_SUBAGENTS", "GROK_WRITE_FILE", "GROK_GOAL", "GROK_LSP_TOOLS",
       "GROK_BACKEND_SEARCH", "GROK_IMAGE_GEN", "GROK_IMAGE_EDIT", "GROK_VIDEO_GEN", "GROK_AGENT_HOST_HOSTED_MCP"]
       .map(name => [name, "0"])),
+    GROK_MAX_MCP_OUTPUT_BYTES: "2097152",
   });
 });

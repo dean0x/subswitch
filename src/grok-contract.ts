@@ -1,9 +1,17 @@
+import { ACP_FIXED_LIMITS } from "./acp-limits.js";
+
 export const GROK_DEFAULT_MESSAGE_MS = 3_600_000;
 export const GROK_DEFAULT_HOLD_MS = 1_800_000;
 export const GROK_MIN_VERSION = [2, 0, 25] as const;
-/** `grok`, three numbers, then printable text that has no fixed form. */
+/** `grok`, a version of three numbers, then printable text that has no fixed form. */
 export const GROK_VERSION_LINE =
-  /^grok (0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,5})(?![\d.])[\x20-\x7e]{0,80}(?:\r?\n)?$/;
+  /^grok ((0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,5}))(?![\d.])[\x20-\x7e]{0,80}(?:\r?\n)?$/;
+export const GROK_VERSION_MAX_BYTES = 4_096;
+export const GROK_VERSION_TIMEOUT_MS = 5_000;
+/** The Homebrew cask that installs the program. */
+export const GROK_HOMEBREW_CASK = "grok-build";
+/** The time limit of Grok for one hook command. */
+export const GROK_HOOK_LIMIT_S = 10;
 export const GROK_MODEL_PATTERN = /^grok-\d[a-z0-9.-]{0,122}$/;
 
 /** The names of Grok's own tools. A tool list can name them, because the guard refuses each call. No web tool is here. */
@@ -46,6 +54,8 @@ export const GROK_ENV = {
   GROK_IMAGE_EDIT: "0",
   GROK_VIDEO_GEN: "0",
   GROK_AGENT_HOST_HOSTED_MCP: "0",
+  // The relay refuses a tool result of 1 MiB or more itself. Twice that leaves room for what Grok adds to a result.
+  GROK_MAX_MCP_OUTPUT_BYTES: String(2 * ACP_FIXED_LIMITS.maxToolResultBytes),
 } as const satisfies Readonly<Record<`GROK_${string}`, string>>;
 
 export const GROK_GUARD_PATH = "/__subswitch/grok/guard";

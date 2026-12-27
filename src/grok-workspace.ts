@@ -3,14 +3,13 @@ import {
   prepareAcpWorkspaces, workspaceClock, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
 } from "./acp-workspace.js";
 import { checkDevinState } from "./devin-workspace.js";
-import { GROK_GUARD_PATH } from "./grok-contract.js";
+import { GROK_GUARD_PATH, GROK_HOOK_LIMIT_S } from "./grok-contract.js";
 import { GROK_GUARD_HEADER, grokGuardFiles, hookCommand, type GrokGuard, type GrokGuardRecord } from "./grok-guard.js";
 import { err, ok, type Result } from "./result.js";
 
 const HOOK_PROOF_MS = 5_000;
 const HOOK_POLL_MS = 25;
-/** The hook limit of Grok. The time limit of curl stays below it, so the command itself always gives the decision. */
-const HOOK_LIMIT_S = 10;
+/** The time limit of curl stays below the hook limit, so the command itself always gives the decision. */
 const REPLY_LIMIT_S = 5;
 const SILENT_REPLY_LIMIT_S = 0.3;
 const unsafe = err({ code: "controls_unavailable", cause: "workspace_unsafe" } as const);
@@ -43,7 +42,7 @@ const curlConfig = (port: number, secret: string, seconds: number): string => [
 
 // The start hook decides nothing, and Grok ignores `failClosed` for it. So only the tool hook has that option.
 const hooksConfig = (pluginDir: string): string => {
-  const hook = (command: string, more: object = {}) => [{ hooks: [{ type: "command", command, timeout: HOOK_LIMIT_S, ...more }] }];
+  const hook = (command: string, more: object = {}) => [{ hooks: [{ type: "command", command, timeout: GROK_HOOK_LIMIT_S, ...more }] }];
   return JSON.stringify({ hooks: {
     SessionStart: hook(hookCommand(pluginDir, "SessionStart")),
     PreToolUse: hook(hookCommand(pluginDir, "PreToolUse"), { failClosed: true }),
