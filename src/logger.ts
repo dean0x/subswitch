@@ -1,5 +1,6 @@
 import { createColors } from "picocolors";
 import { CURSOR_POOL_MODEL_IDS } from "./cursor-models.js";
+import { GROK_MODELS } from "./grok-models.js";
 import type { MODEL_FALLBACK_TRIGGERS } from "./config.js";
 import type { AcpSkipSource, AcpStopRecord } from "./acp-profile.js";
 import type { AnthropicErrorType } from "./errors.js";
@@ -20,6 +21,7 @@ const isEntry = (value: unknown): value is number =>
 const authFallbackCatalog = [
   ...MODEL_REGISTRY,
   ...Array.from(CURSOR_POOL_MODEL_IDS, id => ({ id, provider: "cursor" as const })),
+  ...GROK_MODELS.map(({ id }) => ({ id, provider: "grok" as const })),
 ];
 
 /** Return the compiled-in ID, not a string from the source key or alias. */
