@@ -11,7 +11,7 @@ const PASSWD_FILE = "/etc/passwd";
 const GROUP_FILE = "/etc/group";
 const MAX_ACCOUNT_FILE_BYTES = 1024 * 1024;
 const ACCOUNT_ID = /^(?:0|[1-9][0-9]{0,9})$/;
-const HOMEBREW_PREFIXES = ["/opt/homebrew", "/usr/local"] as const;
+export const HOMEBREW_PREFIXES = ["/opt/homebrew", "/usr/local"] as const;
 export type HomebrewPrefix = typeof HOMEBREW_PREFIXES[number];
 type BinaryStat = Pick<Stats, "isFile" | "isDirectory" | "uid" | "mode"> & Partial<Pick<Stats, "gid">>;
 

@@ -241,6 +241,10 @@ const readCommand = async <T, E>(child: CliProcess<E>, {
 export const readCliCommandOutput = <E>(child: CliProcess<E>, options: CommandOutputOptions<E>): Promise<Result<Buffer, E>> =>
   readCommand(child, options, bufferReader(), true);
 
+/** The output of a command that can end with each exit code. The caller reads the code from `child.exited`. */
+export const readCliAnyExitOutput = <E>(child: CliProcess<E>, options: CommandOutputOptions<E>): Promise<Result<Buffer, E>> =>
+  readCommand(child, options, bufferReader(), false);
+
 /** Count every byte. Pass only the first line to the classifier. */
 export const readCliFirstLine = <T, E>(child: CliProcess<E>, options: CommandOutputOptions<E>,
   classify: (line: Buffer) => T): Promise<Result<T, E>> => {
