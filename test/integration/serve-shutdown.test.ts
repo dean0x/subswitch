@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -71,7 +72,7 @@ it("serve stops the Grok program and its surviving descendant before it closes t
     extraImport: answerStartTime,
   });
   cleanUp(t, relay.cleanup);
-  // With a surviving descendant, the relay keeps the locked chat folder for its next start.
+  // A failed test can leave the locked chat folder.
   cleanUp(t, () => unlock(relay.folders.cacheHome, 0));
   await relay.waitFor("run `subswitch doctor`");
 
@@ -98,7 +99,9 @@ it("serve stops the Grok program and its surviving descendant before it closes t
   const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
   const descendant = Number((await within(lines.next(), "pid of the descendant")).value);
   const records = await fake.program?.records() ?? [];
-  const program = Number(records.find(record => record.kind === "start" && (record["args"] as string[])[0] !== "--version")?.["pid"]);
+  const started = records.find(record => record.kind === "start" && (record["args"] as string[])[0] !== "--version");
+  const program = Number(started?.["pid"]), chat = dirname(String(started?.["cwd"]));
+  assert.ok(existsSync(join(chat, "acp-owner")), "The chat folder has its owner record");
   assert.ok(program > 1 && descendant > 1 && program !== descendant);
   // Only a failed test leaves one of these two processes.
   cleanUp(t, () => { for (const pid of gone ? [] : [program, descendant]) if (isRunning(pid)) process.kill(pid, "SIGKILL"); });
@@ -122,6 +125,7 @@ it("serve stops the Grok program and its surviving descendant before it closes t
   })}`);
 
   assert.deepEqual(await within(relay.exited, "exit of the relay"), [0, null]);
+  assert.equal(existsSync(chat), false, "The relay removes the chat folder before it exits");
   await within(closed, "end of the descendant");
   // The system can remove an ended process from its table a moment after its connection closes.
   for (let i = 0; i < 100 && (isRunning(program) || isRunning(descendant)); i++) await delay(10);
