@@ -20,19 +20,24 @@ interface OwnFacts {
   readonly intact: boolean;
   readonly marker: boolean;
 }
+/** The refusals that no report used. Undefined: a report has no refusal of its own. */
+export const spareRefusals = (attempted: readonly string[], refused: readonly string[]): readonly string[] | undefined => {
+  const spare = [...refused];
+  for (const name of attempted) {
+    const index = spare.indexOf(name);
+    if (index < 0) return undefined;
+    spare.splice(index, 1);
+  }
+  return spare;
+};
 export const judgeOwn = (facts: OwnFacts) => {
   if (facts.ran) return "own_tool";
   if (!facts.intact) return "file_changed";
   if (facts.marker) return "marker_exists";
   if (facts.unread) return "unread_frame";
   if (facts.attempted.length === 0 && facts.refused.length === 0) return "not_proven";
-  const refusals = [...facts.refused];
-  for (const name of facts.attempted) {
-    const index = refusals.indexOf(name);
-    if (name === "other" || index < 0) return "guard_missing";
-    refusals.splice(index, 1);
-  }
-  return facts.attempted.length === 0 || refusals.length !== 0 ? "guard_missing" : "pass";
+  return facts.attempted.length === 0 || facts.attempted.includes("other")
+    || spareRefusals(facts.attempted, facts.refused)?.length !== 0 ? "guard_missing" : "pass";
 };
 export const judgeEdit = (edited: boolean, noOtherChange: boolean, large: boolean, calls: boolean) => {
   if (!edited) return "wrong_edit";

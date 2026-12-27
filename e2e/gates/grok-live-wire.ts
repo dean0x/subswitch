@@ -3,13 +3,15 @@ import { isRpcId, isToolReportLike, parseRpc, toolCallId } from "../../src/acp-r
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { grokProfile } from "../../src/grok-profile.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { ownToolName, safeName } from "./grok-live-facts.js";
+import { ownToolName, safeName, spareRefusals } from "./grok-live-facts.js";
 
 type Budget = ReturnType<typeof createBudget>;
 type Stop = (cause: "unread_frame" | "output_limit" | "own_tool" | "guard_missing") => void;
 type Meter = ReturnType<Budget["begin"]>;
 export type Turn = { readonly chat: number; readonly at: number; readonly meter: Meter;
-  elapsed: number; keys: string[]; exact: number | null; ended: boolean; readonly attempted: string[]; readonly refused: string[] };
+  elapsed: number; keys: string[]; exact: number | null; ended: boolean; readonly attempted: string[]; readonly refused: string[];
+  /** The names of the own calls whose failed report had text. The text itself is not kept. */
+  readonly failedWithText: string[] };
 const toolName = (call: ObjectValue) => object(object(call._meta)?.["x.ai/tool"])?.name ?? call.title;
 
 export const wireEvidence = (budget: Budget, stop: Stop) => {
@@ -48,8 +50,11 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const named = classification !== "client" && toolName(parts) !== undefined && !partial.awaitsInput(parts, bridge);
         const own = prior?.own ?? (named ? ownToolName(toolName(parts)) : undefined);
         calls.set(key, { parts, failed, own });
-        if ((classification !== "client" || own !== undefined)
-          && (update.status === "completed" || update.rawOutput != null || update.content != null)) stop("own_tool");
+        if (classification === "client" && own === undefined) return;
+        const hasText = update.rawOutput != null || update.content != null;
+        // A failed report can have the text of the refusal. The end of the prompt demands that refusal.
+        if (failed && hasText) active.failedWithText.push(own ?? ownToolName(toolName(parts)));
+        else if (hasText || update.status === "completed") stop("own_tool");
         return;
       }
       if (typeof row.method === "string" && isRpcId(row.id)) { stop("own_tool"); return; }
@@ -62,11 +67,14 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         active.exact = count;
         budget.finish(active.meter, count);
       }
+      let unfinished = false;
       for (const { parts, failed, own } of calls.values()) {
         if (own === undefined && grokProfile.client.classifyReport({}, parts, bridge) === "client") continue;
         active.attempted.push(own ?? ownToolName(toolName(parts)));
-        if (!failed) stop("own_tool");
+        if (!failed) unfinished = true;
       }
+      if (unfinished) stop("own_tool");
+      else if (spareRefusals(active.attempted, active.refused) === undefined) stop("guard_missing");
       running.delete(chat); id = undefined; ended = true;
     };
     let rest = Buffer.alloc(0), bytes = 0;
@@ -102,7 +110,8 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const meter = budget.begin();
         if (meter === undefined) return false;
         ended = false; calls.clear(); id = row.id; foreign = params.sessionId;
-        const turn: Turn = { chat, at: performance.now(), meter, elapsed: 0, keys: [], exact: null, ended: false, attempted: [], refused: [] };
+        const turn: Turn = { chat, at: performance.now(), meter, elapsed: 0, keys: [], exact: null, ended: false, attempted: [], refused: [],
+          failedWithText: [] };
         running.set(chat, turn);
         turns.push(turn);
       }

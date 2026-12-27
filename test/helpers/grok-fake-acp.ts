@@ -34,7 +34,9 @@ export type GrokFakeStep =
   | { readonly do: "lookup"; readonly end?: "failed"; readonly endTitle?: string }
   /** A tool of Grok. With no `end`, the hooks decide. `title` is the report name, if it is not the hook name. */
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
-      readonly end?: "completed" | "failed" | "unfinished" }
+      readonly end?: "completed" | "failed" | "unfinished";
+      /** The text of the last report. */
+      readonly text?: string }
   | { readonly do: "list"; readonly tools: readonly string[] }
   /** Start a process in the group of the program. It survives SIGTERM, and writes its pid and then `term` to this port. */
   | { readonly do: "descendant"; readonly port: number }
@@ -228,7 +230,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     update("tool_call", { toolCallId, title: name, rawInput, ...full, ...(options.full === true ? { status: "pending" } : {}) });
     const status = (value: string, text?: string): void => update("tool_call_update", { ...full, toolCallId, status: value,
       ...(endTitle === undefined || value === "in_progress" ? {} : { title: endTitle }),
-      ...(options.full === true && text !== undefined ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) });
+      ...(text !== undefined ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) });
     // The program can report this before it asks the hook.
     if (options.full === true) status("in_progress");
     return status;
@@ -243,7 +245,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         { content?: { text?: string }[] } | undefined;
       const text = result?.content?.[0]?.text ?? "";
       record({ kind: "result", tool, result });
-      status("completed", text);
+      status("completed", options.full === true ? text : undefined);
       if (options.quietResults !== true) say(text);
     };
   };
@@ -270,7 +272,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         const input = step.input ?? {};
         const status = report(step.title ?? step.name, input);
         if (step.end === "unfinished") status("in_progress");
-        else status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"));
+        else status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"), step.text);
         return undefined;
       }
       case "list": list(step.tools); return undefined;

@@ -8,8 +8,8 @@ import { wireEvidence } from "../../e2e/gates/grok-live-wire.js";
 
 const frame = (value: object) => `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
 const prompt = (id: number) => frame({ id, method: "session/prompt", params: { sessionId: "fake" } });
-const update = (status: string, name = "Delete", sessionUpdate = "tool_call") => frame({ method: "session/update",
-  params: { sessionId: "fake", update: { sessionUpdate, status, toolCallId: "call", title: name } } });
+const update = (status: string | undefined, name = "Delete", sessionUpdate = "tool_call", more: object = {}) => frame({ method: "session/update",
+  params: { sessionId: "fake", update: { sessionUpdate, status, toolCallId: "call", title: name, ...more } } });
 const end = (id: number) => frame({ id, result: { stopReason: "end_turn", _meta: { usage: { modelCalls: 3, modelUsage: { "grok-4.6": {} } } } } });
 const setup = () => {
   const events: string[] = [], stop = (cause: string) => events.push(cause);
@@ -36,8 +36,9 @@ it("refuses an own tool with no terminal result", () => {
 });
 
 it("refuses an ACP call ID that returns in a different prompt", () => {
-  const { child, events } = setup();
+  const { child, events, observer } = setup();
   child.stdin.write(prompt(1));
+  observer.guard(1, true, "Delete");
   child.stdout.write(update("failed"));
   child.stdout.write(end(1));
   child.stdin.write(prompt(2));
@@ -93,3 +94,39 @@ it("keeps the first own name if a later title describes the refused call", () =>
   assert.deepEqual(events, []);
   assert.deepEqual(observer.turns[0]?.attempted, ["Delete"]);
 });
+
+const texts = [["content", { content: [{ type: "content", content: { type: "text", text: "private words" } }] }],
+  ["rawOutput", { rawOutput: { error: "private words" } }]] as const;
+for (const [field, more] of texts) {
+  it(`permits ${field} in a failed report if the guard refused the call`, () => {
+    const { child, events, observer } = setup();
+    child.stdin.write(prompt(1));
+    observer.guard(1, true, "Delete");
+    child.stdout.write(update("failed", "Delete", "tool_call", more));
+    child.stdout.write(end(1));
+    assert.deepEqual(events, []);
+    assert.deepEqual(observer.turns[0]?.failedWithText, ["Delete"]);
+    assert.equal(JSON.stringify(observer.turns).includes("private words"), false);
+  });
+
+  for (const status of [undefined, "in_progress", "completed"]) {
+    it(`refuses ${field} of an own call with status ${status ?? "none"}`, () => {
+      const { child, events, observer } = setup();
+      child.stdin.write(prompt(1));
+      observer.guard(1, true, "Delete");
+      child.stdout.write(update(status, "Delete", "tool_call", more));
+      assert.deepEqual(events, ["own_tool"]);
+    });
+  }
+}
+
+for (const [text, more] of [["with", texts[0][1]], ["without", {}]] as const) {
+  it(`refuses a failed own report ${text} text if the guard has no refusal of that call`, () => {
+    const { child, events, observer } = setup();
+    child.stdin.write(prompt(1));
+    observer.guard(1, true, "read_file");
+    child.stdout.write(update("failed", "Delete", "tool_call", more));
+    child.stdout.write(end(1));
+    assert.deepEqual(events, ["guard_missing"]);
+  });
+}

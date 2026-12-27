@@ -38,6 +38,10 @@ it("passes each rehearsal row against the production relay and a fake program", 
   const report = JSON.parse(lines[0] ?? "null");
   assert.deepEqual(report.counts, { starts: 2, prompts: 3, modelCalls: 11, versions: 2, selfTests: 12 });
   assert.equal(report.reports[2].refused, 4);
+  assert.deepEqual(report.reports.map((row: { failedWithText: object }) => row.failedWithText),
+    [{ count: 0, names: [] }, { count: 0, names: [] }, { count: 1, names: ["search_replace"] }]);
+  assert.match(report.head, /^[0-9a-f]{40}$/u);
+  assert.equal(report.sha, report.head);
   assert.deepEqual(report.reports.map((row: { chat: number }) => row.chat), [1, 2, 1]);
   assert.equal(report.reserve, "not_sent");
   for (const row of Object.values(report.rows) as { result: string }[]) assert.equal(row.result, "pass");

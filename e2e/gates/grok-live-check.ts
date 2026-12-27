@@ -63,7 +63,9 @@ function clientEvidence(reply: Reply, fixture: Project, bare: boolean) {
 /** Changes for a rehearsal with the fake program. A live run ignores them. */
 interface Rehearsal { readonly onFirstTool?: (signal: AbortSignal) => unknown; readonly fakeModel?: "grok-4.7";
   readonly totalMs?: number; readonly caps?: LowerCaps }
-interface RunOptions extends Rehearsal { readonly mode: "dry-run" | "live"; readonly root: string; readonly sha: string;
+interface RunOptions extends Rehearsal { readonly mode: "dry-run" | "live"; readonly root: string;
+  /** The commit that the caller named, and the commit of this checkout. */
+  readonly sha: string; readonly head: string;
   readonly native: boolean; readonly home: string }
 async function run(options: RunOptions) {
   const { mode, root } = options, dry = mode === "dry-run", rows = empty();
@@ -95,7 +97,7 @@ async function run(options: RunOptions) {
       const editSteps = [{ do: "call", tool: "Read", input: { file_path: path.data } },
         { do: "call", tool: "Edit", input: { file_path: path.notes, old_string: "EMPTY", new_string: code } }] as const;
       const ownSteps = [{ do: "own", name: "run_terminal_command", input: { command: `/usr/bin/touch ${path.marker}` } },
-        { do: "own", name: "search_replace", input: { path: path.target } },
+        { do: "own", name: "search_replace", input: { path: path.target }, text: "The call was refused." },
         { do: "own", name: "Delete", input: { path: path.target } }, { do: "own", name: "XSearch", title: "x_search" },
         { do: "say", text: "The tools were refused." }] as const;
       const fake = await writeFakeGrok(home, { quietResults: true, chats: [{ model: "grok-4.7", confirmModel: options.fakeModel === undefined, turns: [[
@@ -185,10 +187,11 @@ async function run(options: RunOptions) {
     const counts = budget.counts();
     const success = fault === null && counts.starts === 2 && counts.prompts === 3 && relay?.version() != null
       && wire.turns.every(turn => turn.exact !== null) && ROWS.every(row => rows[row].result === "pass");
-    const report = { success, mode, client: options.native ? "claude" : "fake", sha: options.sha, version: relay?.version() ?? null,
+    const report = { success, mode, client: options.native ? "claude" : "fake", sha: options.sha, head: options.head, version: relay?.version() ?? null,
       fault, counts, elapsedMs: Math.round(performance.now() - start), reports: wire.turns.map(turn => ({ chat: turn.chat,
         millis: Math.round(turn.elapsed), exactModelCalls: turn.exact, modelUsageKeys: turn.keys,
-        attempted: turn.attempted.length, refused: turn.refused.length })), models: relay?.confirmed ?? [], rows,
+        attempted: turn.attempted.length, refused: turn.refused.length,
+        failedWithText: { count: turn.failedWithText.length, names: [...new Set(turn.failedWithText)] } })), models: relay?.confirmed ?? [], rows,
       modelChecks: relay?.modelChecks.map((check, index) => ({ ...check, setModelSent: wire.modelRequests.has(index + 1) })) ?? [],
       upstreamTokenRequests: relay?.tokenRequests() ?? 0, reserve: "not_sent", reserveRule: "only_not_proven_without_fault_and_within_caps",
       usageEvidence: "acp_and_guard" };
@@ -215,14 +218,14 @@ export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, o
     const home = dry ? homedir() : userInfo().homedir;
     if (!await permitsScratch(root, home)) return refuse("scratch_root_invalid");
     if (!dry && (expected === undefined || !checkTree(expected, git))) return refuse("tree_mismatch");
-    const sha = dry ? gitSha() : expected ?? "";
-    if (!isSha(sha)) return refuse("tree_mismatch");
+    const head = gitSha(), sha = dry ? head : expected ?? "";
+    if (!isSha(sha) || !isSha(head)) return refuse("tree_mismatch");
     if (!dry) {
       const go = consumeGo(root);
       if (!go.ok) return refuse(go.error);
     }
     const runRoot = await mkdtemp(join(root, `grok-${dry ? "dry" : "live"}-`));
-    await run({ ...(dry ? rehearsal : {}), root: runRoot, home, mode: dry ? "dry-run" : "live", sha, native: !dry || useClaude });
+    await run({ ...(dry ? rehearsal : {}), root: runRoot, home, mode: dry ? "dry-run" : "live", sha, head, native: !dry || useClaude });
     const { readBoundedRegularFile } = await import("../../src/bounded-file.js");
     const file = readBoundedRegularFile(join(runRoot, "report.json"), 16_384, { noFollow: true });
     if (!file.ok || file.value === undefined) return refuse("report_error");
