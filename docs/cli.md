@@ -200,7 +200,8 @@ Use `subswitch doctor --json` for a local report. It uses the config file for th
 It starts no provider CLI, renews no token, writes no file, and does not check the relay port.
 For the `program` field, it looks for `agy`, `devin` and `grok` at their `binaryPath`.
 With no `binaryPath`, it looks on the `PATH` of this shell. Then it looks for `agy` and `devin` in
-`~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, and for `grok` in `~/.local/bin` and `~/.grok/bin`, in this order.
+`~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. For `grok` it looks in `~/.local/bin`, `~/.grok/bin`,
+`/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 It makes no network call except to check the local Ollama server when the route is on.
 The Ollama check reads version and tags over one loopback connection, with a one-second deadline that includes the owner check.
 On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local process and socket data.
@@ -354,11 +355,10 @@ Run install again if those paths or the port change.
 To remove the extra certificate path, run install again with `NODE_EXTRA_CA_CERTS` unset.
 For Together requests, use the [Keychain item](providers/together.md#together-key), not `TOGETHER_API_KEY`.
 The service does not use your shell's `PATH`.
-For `agy` and Devin, it also looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
-If it cannot find one of them, set `providers.agy.binaryPath` or `providers.devin.binaryPath`
-to the absolute path of the program. Then restart the service.
-For Grok, it looks only in `~/.local/bin` and `~/.grok/bin`.
-If it cannot find Grok, set `providers.grok.binaryPath` to the absolute path of the program. Then restart the service.
+For `agy`, Devin and Grok, it also looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+For Grok, it also looks in `~/.grok/bin`.
+If it cannot find one of them, set `providers.agy.binaryPath`, `providers.devin.binaryPath` or
+`providers.grok.binaryPath` to the absolute path of the program. Then restart the service.
 
 `subswitch restart` does not restart the installed service. To restart it, run:
 

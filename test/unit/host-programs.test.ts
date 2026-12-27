@@ -14,5 +14,9 @@ it("hides a grok program of this machine, and shows the fake one of a temporary 
   t.after(hideHostPrograms());
   // No such folder exists, so the check reaches no program also when the hiding fails.
   assert.throws(() => realpathSync.native("/no-such-folder-of-subswitch/bin/grok"), /A test does not see this program/);
+  // A realpath call starts no program. The lookup searches these two folders also with no PATH.
+  for (const folder of ["/opt/homebrew/bin", "/usr/local/bin"]) {
+    assert.throws(() => realpathSync.native(`${folder}/grok`), /A test does not see this program/, folder);
+  }
   assert.equal(realpathSync.native(join(dir, "grok")), fake);
 });

@@ -56,7 +56,7 @@ const rows = {
   hooks_unconfirmed: [503, "Grok did not load the tool guard of Subswitch. Your message was not sent. Your organization can turn off Grok hooks."],
   tool_list_unknown: [503, "Grok did not show a tool list that Subswitch knows. Your message was not sent. Update Subswitch."],
   state_in_repository: [503, "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."],
-  binary_missing: [503, "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin` and `~/.grok/bin`. Install Grok Build, or set `providers.grok.binaryPath`."],
+  binary_missing: [503, "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install Grok Build, or set `providers.grok.binaryPath`."],
   launcher_unverified: [503, "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access."],
   version_unsupported: [503, "This route needs Grok 2.0.25 or later. Update Grok, wait 30 seconds, then send your message again."],
   version_untested: [503, "This route has no test for this Grok version. Update Subswitch."],

@@ -101,7 +101,7 @@ import { createGrokGuard, type GrokGuard } from "./grok-guard.js";
 import { createGrokBridge, createGrokLeg, GROK_MCP_PATH, replyGrokFailure,
   type GrokLegError, type GrokLegRuntime } from "./grok-leg.js";
 import type { GrokCommandDeps } from "./grok-doctor.js";
-import { createGrokRunner, type GrokRunnerIo } from "./grok-runner.js";
+import { createGrokRunner, grokInstallFolders, type GrokRunnerIo } from "./grok-runner.js";
 import { grokRouteReport } from "./grok-models.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
 import type { CodexRepairResult } from "./codex-config-repair.js";
@@ -568,7 +568,7 @@ type GrokPrepared = Omit<GrokLegRuntime, "port">;
 type GrokServerIo = Pick<GrokRunnerIo, "env" | "home" | "spawn">;
 export const liveGrokRunner = (binaryPath: string | undefined, io: Omit<GrokServerIo, "spawn"> & { readonly spawn?: CliSpawn },
   groups?: ReturnType<typeof createCliGroupOwner>) => createGrokRunner(binaryPath, {
-  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
+  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(), installFolders: grokInstallFolders(io.home),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
 });
 

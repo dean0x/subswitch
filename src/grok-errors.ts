@@ -83,7 +83,7 @@ export const GROK_ERRORS = {
   state_in_repository: row(503, event.stateInRepository,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."),
   binary_missing: row(503, event.binaryMissing,
-    "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin` and `~/.grok/bin`. Install Grok Build, or set `providers.grok.binaryPath`."),
+    "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install Grok Build, or set `providers.grok.binaryPath`."),
   launcher_unverified: row(503, event.launcherUnverified,
     "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access."),
   version_unsupported: row(503, event.versionUnsupported,

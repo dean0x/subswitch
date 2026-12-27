@@ -1,7 +1,8 @@
 /**
  * Hide the programs of this machine that a test must not find. The live lookup searches the shared
  * install folders also with a scratch HOME, so `agy` and Devin are hidden there. A test can inherit
- * the PATH of this machine, so `grok` is hidden in each folder that holds no test files.
+ * the PATH of this machine, so `grok` is hidden in each folder that holds no test files, the shared
+ * install folders included.
  */
 import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";

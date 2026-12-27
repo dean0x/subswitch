@@ -1,8 +1,10 @@
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { checkExecutableLinks, HOMEBREW_PREFIXES, type LinkedBinaryTrustFs } from "./binary-trust.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
-import { isSameBinaryFile, resolveCliBinary, supportedCliVersion, type CliBinaryFs, type CliBinaryStat } from "./cli-binary.js";
+import {
+  cliInstallFolders, isSameBinaryFile, resolveCliBinary, supportedCliVersion, type CliBinaryFs, type CliBinaryStat,
+} from "./cli-binary.js";
 import {
   cliChildEnv, readCliAnyExitOutput, readCliCommandOutput, trackCliProcess,
   type CliProcess, type CliSpawn, type SignalGroup, type createCliGroupOwner,
@@ -18,7 +20,6 @@ import type { GrokCommandFolders, GrokWorkspace } from "./grok-workspace.js";
 import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 
-const INSTALL_FOLDERS = [[".local", "bin"], [".grok", "bin"]] as const;
 const TRUST = { allowHomebrewCaskroom: GROK_HOMEBREW_CASK };
 const MAX_HOOKS_FILE_BYTES = 64 * 1024;
 const MAX_HOOK_OUTPUT_BYTES = 4_096;
@@ -29,10 +30,15 @@ export type GrokStartFault = LayoutFault | Extract<GrokErrorCode, "controls_unav
 type ProcessFault = "process_exited" | "acp_protocol" | "start_failed";
 export type GrokProcess = CliProcess<ProcessFault> & { readonly pid: number | undefined };
 export interface GrokInstall { readonly binaryPath: string }
+/** The installer of Grok uses its own folder below the home folder. */
+export const grokInstallFolders = (home: string): readonly string[] => cliInstallFolders(home, [join(home, ".grok", "bin")]);
+
 export interface GrokRunnerIo {
   readonly env: Readonly<NodeJS.ProcessEnv>;
-  /** The home folder of the user. Two install folders are below it. */
+  /** The home folder of the user. The repository rule does not apply to an install folder below it. */
   readonly home: string;
+  /** The lookup searches these folders after PATH. The child does not get them. */
+  readonly installFolders: readonly string[];
   readonly fs: Pick<CliBinaryFs, "lstat"> & LinkedBinaryTrustFs;
   /** Starts the program, and `/bin/sh` for the self-test. */
   readonly spawn: CliSpawn;
@@ -103,7 +109,7 @@ const selfTestCases = ({ bridgeName, pluginDir, faultDirs, guard }: GrokWorkspac
 };
 
 export const createGrokRunner = (binaryPath: string | undefined, io: GrokRunnerIo): GrokRunner => {
-  const installFolders = INSTALL_FOLDERS.map(parts => join(io.home, ...parts));
+  const homeFolders = io.installFolders.filter(folder => folder.startsWith(`${io.home}${sep}`));
   const checkFolder = io.checkFolder ?? checkDevinState;
 
   // A project can put its own program folder on the PATH. The Homebrew folder is itself a repository.
@@ -113,9 +119,9 @@ export const createGrokRunner = (binaryPath: string | undefined, io: GrokRunnerI
   const check = (): Result<{ readonly path: string; readonly stat: CliBinaryStat }, LayoutFault> => {
     const found = resolveCliBinary(binaryPath, io.env["PATH"], io.fs, ["grok"], (real, _directory, _fs, _uid, candidate) =>
       checkExecutableLinks(candidate, real, io.fs, TRUST)
-      // The repository rule does not apply to a set path or to the two install folders.
-      && (binaryPath !== undefined || installFolders.includes(dirname(candidate)) || ![dirname(candidate), dirname(real)].some(inRepository)),
-    TRUST, installFolders);
+      // The repository rule does not apply to a set path or to an install folder of the home folder.
+      && (binaryPath !== undefined || homeFolders.includes(dirname(candidate)) || ![dirname(candidate), dirname(real)].some(inRepository)),
+    TRUST, io.installFolders);
     if (!found.ok) return err(found.error === "missing_path" ? "binary_missing" : "launcher_unverified");
     try { return ok({ path: found.value, stat: io.fs.lstat(found.value) }); }
     catch { return err("launcher_unverified"); }

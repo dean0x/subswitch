@@ -14,6 +14,7 @@ import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { cleanUp } from "./clean-up.js";
 import { writeFakeGrok, type GrokFakeOptions, type GrokFakeRecord } from "./grok-fake-acp.js";
+import { hideHostPrograms } from "./host-programs.js";
 import { buildTestDeps } from "./server-deps.js";
 
 const CHILD_LIMIT_MS = 15_000;
@@ -75,6 +76,7 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   await mkdir(bin, { mode: 0o700 });
   cleanUp(t, async () => { await unlock(dir, 0); await rm(dir, { recursive: true, force: true }); });
   const program = await writeFakeGrok(bin, options.fake);
+  t.after(hideHostPrograms());
   const children: ChildProcess[] = [];
   const programs: ChildProcess[] = [];
   cleanUp(t, () => { for (const child of children) if (child.pid !== undefined && !ended(child)) killGroup(child.pid); });

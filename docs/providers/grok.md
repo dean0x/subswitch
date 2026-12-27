@@ -24,14 +24,15 @@ If Subswitch cannot find Grok, the request gets HTTP 503. If you are not signed 
 Each error says what to do. After a failed start, wait 30 s before you retry.
 
 With no `providers.grok.binaryPath`, Subswitch looks for `grok` on the `PATH` of the relay.
-Then it looks in `~/.local/bin` and `~/.grok/bin`, in this order.
-The macOS login service does not use the `PATH` of your shell. For a Homebrew install with the service,
-set `providers.grok.binaryPath` to the absolute path of the program and restart the relay.
+Then it looks in `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
+The login service does not use the `PATH` of your shell.
+If Subswitch cannot find Grok, set `providers.grok.binaryPath` to its absolute path and restart the relay.
 You or root must own the program and each folder above it. Other users must not have write access.
 On Linux, your private group can have write access.
 See [Program write access](../../SECURITY.md#program-write-access).
 Subswitch does not accept a `grok` that it finds on the `PATH` inside a git repository.
-The Homebrew folders and the two install folders above are exceptions.
+The Homebrew folders, `~/.local/bin` and `~/.grok/bin` are exceptions.
+Another admin user of the same Mac can replace Grok Build from Homebrew. See [Homebrew programs](../../SECURITY.md#homebrew-programs).
 
 A project config file cannot set `providers.grok`. See [Grok Build sign-in](../../SECURITY.md#grok-build-sign-in).
 

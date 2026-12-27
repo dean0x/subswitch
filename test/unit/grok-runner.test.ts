@@ -4,7 +4,7 @@ import { accessSync, constants, lstatSync, readlinkSync, realpathSync, utimesSyn
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { it, type TestContext } from "node:test";
 import { livePrivateGroup } from "../../src/binary-trust.js";
@@ -13,6 +13,7 @@ import { GROK_HOOK_ALLOW, GROK_HOOK_DENY, grokGuardFiles, hookCommand } from "..
 import { createGrokRunner, type GrokRunnerIo } from "../../src/grok-runner.js";
 import type { GrokWorkspace } from "../../src/grok-workspace.js";
 import { err, ok } from "../../src/result.js";
+import { liveGrokRunner } from "../../src/server.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { writeFakeGrok, type GrokFakeOptions } from "../helpers/grok-fake-acp.js";
 import { closeServer, listen, post } from "../helpers/grok-guard-server.js";
@@ -65,10 +66,14 @@ const setup = async (t: TestContext, { env = {}, binaryPath }:
     if (kind === "version") watch.onVersion?.();
     return child;
   };
-  const io: GrokRunnerIo = { env: { PATH: bin, HOME: home, ...env }, home, fs: liveFs, spawn: spawnChild, signalGroup };
+  // Stand-ins for the two Homebrew folders. A test never looks in the folders of this machine.
+  const opt = join(root, "opt-bin"), usr = join(root, "usr-bin");
+  for (const folder of [opt, usr]) await mkdir(folder, { mode: 0o700 });
+  const io: GrokRunnerIo = { env: { PATH: bin, HOME: home, ...env }, home, installFolders: [local, own, opt, usr],
+    fs: liveFs, spawn: spawnChild, signalGroup };
   const runner = createGrokRunner(binaryPath?.(root), io);
   const programs = (): number => events.filter(event => event === "spawn:program").length;
-  return { root, bin, home, local, own, io, runner, calls, events, stdin, watch, programs };
+  return { root, bin, home, local, own, opt, usr, io, runner, calls, events, stdin, watch, programs };
 };
 
 /** The same, with a fake program on the PATH and a real guard with its real hook files. */
@@ -421,19 +426,56 @@ it("accepts a set path in a repository", async (t) => {
   assert.deepEqual(createGrokRunner(base.program.path, base.io).checkLayout(), ok({ binaryPath: base.program.path }));
 });
 
-it("looks in the PATH, then in ~/.local/bin, then in ~/.grok/bin, and passes over a refused program", async (t) => {
+it("looks in the PATH, then in each install folder in order, and passes over a refused program", async (t) => {
   const base = await setup(t);
-  const [first, second, third] = [await writeFakeGrok(base.bin), await writeFakeGrok(base.local), await writeFakeGrok(base.own)];
+  const planted: string[] = [];
+  for (const folder of [base.bin, base.local, base.own, base.opt, base.usr]) planted.push((await writeFakeGrok(folder)).path);
 
-  assert.deepEqual(base.runner.checkLayout(), ok({ binaryPath: first.path }));
-  await chmod(first.path, 0o722);
-  assert.deepEqual(base.runner.checkLayout(), ok({ binaryPath: second.path }));
-  await unlink(second.path);
-  assert.deepEqual(base.runner.checkLayout(), ok({ binaryPath: third.path }));
-  await unlink(third.path);
+  for (const path of planted) {
+    assert.deepEqual(base.runner.checkLayout(), ok({ binaryPath: path }));
+    await chmod(path, 0o722);
+  }
   assert.deepEqual(base.runner.checkLayout(), err("launcher_unverified"));
-  await unlink(first.path);
+  for (const path of planted) await unlink(path);
   assert.deepEqual(base.runner.checkLayout(), err("binary_missing"));
+});
+
+it("the live runner looks in the PATH, then in the two folders of the home folder, then in the two Homebrew folders", (t) => {
+  const asked: string[] = [];
+  // No candidate exists, so the lookup asks for each one and reaches no program of this machine.
+  t.mock.method(realpathSync, "native", (path: string) => {
+    asked.push(path);
+    throw Object.assign(new Error("no file"), { code: "ENOENT" });
+  });
+
+  const checked = liveGrokRunner(undefined, { home: "/account/home", env: { PATH: "/on/path" } }).checkLayout();
+
+  assert.deepEqual(checked, err("binary_missing"));
+  assert.deepEqual(asked, ["/on/path", "/account/home/.local/bin", "/account/home/.grok/bin", "/opt/homebrew/bin",
+    "/usr/local/bin"].map(folder => `${folder}/grok`));
+});
+
+it("a program with another version in a later install folder does not hide an earlier one, and alone it does not start", async (t) => {
+  const base = await setup(t, { env: { PATH: "" } });
+  await writeFakeGrok(base.opt, { version: "grok 1.0.4\n" });
+  const served = await grokWorkspaces(t);
+  const workspace = await createWorkspace(served.workspaces);
+
+  assert.deepEqual(await base.runner.start(workspace), err("version_unsupported"));
+  assert.equal(base.programs(), 0);
+
+  const program = await writeFakeGrok(base.own);
+  assert.deepEqual(await base.runner.checkVersion(workspace), ok({ binaryPath: program.path, version: "2.0.25" }));
+});
+
+it("refuses a shared install folder link to a program in a repository", async (t) => {
+  const base = await setup(t, { env: { PATH: "" } });
+  const project = join(base.root, "project");
+  await mkdir(project, { mode: 0o700 });
+  await repository(project);
+  await symlink((await writeFakeGrok(project)).path, join(base.opt, "grok"));
+
+  assert.deepEqual(base.runner.checkLayout(), err("launcher_unverified"));
 });
 
 for (const [name, spoil] of [
@@ -463,20 +505,33 @@ it("refuses a link through a folder that others can write, a link to nothing and
   assert.deepEqual(base.runner.checkLayout(), err("binary_missing"));
 });
 
-/** The layout of the Homebrew cask, with the owners and modes of a real installation. */
-const homebrew = (prefix: string, cask: string) => {
-  const link = `${prefix}/bin/grok`, real = `${prefix}/Caskroom/${cask}/2.0.25/agent-host-2.0.25-macos-aarch64`;
+/**
+ * Program files and the links to them, with the owners and modes of a real Homebrew installation on macOS.
+ * No other file exists.
+ */
+const macFiles = (links: Readonly<Record<string, string>>): GrokRunnerIo["fs"] & { readonly stat: GrokRunnerIo["fs"]["lstat"] } => {
+  const shared = new Set(["/opt/homebrew", "/usr/local"].flatMap(prefix => ["bin", "Caskroom", "Cellar"]
+    .map(folder => `${prefix}/${folder}`)));
+  const programs = new Set(Object.values(links));
   const stat = (path: string) => ({
-    uid: 100, gid: path === `${prefix}/bin` || path === `${prefix}/Caskroom` ? 80 : 0,
-    mode: path === `${prefix}/bin` || path === `${prefix}/Caskroom` ? 0o775 : 0o755,
-    dev: 1, ino: 2, size: 10, ctimeMs: 3, mtimeMs: 4,
-    isFile: () => path === real, isDirectory: () => path !== real && path !== link, isSymbolicLink: () => path === link,
+    uid: 100, gid: shared.has(path) ? 80 : 0, mode: shared.has(path) ? 0o775 : 0o755,
+    dev: 1, ino: 2, size: 10, ctimeMs: 3, mtimeMs: 4, isFile: () => programs.has(path),
+    isDirectory: () => !programs.has(path) && !(path in links), isSymbolicLink: () => path in links,
   });
-  const fs: GrokRunnerIo["fs"] = {
-    uid: 100, platform: "darwin", lstat: stat, checkExecutable: () => {},
-    realpath: path => path === link ? real : path, readlink: () => real,
+  return {
+    uid: 100, platform: "darwin", stat, lstat: stat, checkExecutable: () => {},
+    realpath: path => {
+      const real = links[path] ?? (programs.has(path) ? path : undefined);
+      if (real === undefined) throw Object.assign(new Error("no file"), { code: "ENOENT" });
+      return real;
+    },
+    readlink: path => relative(dirname(path), links[path] ?? path),
   };
-  return { fs, stat, real, env: { PATH: `${prefix}/bin` } };
+};
+/** The layout of the Homebrew cask. */
+const homebrew = (prefix: string, cask: string) => {
+  const real = `${prefix}/Caskroom/${cask}/2.0.25/agent-host-2.0.25-macos-aarch64`;
+  return { fs: macFiles({ [`${prefix}/bin/grok`]: real }), real, env: { PATH: `${prefix}/bin` } };
 };
 /** A scan that finds a repository around each folder, as it does in the Homebrew folder. */
 const inRepository = () => err("state_in_repository");
@@ -495,11 +550,34 @@ it("refuses another cask, and a repository around a PATH folder outside Homebrew
   const { io } = await setup(t);
   const other = homebrew("/opt/homebrew", "other-cask"), outside = homebrew("/opt/elsewhere", "grok-build");
 
-  const strict = { ...io, env: outside.env, fs: { ...outside.fs, lstat: (path: string) => ({ ...outside.stat(path), mode: 0o755 }) } };
+  const strict = { ...io, env: outside.env, fs: outside.fs };
 
   assert.deepEqual(createGrokRunner(undefined, { ...io, fs: other.fs, env: other.env }).checkLayout(), err("launcher_unverified"));
   assert.deepEqual(createGrokRunner(undefined, strict).checkLayout(), ok({ binaryPath: outside.real }));
   assert.deepEqual(createGrokRunner(undefined, { ...strict, checkFolder: inRepository }).checkLayout(), err("launcher_unverified"));
+});
+
+const HOMEBREW_FOLDERS = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+it("finds the Homebrew cask with no PATH, as the login service has it", async (t) => {
+  const { io } = await setup(t);
+  for (const prefix of ["/opt/homebrew", "/usr/local"]) {
+    const { fs, real } = homebrew(prefix, "grok-build");
+    const runner = createGrokRunner(undefined, { ...io, fs, env: {}, installFolders: HOMEBREW_FOLDERS, checkFolder: inRepository });
+
+    assert.deepEqual(runner.checkLayout(), ok({ binaryPath: real }), prefix);
+  }
+});
+
+it("passes over the Homebrew formula grok to the cask in a later folder, and refuses the formula alone", async (t) => {
+  const { io } = await setup(t);
+  const formula = { "/opt/homebrew/bin/grok": "/opt/homebrew/Cellar/grok/1.0.4/bin/grok" };
+  const cask = "/usr/local/Caskroom/grok-build/2.0.25/agent-host-2.0.25-macos-aarch64";
+  const runnerOf = (links: Readonly<Record<string, string>>) =>
+    createGrokRunner(undefined, { ...io, fs: macFiles(links), env: {}, installFolders: HOMEBREW_FOLDERS });
+
+  assert.deepEqual(runnerOf({ ...formula, "/usr/local/bin/grok": cask }).checkLayout(), ok({ binaryPath: cask }));
+  assert.deepEqual(runnerOf(formula).checkLayout(), err("launcher_unverified"));
 });
 
 /** A server in place of the tool bridge. It records the calls. */
