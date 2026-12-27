@@ -73,8 +73,14 @@ export interface AcpProfile<E extends string = never> {
   readonly peerError: (error: AcpPeerError, command: AcpRequestKind) => E | AcpClientError | AcpProfileFault<E>;
   /** The model that a session reply or update names. */
   readonly sessionModel?: (frame: Readonly<ObjectValue>) => string | undefined;
-  /** `reply` is the reply to `session/new`. `model_reply` is the reply to `session/set_model`. */
-  readonly checkSession?: (kind: "reply" | "model_reply" | "update", frame: Readonly<ObjectValue>, model: string) => AcpProfileFault<E> | undefined;
+  /**
+   * `reply` is the reply to `session/new`. `model_reply` is the reply to `session/set_model`.
+   * `foreign`: the update is not proven to be of this session.
+   */
+  readonly checkSession?: (kind: "reply" | "model_reply" | "update", frame: Readonly<ObjectValue>, model: string,
+    foreign?: boolean) => AcpProfileFault<E> | undefined;
+  /** The usage in the reply to `session/prompt`, if the peer does not put it in `usage`. */
+  readonly promptUsage?: (reply: Readonly<ObjectValue>, model: string) => ObjectValue | undefined;
   readonly failureDetail?: (error: E | AcpClientError, model: string, listed: readonly string[]) => string | undefined;
   readonly transportEnd: "partial_line" | "process_exited";
 }

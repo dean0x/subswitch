@@ -121,9 +121,9 @@ const cancelledPermission = (id: RpcId) => rpcResult(id, { outcome: { outcome: "
 const permissionCallId = (call: ObjectValue | undefined): string | undefined =>
   typeof call?.toolCallId === "string" && call.toolCallId.length <= 256 ? call.toolCallId : undefined;
 
-const promptReply = (reply: ObjectValue): AcpPromptReply | undefined => {
+const promptReply = (reply: ObjectValue, found: ObjectValue | undefined): AcpPromptReply | undefined => {
   const stopReason = STOP_REASONS.find((reason) => reason === reply.stopReason);
-  const usage = object(reply.usage);
+  const usage = found ?? object(reply.usage);
   return stopReason === undefined ? undefined : { stopReason, ...(usage === undefined ? {} : { usage }) };
 };
 
@@ -182,8 +182,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     else skip(source);
   };
   /** An update that belongs to no prompt of this session. It can still show that a tool of the agent runs. */
-  const strayUpdate = (source: AcpStopSource, update: ObjectValue | undefined): void => {
-    if (profile.classifyReport !== undefined && update !== undefined && !checkSession("update", update)) return;
+  const strayUpdate = (source: AcpStopSource, update: ObjectValue | undefined, foreign = true): void => {
+    if (profile.classifyReport !== undefined && update !== undefined && !checkSession("update", update, foreign)) return;
     const tool = update !== undefined && (update.toolCallId !== undefined || isToolReportLike(update.sessionUpdate));
     if (profile.classifyReport === undefined) failAt(source, source === "update_before_prompt" && isToolReport(update?.sessionUpdate) ? "builtin_tool_blocked" : "acp_protocol");
     else {
@@ -194,8 +194,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     }
   };
   let resolvedModel: string | undefined;
-  const checkSession = (kind: "reply" | "model_reply" | "update", frame: ObjectValue): boolean => {
-    const fault = profile.checkSession?.(kind, frame, model);
+  const checkSession = (kind: "reply" | "model_reply" | "update", frame: ObjectValue, foreign?: boolean): boolean => {
+    const fault = foreign === true ? profile.checkSession?.(kind, frame, model, true) : profile.checkSession?.(kind, frame, model);
     if (fault === undefined) { resolvedModel = profile.sessionModel?.(frame) ?? resolvedModel; return true; }
     failAt("session_options", fault.error, fault.detail);
     return false;
@@ -279,7 +279,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       else strayUpdate("update_form", update);
       return;
     }
-    if (!prompted && !QUIET_UPDATES.has(kind)) { strayUpdate("update_before_prompt", update); return; }
+    if (!prompted && !QUIET_UPDATES.has(kind)) { strayUpdate("update_before_prompt", update, id !== sessionId); return; }
     if (sessionId === undefined && pending.get(nextId)?.kind === "session/new") earlySessionId ??= id;
     if (id !== (sessionId ?? earlySessionId)) {
       // A second session is not under the control of the relay.
@@ -449,7 +449,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       try {
         const result = await request({ kind: "session/prompt", sessionId, prompt }, timeoutMs, "turn_timeout");
         if (!result.ok) return result;
-        const reply = promptReply(result.value);
+        const reply = promptReply(result.value, profile.promptUsage?.(result.value, model));
         return reply === undefined ? malformed("prompt_reply") : ok(reply);
       } finally { prompting = false; }
     },

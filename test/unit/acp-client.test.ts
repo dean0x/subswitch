@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, tolerant, update } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
@@ -420,4 +420,38 @@ it("stops the start on a fault in the reply to the model request and keeps its d
   assert.deepEqual(await f.open(), err("sample_error"));
   assert.deepEqual(f.failures, [{ error: "sample_error", detail: "Safe session detail." }]);
   assert.deepEqual([f.sources, f.stopped()], [["session_options"], true]);
+});
+
+it("tells the session check which update is not proven to be of this session", async (t) => {
+  const seen: [unknown, boolean | undefined][] = [];
+  const f = fixture(t, { profile: { ...tolerant, checkSession: (kind, frame, _model, foreign) => {
+    if (kind === "update") seen.push([frame.sessionUpdate, foreign]);
+    return undefined;
+  } } });
+  assert.ok((await f.open()).ok);
+  f.send(update("available_commands_update"));
+  f.send(update("agent_message_chunk"));
+  f.send(update("usage_update", {}, "second"));
+  const turn = f.prompt();
+  f.finish();
+  assert.ok((await turn).ok);
+  assert.deepEqual(seen, [["available_commands_update", undefined], ["agent_message_chunk", undefined], ["usage_update", true]]);
+});
+
+it("takes the usage of the prompt reply from the place that the profile names", async (t) => {
+  const f = fixture(t, { profile: { ...sample, promptUsage: (reply, model) => ({ ...reply.extra as object, model }) } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ id: f.sent.findLast(({ method }) => method === "session/prompt")?.id,
+    result: { stopReason: "end_turn", usage: { inputTokens: 9 }, extra: { inputTokens: 1 } } });
+  assert.deepEqual(await turn, ok({ stopReason: "end_turn", usage: { inputTokens: 1, model: "sample-model" } }));
+});
+
+it("keeps the usage field of the reply when the profile finds no usage", async (t) => {
+  const f = fixture(t, { profile: { ...sample, promptUsage: () => undefined } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ id: f.sent.findLast(({ method }) => method === "session/prompt")?.id,
+    result: { stopReason: "end_turn", usage: { inputTokens: 9 } } });
+  assert.deepEqual(await turn, ok({ stopReason: "end_turn", usage: { inputTokens: 9 } }));
 });
