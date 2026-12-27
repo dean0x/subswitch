@@ -125,6 +125,11 @@ const promptReply = (reply: ObjectValue): AcpPromptReply | undefined => {
   return stopReason === undefined ? undefined : { stopReason, ...(usage === undefined ? {} : { usage }) };
 };
 
+/** The requests whose reply the profile checks, each with its kind of check. */
+const CHECKED_REPLIES: Partial<Record<AcpRequestKind, "reply" | "model_reply">> = {
+  "session/new": "reply", "session/set_model": "model_reply",
+};
+
 export const createAcpClient = <E extends string>(child: CliProcess<E>, profile: AcpProfile<E>, deps: AcpClientDeps<E>) => {
   type ClientResult<T> = Result<T, E | AcpClientError>;
   type Pending = {
@@ -187,7 +192,7 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
     }
   };
   let resolvedModel: string | undefined;
-  const checkSession = (kind: "reply" | "update", frame: ObjectValue): boolean => {
+  const checkSession = (kind: "reply" | "model_reply" | "update", frame: ObjectValue): boolean => {
     const fault = profile.checkSession?.(kind, frame, model);
     if (fault === undefined) { resolvedModel = profile.sessionModel?.(frame) ?? resolvedModel; return true; }
     failAt("session_options", fault.error, fault.detail);
@@ -324,7 +329,8 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (typeof fault === "string") fail(fault);
       else fail(fault.error, true, fault.detail, fault.retryAfterSeconds);
     } else if (result && (call.kind !== "session/new" || acceptSession(result))) {
-      if (call.kind !== "session/new" || checkSession("reply", result)) call.finish(ok(result));
+      const check = CHECKED_REPLIES[call.kind];
+      if (check === undefined || checkSession(check, result)) call.finish(ok(result));
     } else failAt("reply_form");
   };
   child.stdout.on("data", (chunk: unknown) => {

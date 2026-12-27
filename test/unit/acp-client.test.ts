@@ -367,3 +367,30 @@ it("a tolerant profile gives no permission for an ID that changed its tool", asy
   f.finish();
   assert.ok((await turn).ok);
 });
+
+const methods = (f: ReturnType<typeof fixture>) => f.sent.map(({ method }) => method);
+
+it("ends the chat at a report of a hosted tool in a channel of the agent's own", async (t) => {
+  const f = fixture(t, { profile: tolerant });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ method: "sample/activity", params: { sessionUpdate: "tool_call", toolCallId: "hosted", name: "web_search" } });
+  assert.deepEqual(await turn, err("builtin_tool_blocked"));
+  assert.deepEqual(methods(f), ["initialize", "session/new", "session/prompt"]);
+  assert.deepEqual([f.sources, f.stopped()], [["client_method"], true]);
+});
+
+it("checks the reply to the model request as its own kind", async (t) => {
+  const kinds: string[] = [];
+  const f = fixture(t, { profile: { ...sample, selectModel: true, checkSession: (kind) => { kinds.push(kind); return undefined; } } });
+  assert.ok((await f.open()).ok);
+  assert.deepEqual(kinds, ["reply", "model_reply"]);
+});
+
+it("stops the start on a fault in the reply to the model request and keeps its detail", async (t) => {
+  const f = fixture(t, { profile: { ...sample, selectModel: true, checkSession: (kind) =>
+    kind === "model_reply" ? { error: "sample_error", detail: "Safe session detail." } : undefined } });
+  assert.deepEqual(await f.open(), err("sample_error"));
+  assert.deepEqual(f.failures, [{ error: "sample_error", detail: "Safe session detail." }]);
+  assert.deepEqual([f.sources, f.stopped()], [["session_options"], true]);
+});

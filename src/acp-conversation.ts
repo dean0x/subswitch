@@ -134,6 +134,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   /** `lostCall`: the relay refused or ignored a call of this prompt. */
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number; readonly lostCall: boolean }) => Outcome<E, PromptEnd>;
   readonly lostResults: (context: LostResultsContext) => "refuse" | "restart";
+  /** A request of a held chat that fails its check keeps its own error. Without this, the error is a tool result mismatch. */
+  readonly passRequestErrors?: boolean;
   readonly expiredHoldError?: E;
   readonly admitPermission: (context: PermissionContext) => AcpPermissionDecision;
   readonly toolIdPrefix: string;
@@ -1071,7 +1073,10 @@ export const createAcpConversations = <E extends string, H = never>(
     if (!priorKey.ok) return err(priorKey.error);
     if (held !== undefined && !hasResults) return err("conversation_busy");
     const parsed = prepareAcpRequest(envelope.value);
-    if (!parsed.ok) return held === undefined ? parsed : refuse(held, "tool_results_mismatch");
+    if (!parsed.ok) {
+      if (held === undefined) return parsed;
+      return refuse(held, policy.passRequestErrors === true ? parsed.error : "tool_results_mismatch");
+    }
     const body = parsed.value;
     const tail = readAcpHistory(suffix);
     if (!tail.ok) {

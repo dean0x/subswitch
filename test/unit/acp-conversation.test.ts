@@ -1144,3 +1144,17 @@ it("starts a new time and call budget when an idle conversation adds a found too
   p.update("same-id", tool.name);
   assert.deepEqual(next.errors, []);
 });
+
+for (const media of ["image", "document"] as const) {
+  for (const passRequestErrors of [false, true]) {
+    const error = passRequestErrors ? `${media}_unsupported` as const : "tool_results_mismatch";
+    it(`refuses a held tool result with ${media} content as ${error}`, async () => {
+      const h = rig(passRequestErrors ? { passRequestErrors } : {});
+      const { history, id, peer: p } = await held(h);
+      assert.deepEqual(h.submit([...history, user([result(id, [{ type: media }])])]).submitted, err(error));
+      await tick();
+      assert.ok(p.operations.includes("stop"));
+      assert.deepEqual(p.answers, []);
+    });
+  }
+}
