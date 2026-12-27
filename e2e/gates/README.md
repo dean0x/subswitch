@@ -309,9 +309,39 @@ See the [Devin live status](../../docs/providers/devin.md#devin-tool-controls-an
 
 ## Grok live check
 
-This tree holds no live check of the Grok Build route, and no live check of the route through the relay has run yet.
-A small check with Grok 2.0.25 tested the program itself: its hooks and its tool reports.
-It did not test the connectors of an account. See [Grok Build](../../docs/providers/grok.md#grok-build).
+This check uses Claude Code and the relay with an empty config. It does not change the user's config or relay.
+The Claude Code client uses a private home and can connect only to the probe relay. The relay refuses upstream model requests.
+
+```sh
+npm run probe:grok -- --print
+npm run probe:grok -- --dry-run --scratch-root "$SCRATCH"
+npm run probe:grok -- --dry-run --scratch-root "$SCRATCH" --claude
+npm run probe:grok -- --live --scratch-root "$SCRATCH" --expect-head "$PR_HEAD_SHA"
+```
+
+Use a private folder outside your home and checkout for `SCRATCH`. Give its full path without symbolic links.
+`--print` starts nothing. The dry modes use fake Grok. `--claude` uses native Claude Code on macOS.
+
+Before a live run, get approval for the exact line from `--print`. Put that line in `grok-live-2.go` with mode `0600`.
+The script checks the `src/` and `package-lock.json` trees against the expected commit. It consumes the file before it starts.
+The limits are two chat starts, four ACP prompts, 40 model calls, and 1,200 seconds. Version checks and self-tests count separately.
+The check stops at the model call limit. During a prompt it estimates one call plus one per guard decision.
+If the program reports a larger count at the end, the check uses that count. A spare prompt is not an automatic retry.
+
+| Row | Evidence |
+| --- | --- |
+| Edit and large result | Claude Code reads a 45,000-byte file and edits one file. The check compares the exact bytes. |
+| Model | The relay confirms `grok-4.6`. The ACP reply names the models that served each prompt. |
+| Wait | A foreground subagent uses bare `grok`. Its Bash command waits 605 seconds. Both ACP prompts must last more than 600 seconds. |
+| Own tools | The parent resumes its chat. A guard refusal and a failed tool report must agree. The test file must stay the same. |
+| Upstream and cleanup | No upstream model request succeeds. The relay stops, its process groups end, and it removes the private chat folders. |
+
+Read `report.json` in the new probe folder. The report does not contain prompt text, tool inputs, replies, or account data.
+The report gives the model check result for each start. If Grok refuses 4.6 before a prompt, the script can use its last start.
+That start checks the edit, large result, and own-tool rows on bare `grok`. It does not start a subagent or test the wait.
+`not_proven` is not a pass. A pass covers the observed calls, not every own tool or account connector.
+A rehearsal does not prove live behavior. No live result for the route through the relay is on record here.
+See [Grok Build](../../docs/providers/grok.md#grok-build).
 
 ## Direct backend checks
 

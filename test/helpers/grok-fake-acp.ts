@@ -6,7 +6,7 @@
  * The module runs in the fake program after type removal, so it imports only Node modules.
  */
 import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { stripTypeScriptTypes } from "node:module";
@@ -61,6 +61,10 @@ export interface GrokFakeOptions {
   readonly listBeforeSession?: boolean;
   /** The current model of a new session. */
   readonly model?: string;
+  /** Options of successive chat starts. Version checks do not advance the index. */
+  readonly chats?: readonly GrokFakeOptions[];
+  /** Forward tool results on the bridge but do not echo them in the user reply. */
+  readonly quietResults?: boolean;
   /** The steps of each prompt. The last entry serves all later prompts. */
   readonly turns?: readonly (readonly GrokFakeStep[])[];
   /** Ignore the end of the input and SIGTERM. */
@@ -141,7 +145,14 @@ const runDescendant = (port: number): void => {
   socket.on("close", () => process.exit(0));
 };
 
-export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: readonly string[]): Promise<void> => {
+export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: readonly string[]): Promise<void> => {
+  const sequence = `${log}.index`;
+  let options = initial;
+  if (initial.chats !== undefined && args.at(-1) === "stdio") {
+    const index = existsSync(sequence) ? Number(readFileSync(sequence, "utf8")) : 0;
+    writeFileSync(sequence, String(index + 1), { mode: 0o600 });
+    options = { ...initial, ...initial.chats[index] };
+  }
   if (args[0] === DESCENDANT) { runDescendant(Number(args[1])); return; }
   const record = (entry: GrokFakeRecord): void => { appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); };
   record({ kind: "start", args, env: process.env, cwd: process.cwd(), pid: process.pid });
@@ -227,7 +238,7 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
       const text = result?.content?.[0]?.text ?? "";
       record({ kind: "result", tool, result });
       status("completed", text);
-      say(text);
+      if (options.quietResults !== true) say(text);
     };
   };
 
