@@ -1,2 +1,3 @@
 - **codex-leg** — src, test/integration, test/unit, test/helpers, e2e/gates — Use for the Codex, Together or Kimi leg, the shared runner, model redirects and fallbacks, sign-in stores and renewal, provider events or the Together key. Keywords: kimi, codex, fallback, runTranslatedLeg.
 - **cli-ux** — src, e2e/gates, test/helpers, test/unit, test/integration — Use for the CLI, init, doctor, serve banner, redirect and fallback rows, probe:kimi, probe:redirect, probe:fallback, config load or terminal UX. Keywords: cli, doctor, banner, config, fallback.
+- **grok-route** — src, test/helpers, test/unit, test/integration — Use for the Grok Build route, ACP start and turns, the tool guard, model checks or fake program tests. Keywords: grok, ACP, MCP, hooks, cached_token.
