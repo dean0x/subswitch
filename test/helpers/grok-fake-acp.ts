@@ -147,7 +147,10 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
   record({ kind: "start", args, env: process.env, cwd: process.cwd(), pid: process.pid });
   const lifetime = setTimeout(() => process.kill(process.pid, "SIGKILL"), LIFETIME_MS);
   if (args[0] === "--version") {
-    if (options.versionHangs === true) return;
+    if (options.versionHangs === true) {
+      process.stderr.write("waiting for version\n");
+      return;
+    }
     lifetime.unref();
     process.stdout.write(options.version ?? "grok 2.0.25 (d45bc0d81417)\n");
     process.exitCode = options.versionExit ?? 0;
