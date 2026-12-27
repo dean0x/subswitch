@@ -52,6 +52,8 @@ export interface RelayOptions {
   readonly fake?: GrokFakeOptions;
   /** More keys for the Grok block. */
   readonly settings?: object;
+  /** Write a user config with no Grok block. */
+  readonly noBlock?: true;
   readonly limits?: object;
   /** Runs before each start of a program or of a hook command. */
   readonly onSpawn?: (file: string, args: readonly string[]) => void;
@@ -77,7 +79,7 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   };
   const writeUser = (grok: object | undefined) => writeFile(user, JSON.stringify({ providers: { grok,
     codex: { authFile: join(dir, "absent.json") } }, ...(options.limits === undefined ? {} : { limits: options.limits }) }));
-  await writeUser({ ...options.settings });
+  await writeUser(options.noBlock ? undefined : { ...options.settings });
   await writeFile(project, '{"logLevel":"info"}');
   const load = { cwd: dir, globalConfigPath: user, env: {} };
   const prepared = prepareConfigReload({ paths: resolveConfigCandidates(load).paths, load: parse => parse(load) });

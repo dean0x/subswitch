@@ -219,7 +219,7 @@ it("reports only qualified Z.ai picker rows and opt-in state in schema 4", async
 });
 
 it("lists the three Grok models in the picker only when the route is on", () => {
-  for (const [providers, enabled] of [[{ grok: {} }, true], [{ grok: { enabled: false } }, false], [{}, false]] as const) {
+  for (const [providers, enabled] of [[{ grok: {} }, true], [{ grok: { enabled: false } }, false], [{}, true]] as const) {
     const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
       readFile: () => JSON.stringify({ providers }) });
     assert.ok(loaded.ok);

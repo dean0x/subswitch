@@ -93,7 +93,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
       programRow("agy", enabled, "not_checked", "not_found"),
       row("ollama", enabled, enabled ? "signed_out" : "not_checked"),
       programRow("devin", devinData !== undefined, devinState, enabled && devinData === undefined ? null : "not_found"),
-      programRow("grok", false, "not_checked", null),
+      programRow("grok", false, "not_checked", "not_found"),
     ]);
     const calls = await readExecLog(folders);
     assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(), bothLookups(folders.home));
@@ -109,23 +109,25 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
   });
 }
 
-it("reports installed agy and Devin programs from their files and starts neither", async (t) => {
+it("reports installed agy, Devin and Grok programs from their files and starts none", async (t) => {
   const { folders, configure, opts } = await fixture(t);
   const install = join(folders.home, "programs");
   const bin = join(install, "bin"), libexec = join(install, "libexec");
-  const agy = join(bin, "agy"), devin = join(bin, "devin");
+  const agy = join(bin, "agy"), devin = join(bin, "devin"), grok = join(bin, "grok");
   // A native file header is all that the layout check reads. No test step can run these files.
   const header = Buffer.from([0xfe, 0xed, 0xfa, 0xcf, 0, 0, 0, 0]);
   for (const folder of [bin, libexec]) await mkdir(folder, { recursive: true, mode: 0o700 });
-  for (const file of [agy, devin, join(libexec, "devin-telemetry")]) await writeFile(file, header, { mode: 0o700 });
+  for (const file of [agy, devin, grok, join(libexec, "devin-telemetry")]) await writeFile(file, header, { mode: 0o700 });
   await configure({ providers: { agy: {}, devin: { enabled: true } } });
   const options = { ...opts, recordFsUnder: install, env: { ...opts.env, PATH: bin } };
   const programStarts = async () => (await readExecLog(folders))
     .filter(line => /^(?:exec|spawn|fork)\w* /.test(line) && line.includes(install));
 
   const result = await runCliChild(folders, args, options);
-  const rows = report(result).providers.filter(({ id }) => id === "agy" || id === "devin");
-  assert.deepEqual(rows, [programRow("agy", true, "not_checked", "found"), programRow("devin", true, "signed_out", "found")]);
+  const rows = report(result).providers.filter(({ id }) => id === "agy" || id === "devin" || id === "grok");
+  // Grok has no block.
+  assert.deepEqual(rows, [programRow("agy", true, "not_checked", "found"), programRow("devin", true, "signed_out", "found"),
+    programRow("grok", false, "not_checked", "found")]);
   const calls = await readExecLog(folders);
   for (const file of [agy, devin]) assert.ok(calls.includes(`fs.openSync ${file}`), `Record the layout check of ${file}`);
   assert.deepEqual(await programStarts(), []);
@@ -137,6 +139,8 @@ it("reports installed agy and Devin programs from their files and starts neither
   const text = await runCliChild(folders, ["doctor"], options);
   const started = await programStarts();
   assert.ok(started.includes(`spawn ${devin}`), text.stdout);
+  assert.match(text.stdout, /grok auth:.*program found; sign-in not checked/);
+  assert.ok(!started.includes(`spawn ${grok}`), "The text doctor starts no Grok program with no block");
   assert.ok(started.includes(`spawn ${agy}`) || text.stdout.includes("hook_path_unsafe"), text.stdout);
 });
 
@@ -163,7 +167,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "unknown"),
     programRow("agy", false, "not_checked", "not_found"), row("ollama", false, "not_checked"),
-    programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", null)]);
+    programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", "not_found")]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), []);

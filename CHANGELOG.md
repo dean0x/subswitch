@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **The Grok Build route is on by default.** If you are signed in to the `grok` program of Grok Build, its `grok:` names work with no login command, notice or question. The text of a request that uses such a name goes to xAI.
+  To turn the route off, add `"grok": { "enabled": false }` to the `providers` object of the config file that your relay reads. The default file is `~/.config/subswitch/config.json`. A project config file cannot hold this setting.
+  A `providers.grok` block only changes settings.
+  After the update, stop the old relay and start it again.
+- Grok Build needs version 2.0.25 or later in major version 2. No live check of the route through the relay has run yet. See [Grok Build](docs/providers/grok.md#grok-build).
+- A local program, or an agent file or settings file in a cloned repository, can start `grok` with your sign-in. With no `providers.grok` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its check of the program then looks only at the installation and does not change the exit code.
+- `subswitch models`, its `--json` form, the start banner and the health reply of the relay show the three Grok Build models by default, also when the program is not installed. `models --json` then also has a top-level `grok` object. With no block, the health reply has `state: "on"` and `configured: false`.
+- `subswitch login grok` has no step to do. It prints one line that tells you where to sign in, and exits 0.
+
 ## [0.18.0] - 2026-12-26
 
 ### Changed

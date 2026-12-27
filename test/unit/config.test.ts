@@ -139,7 +139,7 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
 });
 
 it("requires an explicit block for Together, Z.ai and Ollama", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto", grok: "opt-in" });
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto", grok: "auto" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -180,7 +180,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true, false]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true, true]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -2805,9 +2805,9 @@ describe("the Grok route config", () => {
     });
   }
 
-  it("is on only with a block, and enabled false turns it off", () => {
-    assert.equal(PROVIDER_ADMISSION.grok, "opt-in");
-    for (const [grok, on] of [[undefined, false], [{}, true], [{ enabled: true }, true], [{ enabled: false }, false]] as const) {
+  it("is on with no block, and only enabled false turns it off", () => {
+    assert.equal(PROVIDER_ADMISSION.grok, "auto");
+    for (const [grok, on] of [[undefined, true], [{}, true], [{ enabled: true }, true], [{ enabled: false }, false]] as const) {
       const loaded = loadUser({ providers: { grok } });
       assert.ok(loaded.ok);
       assert.equal(directRequestable(loaded.value.config, "grok"), on, JSON.stringify(grok));

@@ -202,12 +202,13 @@ test("gives a null program and runs no layout check when the route is off", asyn
   assert.deepEqual(calls, []);
 });
 
-test("checks the agy and Devin programs with no block, because the routes are on", async () => {
+test("checks the agy, Devin and Grok programs with no block, because the routes are on", async () => {
   const calls: string[] = [];
-  const { providers } = await decode(defaults(layouts(installed, installed, calls)));
-  assert.deepEqual(providers.filter(({ id }) => id === "agy" || id === "devin"),
-    [programRow("agy", false, "not_checked", "found"), programRow("devin", false, "signed_out", "found")]);
-  assert.deepEqual(calls, ["agy layout from PATH", "devin layout from PATH"]);
+  const { providers } = await decode(defaults(layouts(installed, installed, calls, installed)));
+  assert.deepEqual(providers.filter(value => "program" in value),
+    [programRow("agy", false, "not_checked", "found"), programRow("devin", false, "signed_out", "found"),
+      programRow("grok", false, "not_checked", "found")]);
+  assert.deepEqual(calls, ["agy layout from PATH", "devin layout from PATH", "grok layout from PATH"]);
 });
 
 test("reports an unknown program when no layout check is wired", async () => {
@@ -217,7 +218,7 @@ test("reports an unknown program when no layout check is wired", async () => {
   assert.deepEqual(await row("grok", deps, config({ grok: {} })), programRow("grok", true, "not_checked", "unknown"));
 });
 
-test("runs the layout checks after every other check, agy first", async () => {
+test("runs the layout checks after every other check, in the order agy, Devin, Grok", async () => {
   const calls: string[] = [];
   const later = async (name: string) => { await new Promise<void>((resolve) => setImmediate(resolve)); calls.push(name); };
   const deps = defaults({ ...layouts(installed, installed, calls),
@@ -225,8 +226,8 @@ test("runs the layout checks after every other check, agy first", async () => {
     lstat: async () => { await later("lstat"); throw fileError("ENOENT"); },
   });
   await decode(deps, config({ agy: {} }));
-  assert.deepEqual(calls.slice(-2), ["agy layout from PATH", "devin layout from PATH"]);
-  assert.ok(calls.length > 2, "Record the other checks");
+  assert.deepEqual(calls.slice(-3), ["agy layout from PATH", "devin layout from PATH", "grok layout from PATH"]);
+  assert.ok(calls.length > 3, "Record the other checks");
 });
 
 test("after the time limit, the next layout check does not run and gives unknown", async (t) => {
@@ -291,7 +292,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "signed_out"),
     programRow("agy", false, "not_checked", "not_found"),
-    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", null),
+    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", "not_found"),
   ] });
 });
 
@@ -615,7 +616,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "signed_out"),
     programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found"),
-    programRow("grok", false, "not_checked", null)]);
+    programRow("grok", false, "not_checked", "not_found")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

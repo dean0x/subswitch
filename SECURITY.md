@@ -28,8 +28,8 @@ update to the newest commit before reporting.
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
-Global Kimi and Cursor can serve direct requests without provider blocks.
-Grok Build needs a `providers.grok` block. See [Grok Build sign-in](#grok-build-sign-in).
+Global Kimi, Cursor and Grok Build can serve direct requests without provider blocks.
+See [Grok Build sign-in](#grok-build-sign-in).
 Direct Z.ai requests require [explicit opt-in](#zai-coding-plan-key).
 The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 
@@ -336,13 +336,17 @@ See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-
 
 ## Grok Build sign-in
 
-The route is off until your config has a `providers.grok` block. Set `providers.grok.enabled` to `false` to turn it off.
+The route is on by default.
+Only `providers.grok.enabled: false` turns it off. If you only remove the `providers.grok` block, the route stays on.
 A project config file cannot set `providers.grok`, as for the other providers.
 Subswitch starts your own `grok` program, with the sign-in that the program already has.
 Subswitch does not read or renew your Grok sign-in.
 
 **Local access and data.** Any local process that can reach the relay can use the route.
+A local program, or an agent file or settings file in a cloned repository, can start `grok` with your sign-in.
 The request text, `CLAUDE.md` files, tool descriptions and tool results go to xAI through your program.
+With no `providers.grok` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
+It does not check settings files. Check them yourself.
 
 **Tool controls.** Subswitch gives Grok a private hook for each chat. The hook refuses each tool call, apart from a call to the tools of Claude Code and the tool lookup of Grok.
 Subswitch tests the hook before each start. If the test fails, Grok does not start.

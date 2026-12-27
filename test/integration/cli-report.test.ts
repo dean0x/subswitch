@@ -14,7 +14,7 @@ const cases = [
     "  zai       3 models  (not turned on)",
     "  agy       12 models  (auto)",
     "  devin     7 models  (auto)",
-    "  grok      0 models  (not turned on)",
+    "  grok      3 models  (auto)",
   ]],
   ["off", { providers: {
     kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false }, zai: { enabled: false }, agy: { enabled: false },
@@ -57,9 +57,8 @@ for (const [mode, config, expected] of cases) {
     assert.deepEqual(body.providers.find(({ id }) => id === "devin"), {
       id: "devin", configured: enabled, modelCount: on ? 7 : 0, state: on ? "on" : "off",
     });
-    const grokOn = enabled;
     assert.deepEqual(body.providers.find(({ id }) => id === "grok"), {
-      id: "grok", configured: enabled, modelCount: grokOn ? 3 : 0, state: grokOn ? "on" : "off",
+      id: "grok", configured: enabled, modelCount: on ? 3 : 0, state: on ? "on" : "off",
     });
     assert.equal((await classifyRelay(relay.port, { home: relay.folders.home })).kind, "verified");
     assert.equal(rows.some(row => /^  zai terms:/.test(row)), false);
@@ -104,7 +103,7 @@ it("lists the three Grok models only when the route is on, and starts no program
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   const options = { offlineDarwin: true, env: { NO_COLOR: "1", PATH: "" } };
   const names = ["grok-4.7", "grok-4.6", "grok-4.5"];
-  for (const [providers, on] of [[{ grok: {} }, true], [{ grok: { enabled: false } }, false]] as const) {
+  for (const [providers, on] of [[{ grok: {} }, true], [{ grok: { enabled: false } }, false], [{}, true]] as const) {
     await writeFile(folders.configFile, JSON.stringify({ providers }));
     const text = await runCliChild(folders, ["models"], options);
     assert.equal(text.code, 0, text.stderr);

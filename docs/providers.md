@@ -8,7 +8,7 @@ Claude Code keeps its agents, tools, permissions and execution loop. The relay d
 | Anthropic | Claude models, and each name with no other route | Your Claude Code sign-in | Yes | [Redirects and fallback](redirects.md) |
 | OpenAI, through Codex | Registered OpenAI models and aliases, such as `sol` | `codex login` | Yes | [GPT](providers/codex.md) |
 | Kimi Code | `kimi`, `kimi:<id>` | `kimi login` | Yes, for the global region | [Kimi](providers/kimi.md) |
-| Grok Build | `grok:<id>` | Sign in to `grok` | No. Needs a `providers.grok` block. No live check of the route has run yet | [Grok and Composer](providers/grok.md#grok-build) |
+| Grok Build | `grok:<id>` | Sign in to `grok` | Yes, if the `grok` program is installed. No live check of the route has run yet | [Grok and Composer](providers/grok.md#grok-build) |
 | Cursor CLI | `composer`, `grok`, `cursor:<id>` | `agent login` | Yes. Paid models need an opt-in and can incur charges | [Grok and Composer](providers/grok.md) |
 | Devin CLI | `devin:<id>` | `devin auth login` | Yes. Experimental | [Devin](providers/devin.md) |
 | Antigravity CLI | Listed `agy:` names | Sign in to `agy` | Yes. Experimental | [Antigravity](providers/agy.md) |
@@ -29,7 +29,7 @@ Before you use a provider, read its terms and data notes on its page. [Your data
 - **Kimi Code:** The global region does not need a config block.
 - **Cursor CLI:** No config block is required.
 - **Devin CLI:** No config block is required.
-- **Grok Build:** Add a `providers.grok` block to turn the route on.
+- **Grok Build:** No config block is required.
 - **Antigravity CLI:** No config block is required.
 - **Ollama:** Add a `providers.ollama` block to turn the route on.
 
@@ -41,7 +41,7 @@ An unknown model with no other route goes to Anthropic.
 Claude Code ──► Subswitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
                          ├─► Kimi for Kimi models
-                         ├─► Grok Build for grok: models (opt-in)
+                         ├─► Grok Build for grok: models
                          ├─► Cursor CLI for cursor: models
                          ├─► Z.ai for zai: models (opt-in)
                          ├─► agy for agy: models (experimental)

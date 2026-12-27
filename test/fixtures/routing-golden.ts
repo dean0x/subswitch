@@ -57,6 +57,10 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   devin:gemini
   devin:gpt
   devin:claude
+  Grok models. Subswitch does not know what the account offers.
+  grok:grok-4.7
+  grok:grok-4.6
+  grok:grok-4.5
 `,
 
   modelsLegacy: `{
@@ -87,7 +91,8 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "configFileFound": true,
   "modelRedirects": [],
   "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]},
-  "devin": {"qualifier":"devin:","state":"on","modelCount":7,"families":["swe","fable","opus","sonnet","gemini","gpt","claude"]}
+  "devin": {"qualifier":"devin:","state":"on","modelCount":7,"families":["swe","fable","opus","sonnet","gemini","gpt","claude"]},
+  "grok": {"qualifier":"grok:","state":"on","modelCount":3,"families":["grok-4.7","grok-4.6","grok-4.5"]}
 }`,
 
   modelsDiscovery: `{

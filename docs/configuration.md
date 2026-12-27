@@ -5,10 +5,10 @@
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](../subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-Without a provider block, Kimi (global), Cursor, Antigravity and Devin use auto mode for direct requests.
+Without a provider block, Kimi (global), Cursor, Antigravity, Devin and Grok Build use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
 Ollama is off without a `providers.ollama` block. See [Ollama configuration](providers/ollama.md#ollama-local-models).
-Grok Build is off without a `providers.grok` block. See [Grok Build config keys](providers/grok.md#grok-build-config-keys-and-limits).
+See [Grok Build config keys](providers/grok.md#grok-build-config-keys-and-limits) for the `providers.grok` settings.
 See [Removed Gemini route](providers.md#removed-gemini-route) for old `providers.gemini` blocks.
 Set `enabled: false` in the provider's block to turn it off. Older relays reject these keys and `providers.cursor.aliases`.
 
@@ -130,7 +130,7 @@ It does not replace the missing source with defaults.
 | `providers.agy.enabled` | Route state. Only `enabled: false` turns off the `agy` route. |
 | `providers.ollama` except `address` | On or off and time limits for the local route |
 | `providers.devin.enabled` and `aliases` | Route state and aliases. Only `enabled: false` turns off the `devin` route. |
-| `providers.grok` block and `enabled` | Route state. `enabled: false` or a removed block turns off the route and stops the Grok processes at once. |
+| `providers.grok.enabled` | Route state. Only `enabled: false` turns off the `grok:` route. It stops the Grok processes at once. |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
@@ -230,7 +230,7 @@ All keys and their defaults:
 | `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
 | `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
 | `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
-| `providers.grok` | not set | Off without the block. An empty block turns the route on. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Grok Build](providers/grok.md#grok-build-config-keys-and-limits). |
+| `providers.grok` | not set | Auto mode without the block. A block only changes settings. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Grok Build](providers/grok.md#grok-build-config-keys-and-limits). |
 | `providers.ollama` | not set | Off without the block. An empty block turns the route on. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Ollama](providers/ollama.md#ollama-local-models). |
 | `providers.ollama.enabled` | on with the block | Boolean. Set to `false` to turn the route off. |
 | `providers.ollama.address` | `127.0.0.1:11434` | Loopback IP literal and port from `1` to `65535`. An address change needs a relay restart. |

@@ -938,7 +938,7 @@ export const PROVIDER_ADMISSION = {
   agy: "auto",
   ollama: "opt-in",
   devin: "auto",
-  grok: "opt-in",
+  grok: "auto",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {

@@ -16,7 +16,7 @@
  * the fake Cursor executable next to the test log. SUBSWITCH_TEST_DEVIN_FAKE=1 permits
  * only spawn of the devin-test-bin executable next to the test log.
  *
- * The preload always hides the `agy` and Devin programs in the shared install folders (host-programs.ts).
+ * The preload always hides the programs of this machine that a test must not find (host-programs.ts).
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
  * functions in fs-path-recorder.ts at or inside that folder as "<module>.<function> <path>".

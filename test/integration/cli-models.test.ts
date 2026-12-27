@@ -216,7 +216,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.equal(parsed["schemaVersion"], 1);
     assert.deepEqual(Object.keys(parsed).sort(), [
-      "configFileFound", "configPath", "cursor", "devin", "fallbackProvider", "kind", "modelRedirects",
+      "configFileFound", "configPath", "cursor", "devin", "fallbackProvider", "grok", "kind", "modelRedirects",
       "models", "name", "providers", "schemaVersion", "subswitchVersion",
     ]);
     assert.deepEqual(parsed["modelRedirects"], []);

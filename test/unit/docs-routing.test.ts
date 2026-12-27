@@ -412,7 +412,7 @@ it("lists the Cursor billing groups and the rules for paid models", () => {
 
 it("describes auto mode and the explicit off key for each auto provider", () => {
   assertClaims("## Configuration", [
-    "Without a provider block, Kimi (global), Cursor, Antigravity and Devin use auto mode for direct requests.",
+    "Without a provider block, Kimi (global), Cursor, Antigravity, Devin and Grok Build use auto mode for direct requests.",
     "An empty block or `enabled: true` configures the provider explicitly.",
     "Remove the block to return to auto mode.",
   ]);
@@ -521,20 +521,21 @@ const grokSecurity = (heading: string): string =>
   readPage("SECURITY.md").split(`\n${heading}\n`)[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
 
 it("leads the Grok page with Grok Build and states its setup, off switch and config rule", () => {
-  assert.equal(providerState("grok", { optedIn: false }).kind, "off");
+  assert.equal(providerState("grok", { optedIn: false }).kind, "auto");
   const page = readPage("docs/providers/grok.md");
   assert.equal(page.match(/^## .+$/m)?.[0], grokHeading);
   const lead = page.split(`\n${grokHeading}\n`)[1]?.split("\n## ", 1)[0];
   assert.ok(lead);
   assert.doesNotMatch(lead, /cursor/i);
   assertClaims(grokHeading, [
-    "The route is off until your config has a `providers.grok` block.",
+    "The route is on when the `grok` program is installed. You do not need a config block.",
     `version ${GROK_MIN_VERSION.join(".")} or later in major version ${GROK_MIN_VERSION[0]}`,
     `Homebrew cask \`${GROK_HOMEBREW_CASK}\``, "The formula `grok` is a different tool.",
     "Start `grok` in your terminal and sign in there.", "`subswitch login grok`",
     "`~/.local/bin` and `~/.grok/bin`", "`providers.grok.binaryPath`",
     "A project config file cannot set `providers.grok`.",
     "To turn the route off, set `providers.grok.enabled` to `false`.",
+    "If you only remove the `providers.grok` block, the route stays on.",
     "At a reload, this setting stops the Grok processes at once.",
     "a change of another `providers.grok` setting needs a relay restart",
     "No live check of this route through the relay has run yet.",
@@ -575,7 +576,9 @@ it("states one fact about agent files for all routes that start a program", () =
   assert.equal(security.split(fact).length - 1, 1);
   assert.ok(security.includes(`${fact}, such as Grok Build, \`agy\` or Devin. The program then runs with your sign-in.`));
   const grok = grokSecurity("## Grok Build sign-in");
-  for (const claim of ["The route is off until your config has a `providers.grok` block.",
+  for (const claim of ["The route is on by default.", "Only `providers.grok.enabled: false` turns it off.",
+    "If you only remove the `providers.grok` block, the route stays on.",
+    "an agent file or settings file in a cloned repository, can start `grok` with your sign-in.",
     "Subswitch does not read or renew your Grok sign-in.", "A project config file cannot set `providers.grok`",
     "Any local process that can reach the relay can use the route."]) assert.ok(grok.includes(claim), `SECURITY: missing ${claim}`);
 });

@@ -9,19 +9,14 @@ An older route serves the short names `grok` and `composer`. This page describes
 A small check with Grok 2.0.25 tested the program itself, with its hooks and its tool reports.
 Tests with a simulated program cover the route.
 
-Use this route from Claude Code. The route is off until your config has a `providers.grok` block.
+Use this route from Claude Code. The route is on when the `grok` program is installed. You do not need a config block.
+It needs your Grok sign-in.
 
 1. Install Grok Build, version 2.0.25 or later in major version 2.
    Subswitch accepts the Homebrew cask `grok-build`. The formula `grok` is a different tool.
 2. Start `grok` in your terminal and sign in there.
-3. Add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
-
-   ```json
-   { "providers": { "grok": {} } }
-   ```
-
-4. Run `subswitch doctor`. It checks the program and its version. It does not check your Grok sign-in.
-5. Set the model of a Claude Code subagent to `grok:grok`.
+3. Run `subswitch doctor`. It looks for the program. It does not check your Grok sign-in.
+4. Set the model of a Claude Code subagent to `grok:grok`.
 
 Subswitch has no Grok sign-in command, and it does not read or renew your Grok sign-in.
 `subswitch login grok` prints one line that tells you where to sign in.
@@ -40,9 +35,20 @@ The Homebrew folders and the two install folders above are exceptions.
 
 A project config file cannot set `providers.grok`. See [Grok Build sign-in](../../SECURITY.md#grok-build-sign-in).
 
-To turn the route off, set `providers.grok.enabled` to `false`. A request for a `grok:` name then gets HTTP 400,
-and Subswitch starts nothing. At a reload, this setting stops the Grok processes at once. A removed block does the same.
-The relay applies a new block at the next [config check](../configuration.md#reload-the-config).
+A `providers.grok` block only changes settings. With an empty block, `{ "providers": { "grok": {} } }`,
+`subswitch doctor` also checks the version of the program and fails if a check fails.
+Put the block in your user config or the file that `SUBSWITCH_CONFIG` names.
+
+To turn the route off, set `providers.grok.enabled` to `false`.
+
+```json
+{ "providers": { "grok": { "enabled": false } } }
+```
+
+A request for a `grok:` name then gets HTTP 400, and Subswitch starts nothing.
+At a reload, this setting stops the Grok processes at once.
+If you only remove the `providers.grok` block, the route stays on.
+The relay applies a change of `enabled` at the next [config check](../configuration.md#reload-the-config).
 After Grok first starts, a change of another `providers.grok` setting needs a relay restart.
 
 After an update, stop the old relay and start it again before you use Grok.
@@ -108,7 +114,7 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
-| `providers.grok.enabled` | unset | none | Only `false` turns a configured route off. |
+| `providers.grok.enabled` | unset | none | Only `false` turns the route off. |
 | `providers.grok.binaryPath` | `grok` on `PATH` or in an install folder | none | Set an absolute path to the program. Subswitch then checks only this path. |
 | `providers.grok.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
 | `providers.grok.requestTimeoutMs` | `3600000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |

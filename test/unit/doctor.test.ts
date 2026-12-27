@@ -1728,12 +1728,14 @@ const grokDoctor = async (t: TestContext, fault: GrokDoctorFault = {}) => {
   return { deps, calls, folders, stateDir, binaryPath };
 };
 const grokTools = ["/bin/sh", "/usr/bin/curl", "/usr/bin/grep"];
-const grokBlock = (grok: Record<string, unknown> = {}) => {
-  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { grok } }) });
+/** A config with a Grok block. `null` is a config with no block. */
+const grokBlock = (grok: Record<string, unknown> | null = {}) => {
+  const providers = grok === null ? {} : { grok };
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers }) });
   assert.ok(loaded.ok);
   return loaded.value;
 };
-const grokReport = async (deps: GrokCommandDeps, extra: Partial<DoctorIO> = {}, grok: Record<string, unknown> = {}) => {
+const grokReport = async (deps: GrokCommandDeps, extra: Partial<DoctorIO> = {}, grok: Record<string, unknown> | null = {}) => {
   const lines: string[] = [];
   const { config, configuredProviders } = grokBlock(grok);
   const exit = await runDoctor(config, "fixture", true, { ...allPassIO(lines), ...extra, grok: deps }, configuredProviders);
@@ -1825,6 +1827,27 @@ describe("runDoctor — Grok route", () => {
       assert.equal(check.failed, false);
     });
   }
+
+  it("gives no warning and no failure for Grok with no block and no program", async (t) => {
+    const { deps, calls } = await grokDoctor(t, { layout: "binary_missing", missing: grokTools });
+    const { exit, output } = await grokReport(deps, {}, null);
+    assert.deepEqual(output.split("\n").filter(line => /grok/i.test(line)),
+      [`  grok auth:`.padEnd(22) + `auto (no block); ${GROK_ERRORS.binary_missing.text}`]);
+    assert.deepEqual(calls, [...grokTools.map(path => `tool ${path}`), "layout"]);
+    assert.equal(exit, 0, output);
+  });
+
+  it("gives a project agent the auto row and the project row with no block", async (t) => {
+    const { deps, calls } = await grokDoctor(t);
+    const { exit, output } = await grokReport(deps, {
+      listAgentFiles: async () => ["/fixture/agent.md"], readTextFile: async () => "---\nmodel: grok:grok-4.6\n---\n",
+    }, null);
+    const pin = '"/fixture/agent.md": model "grok:grok-4.6"';
+    assert.ok(output.includes(`${pin} uses your Grok sign-in in auto mode. Set providers.grok.enabled to false to turn it off.`), output);
+    assert.ok(output.includes(`${pin} can send workspace content to your Grok plan.`), output);
+    assert.ok(!calls.includes("version"), calls.join());
+    assert.equal(exit, 0, output);
+  });
 
   for (const [providers, rows] of [[{ grok: {} }, 1], [{ grok: { enabled: false } }, 0]] as const) {
     it(`names a project agent that uses the Grok plan: ${JSON.stringify(providers)}`, async (t) => {

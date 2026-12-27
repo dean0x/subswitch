@@ -242,7 +242,7 @@ It does not read sign-in data, start a provider, or make network calls. Schema 1
 - `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
   Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
   Cursor also reports `allowPaidModels`.
-  Grok shows its state and model count. When on, `families` has its three models with a context window of 256000 and `unknown` billing.
+  Grok shows its state and model count. In auto mode, it is on. When on, `families` has its three models with a context window of 256000 and `unknown` billing.
   Ollama reports an opaque `endpointId` and a `snapshotRevision`. The revision is `null` if Ollama is off or no valid snapshot exists.
 - `families` includes family winners and models without a family, including all six Together models.
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.

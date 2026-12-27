@@ -1,19 +1,36 @@
 import assert from "node:assert/strict";
+import { lstat, readdir, readFile } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { it } from "node:test";
 import { GROK_GUARD_PATH } from "../../src/grok-contract.js";
 import { GROK_ERRORS } from "../../src/grok-errors.js";
-import { GROK_EVENT_HEADER, GROK_GUARD_HEADER } from "../../src/grok-guard.js";
+import { GROK_EVENT_HEADER, GROK_GUARD_HEADER, grokGuardFiles } from "../../src/grok-guard.js";
 import { GROK_MCP_PATH } from "../../src/grok-leg.js";
 import { grokRelay, requestsOf, startsOf, textOf, toolRequest, user } from "../helpers/grok-relay-fixture.js";
 
-it("with enabled false, a message and an oversized body get the same local reply and no program starts", async t => {
+it("with enabled false, a message, a token count and an oversized body get the same local reply and no program starts", async t => {
   const f = await grokRelay(t, { settings: { enabled: false }, limits: { maxBufferedBodyBytes: 4_096 } });
-  for (const extra of [{}, { padding: "x".repeat(8_192) }]) {
-    const reply = await f.post(extra);
+  for (const [extra, count] of [[{}, false], [{}, true], [{ padding: "x".repeat(8_192) }, false]] as const) {
+    const reply = await f.post(extra, { count });
     assert.deepEqual([reply.status, reply.error], [400, GROK_ERRORS.route_off.text]);
   }
   assert.deepEqual(await f.records(), []);
+});
+
+it("with no block, a grok: request reaches the program", async t => {
+  const f = await grokRelay(t, { noBlock: true });
+  const reply = await f.post();
+  assert.deepEqual([reply.status, textOf(reply)], [200, "Sample reply"]);
+  assert.equal(requestsOf(await f.records(), "session/prompt").length, 1);
+});
+
+it("gives a turn with no block the start arguments, environment and control files of a turn with a block", async t => {
+  const without = await startShape(await grokRelay(t, { noBlock: true }));
+  const withBlock = await startShape(await grokRelay(t));
+  assert.ok(without.starts.length > 1 && without.files.length > 1, "The turn gave no start or no file");
+  assert.deepEqual(without.starts, withBlock.starts);
+  assert.ok(JSON.stringify(without.files) === JSON.stringify(withBlock.files), "The control files differ");
 });
 
 it("refuses a name of another form after grok: with no start", async t => {
@@ -38,6 +55,38 @@ it("answers a signed-out program with the sign-in text, repeats it with no start
   const after = await f.post();
   assert.deepEqual([after.status, textOf(after)], [200, "Sample reply"]);
 });
+
+/**
+ * The starts of one turn and the files of its chat folder. The folder of the test, the port, the name of
+ * the chat folder and the secrets differ between two relays, so each gets a fixed name.
+ */
+const startShape = async (f: Awaited<ReturnType<typeof grokRelay>>) => {
+  assert.equal((await f.post()).status, 200);
+  const records = await f.records();
+  const session = requestsOf(records, "session/new").at(-1);
+  const chat = dirname((session?.["params"] as { cwd: string }).cwd);
+  const secrets: string[] = [];
+  const files: (readonly [string, number, string])[] = [];
+  for (const name of (await readdir(chat, { recursive: true })).sort()) {
+    const path = join(chat, name), stat = await lstat(path);
+    // The owner record holds the process number and the start time of its program.
+    const content = stat.isFile() && name !== "acp-owner" ? await readFile(path, "utf8") : "";
+    secrets.push(...[...content.matchAll(/^header = "[^:"]+: ([^"]+)"$/gmu)].map(match => match[1] ?? ""));
+    if (name.endsWith(grokGuardFiles("").reply)) secrets.push(content.trim());
+    files.push([relative(chat, path), stat.mode & 0o777, content]);
+  }
+  const fixed = (value: string): string => secrets.filter(secret => secret !== "")
+    .reduce((text, secret) => text.replaceAll(secret, "<secret>"), value)
+    .replaceAll(chat, "<chat>").replaceAll(f.dir, "<dir>").replaceAll(`127.0.0.1:${f.port}`, "127.0.0.1:<port>")
+    .replaceAll(`/${f.port}/`, "/<port>/");
+  return {
+    starts: records.filter(record => record.kind === "start")
+      .map(record => fixed(JSON.stringify([record["args"], record["env"], record["cwd"]])))
+      // Each command folder has a new name.
+      .map(text => text.replace(/commands\/[^/"]+/gu, "commands/<folder>")),
+    files: files.map(([name, mode, content]) => [name, mode, fixed(content)] as const),
+  };
+};
 
 /** The form of a token and of a path below a home folder. Neither is a real value. */
 const SECRET_TEXT = `${"xai"}-${"A1b2".repeat(8)} at /Users/someone/.grok/auth.json`;

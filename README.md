@@ -8,7 +8,7 @@
 
 You already pay for more than one AI subscription. Now they work together, in the one place you work. Give each job to the model that does it best. Get a second opinion from another lab before you merge. Set a backup, and when Claude hits its limit, you keep going on Codex or Kimi.
 
-Codex, Kimi and Grok (on your Cursor plan) are ready when you are. Devin and Antigravity work when you are signed in to their own CLIs. GLM needs your own key. All three are experimental.
+Codex, Kimi and Grok (on your Cursor plan) are ready when you are. Devin and Antigravity work when you are signed in to their own CLIs. GLM needs your own key. All three are experimental. Grok Build, with its `grok:` names, is on when the `grok` program is installed and needs your Grok sign-in. No live check of that route through Subswitch has run yet.
 
 You need Claude Code with a Claude subscription, and the Codex CLI. Run this in your project:
 
@@ -60,7 +60,7 @@ Start with `sol`. The short names follow the newest generation: upgrade Subswitc
 
 `subswitch models` shows the full GPT and Kimi lineup. There is more to add to the team:
 
-- [Grok and Composer](https://github.com/dean0x/subswitch/blob/main/docs/providers/grok.md), on your Cursor plan.
+- [Grok and Composer](https://github.com/dean0x/subswitch/blob/main/docs/providers/grok.md), on your Cursor plan. That page also has Grok Build, with your Grok sign-in.
 - [Devin](https://github.com/dean0x/subswitch/blob/main/docs/providers/devin.md), [Antigravity](https://github.com/dean0x/subswitch/blob/main/docs/providers/agy.md) and [GLM](https://github.com/dean0x/subswitch/blob/main/docs/providers/zai.md). Each page has the setup and the terms of the provider.
 - [Local Ollama models](https://github.com/dean0x/subswitch/blob/main/docs/providers/ollama.md), and any [Together AI](https://github.com/dean0x/subswitch/blob/main/docs/providers/together.md) model with your own paid key.
 
