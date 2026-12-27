@@ -217,3 +217,20 @@ it("reports only qualified Z.ai picker rows and opt-in state in schema 4", async
     ]);
   }
 });
+
+it("lists the three Grok models in the picker only when the route is on", () => {
+  for (const [providers, enabled] of [[{ grok: {} }, true], [{ grok: { enabled: false } }, false], [{}, false]] as const) {
+    const loaded = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {},
+      readFile: () => JSON.stringify({ providers }) });
+    assert.ok(loaded.ok);
+    const report = buildPickerCatalog(loaded.value.config);
+    assert.deepEqual(report.providers.find(row => row.id === "grok"),
+      { id: "grok", qualifier: "grok:", enabled, state: enabled ? "on" : "off", modelCount: enabled ? 3 : 0 });
+    assert.deepEqual(report.families.filter(row => row.provider === "grok"),
+      (enabled ? ["grok-4.7", "grok-4.6", "grok-4.5"] : []).map(id => ({
+        provider: "grok", family: id, bareName: null, routedName: `grok:${id}`, modelLine: `grok:${id}`, resolvedId: id,
+        efforts: [], defaultEffort: null, contextWindow: 256_000, aliases: [],
+        routable: true, retired: false, picker: true, billing: "unknown",
+      })));
+  }
+});

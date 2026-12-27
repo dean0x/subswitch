@@ -4,6 +4,7 @@ import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorB
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
+import { GROK_MODEL_QUALIFIER, GROK_MODELS, grokRouteReport } from "./grok-models.js";
 import { KIMI_DEFAULT_EFFORT, KIMI_EFFORTS } from "./kimi-models.js";
 import { agyRouteReport, MODEL_REGISTRY, buildModelRows, buildRoutingTable, reasoningEffortsForModel, resolveModel,
   selectFamilyWinners, type AliasEntry, type ModelEntry, type ProviderId, type RoutingTable } from "./models.js";
@@ -121,6 +122,7 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
   }
   const agyOn = directProviderState(config, "agy").requestable;
   const devinOn = directProviderState(config, "devin").requestable;
+  const grokOn = directProviderState(config, "grok").requestable;
   const ollama = directProviderState(config, "ollama").requestable ? snapshot : undefined;
   const providers = enumerateDestinations(config).filter(row => row.routing === "registry").map(({ id }) => {
     const state = directProviderState(config, id);
@@ -128,6 +130,7 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
     if (state.kind === "removed") return { ...row, state: state.kind };
     if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
     if (id === "devin") return { ...row, ...devinRouteReport(devinOn) };
+    if (id === "grok") return { ...row, ...grokRouteReport(grokOn) };
     if (id === "cursor") return { ...row, allowPaidModels: config.providers.cursor.allowPaidModels };
     if (id === "ollama") return { ...row, ...ollamaSnapshotState(formatOllamaAddress(config.providers.ollama.address), ollama ?? err("absent")) };
     return row;
@@ -140,6 +143,11 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
       return { provider: "devin", family: id, bareName: null, routedName, modelLine: routedName,
         resolvedId: table.devinAliases.get(id) ?? id, efforts: [], defaultEffort: null, contextWindow: null,
         aliases: [], routable: true, retired: false, picker: true, billing };
+    }) : []),
+    ...(grokOn ? GROK_MODELS.map(({ id, contextWindow, efforts }): PickerRow => {
+      const routedName = `${GROK_MODEL_QUALIFIER}${id}`;
+      return { provider: "grok", family: id, bareName: null, routedName, modelLine: routedName, resolvedId: id,
+        efforts, defaultEffort: null, contextWindow, aliases: [], routable: true, retired: false, picker: true, billing: "unknown" };
     }) : []),
   ];
   const catalog = {

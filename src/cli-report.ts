@@ -7,6 +7,7 @@ import {
 import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
 import { devinRouteReport } from "./devin-models.js";
+import { grokRouteReport } from "./grok-models.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { redactCredentials } from "./errors.js";
 
@@ -56,6 +57,7 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
   switch (id) {
     case "agy": count = agyRouteReport(state.requestable).modelCount; break;
     case "devin": count = devinRouteReport(state.requestable).modelCount; break;
+    case "grok": count = grokRouteReport(state.requestable).modelCount; break;
     case "cursor": count = state.requestable ? cursorBannerCount(config.providers.cursor.allowPaidModels) : 0; break;
     default: count = routableModelCount(MODEL_REGISTRY, id);
   }
@@ -136,6 +138,7 @@ export const modelProviderRows = (destinations: readonly RoutingDestination[]) =
     if (isRemovedProvider(id)) return { ...row, state: "removed" as const };
     if (id === "agy") return { ...row, ...agyRouteReport(destination.requestable) };
     if (id === "devin") return { ...row, ...devinRouteReport(destination.requestable) };
+    if (id === "grok") return { ...row, ...grokRouteReport(destination.requestable) };
     return row;
   });
 

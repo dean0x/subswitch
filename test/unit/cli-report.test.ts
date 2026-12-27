@@ -290,3 +290,17 @@ it("reports Z.ai as off or active", () => {
     assert.doesNotMatch(banner, /auto/);
   }
 });
+
+it("reports the grok route state and counts its models only when it is on", () => {
+  for (const [providers, modelCount] of [[{ grok: {} }, 3], [{ grok: { enabled: false } }, 0], [{}, 0]] as const) {
+    const loaded = loadConfig({ globalConfigPath: false, configPath: "fixture.json", env: {},
+      readFile: () => JSON.stringify({ providers }) });
+    assert.ok(loaded.ok);
+    const { config } = loaded.value;
+    assert.equal(formatServeProviderBanner(config, "grok"),
+      `  grok      ${modelCount} models  ${modelCount > 0 ? "→ Grok CLI" : "(not turned on)"}`);
+    assert.deepEqual(modelProviderRows(enumerateDestinations(config)).find(row => row.id === "grok"), {
+      id: "grok", displayName: "Grok", routing: "registry", state: modelCount > 0 ? "on" : "off", modelCount,
+    });
+  }
+});
