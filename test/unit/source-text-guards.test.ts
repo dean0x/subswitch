@@ -1317,3 +1317,29 @@ describe("source-text guards: assert messages", () => {
     }
   });
 });
+
+// The environment names that turn off Grok's use of the settings of another tool are fixed by Grok.
+const FIXED_GROK_ENV = /\bGROK_CURSOR_(?:SKILLS|RULES|AGENTS|MCPS|HOOKS)_ENABLED\b/g;
+const namesOlderProduct = (text: string): boolean => /cursor/i.test(text.replace(FIXED_GROK_ENV, ""));
+
+describe("source-text guards: the Grok Build route", () => {
+  it("TP-74: no source file or text of the route names the older product", () => {
+    const files = globSync("grok-*.ts", { cwd: SRC_DIR });
+    for (const name of ["grok-contract.ts", "grok-doctor.ts", "grok-errors.ts", "grok-leg.ts", "grok-profile.ts"]) {
+      assert.ok(files.includes(name), `The search must find ${name}`);
+    }
+    assert.deepEqual(files.filter(file => namesOlderProduct(readSrc(file))), [], "Remove the older name from these files");
+    for (const [page, heading] of [["docs/providers/grok.md", "## Grok Build"], ["SECURITY.md", "## Grok Build sign-in"]] as const) {
+      const text = readRepo(page).split(`\n${heading}\n`)[1]?.split("\n## ", 1)[0];
+      assert.ok(text, `${page} must hold ${heading}`);
+      assert.equal(namesOlderProduct(text), false, `${page}: ${heading} names the older product`);
+    }
+  });
+
+  it("TP-74 positive control: the name is found, apart from a fixed environment name", () => {
+    for (const text of ["// as for Cursor", 'const id = "cursor";', "GROK_CURSOR_OTHER_ENABLED", "createCursorLeg"]) {
+      assert.equal(namesOlderProduct(text), true, text);
+    }
+    assert.equal(namesOlderProduct('GROK_CURSOR_SKILLS_ENABLED: "0", GROK_CURSOR_HOOKS_ENABLED: "0",'), false);
+  });
+});
