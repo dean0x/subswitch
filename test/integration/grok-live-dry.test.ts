@@ -105,6 +105,8 @@ for (const { name, rehearsal, fault, starts, prompts } of [
     assert.equal(status, 1, lines[0]);
     const report = JSON.parse(lines[0] ?? "null");
     assert.equal(report.fault, fault, lines[0]);
+    // The limit of one prompt gives the same code, but only after 18 seconds.
+    assert.ok(report.elapsedMs < 15_000, "the injected limit did not stop the run");
     assert.deepEqual([report.counts.starts, report.counts.prompts], [starts, prompts]);
     assert.equal(report.rows.cleanup.cause, "pass", lines[0]);
     // The records of the fake program and the folders are evidence apart from the report.
