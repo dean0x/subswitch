@@ -8,6 +8,7 @@
 import { spawn } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -35,6 +36,8 @@ export type GrokFakeStep =
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
       readonly end?: "completed" | "failed" | "unfinished" }
   | { readonly do: "list"; readonly tools: readonly string[] }
+  /** Start a process in the group of the program. It survives SIGTERM, and writes its pid and then `term` to this port. */
+  | { readonly do: "descendant"; readonly port: number }
   /** A request to the client, such as a permission or file request. */
   | { readonly do: "request"; readonly method: string; readonly params?: Fields }
   /** End the prompt at once with this stop reason. */
@@ -75,6 +78,7 @@ export const GROK_FAKE_TOOLS = ["run_terminal_command", "read_file", "search_rep
 const LIFETIME_MS = 20_000;
 const HOOK_LIMIT_S = 10;
 const SESSION = "fake-grok-session";
+const DESCENDANT = "fake-descendant";
 
 export interface FakeGrok {
   readonly path: string;
@@ -128,7 +132,17 @@ const runHook = (hook: Hook, event: object): Promise<{ code: number | null; out:
   child.on("close", code => done({ code, out }));
 });
 
+/** It ends with its connection, or at the time limit. */
+const runDescendant = (port: number): void => {
+  setTimeout(() => process.exit(0), LIFETIME_MS);
+  const socket = createConnection(port, "127.0.0.1", () => { socket.write(`${process.pid}\n`); });
+  process.on("SIGTERM", () => { socket.write("term\n"); });
+  socket.on("error", () => process.exit(1));
+  socket.on("close", () => process.exit(0));
+};
+
 export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: readonly string[]): Promise<void> => {
+  if (args[0] === DESCENDANT) { runDescendant(Number(args[1])); return; }
   const record = (entry: GrokFakeRecord): void => { appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); };
   record({ kind: "start", args, env: process.env, cwd: process.cwd(), pid: process.pid });
   const lifetime = setTimeout(() => process.kill(process.pid, "SIGKILL"), LIFETIME_MS);
@@ -243,6 +257,10 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
         return undefined;
       }
       case "list": list(step.tools); return undefined;
+      case "descendant":
+        // The program file runs this module again, so the descendant also has the network guard.
+        spawn(process.execPath, [process.argv[1] ?? "", DESCENDANT, String(step.port)], { stdio: "ignore" }).unref();
+        return undefined;
       case "request": {
         const id = `fake-request-${++requests}`;
         const answered = new Promise<void>(resolve => answers.set(id, resolve));

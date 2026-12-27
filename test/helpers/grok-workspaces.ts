@@ -9,7 +9,7 @@ import { cleanUp } from "./clean-up.js";
 import { serveGuard } from "./grok-guard-server.js";
 
 /** The relay removes its folders itself. A test that fails can leave locked folders behind. */
-const unlock = async (path: string, depth: number): Promise<void> => {
+export const unlock = async (path: string, depth: number): Promise<void> => {
   if (depth > 8) return;
   await chmod(path, 0o700);
   for (const entry of await readdir(path, { withFileTypes: true })) {
