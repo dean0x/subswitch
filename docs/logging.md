@@ -9,7 +9,7 @@ logged. When stderr is a TTY and `NO_COLOR` is unset, level and event tokens
 are colorized and a timestamp prefix is added; the key=value structure is
 unchanged.
 
-If the relay stops an `agy` or Devin chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
+If the relay stops an `agy`, Devin or Grok chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
 If the relay ignores or refuses one message of Devin and the chat continues, the event `devin_report_skipped` gives the reason in `skipSource`.
 The relay writes at most 256 of these events for each Devin process.
 Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
@@ -82,10 +82,11 @@ how the request was dispatched. Valid values:
 | `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests can use auto mode. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
 | `devin:{endpoint}:{model}` | Devin route, for example `devin:messages:swe`. Direct requests can use auto mode. |
+| `grok:{endpoint}:{model}` | Grok Build route, for example `grok:messages:grok-4.7`. Direct requests require a `providers.grok` block. |
 | `ollama:unread_model` | The model is unread, but the Ollama guard finds an `ollama:` name. The relay returns a local 400. |
 | `ollama:unsupported_path` | A `/v1/messages` path that the Ollama route does not serve names an `ollama:` model. The relay returns a local 400. |
 | `ollama:redirect_off` | A `target` rule selects an `ollama:` model, but the route is off. The relay returns a local 400. |
-| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `ollama:`, or `devin:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
+| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `ollama:`, `devin:` or `grok:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |

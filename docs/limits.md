@@ -1,8 +1,11 @@
 # Limits
 
-Each provider page also has the limits of its route. See [Providers](providers.md) and [Cursor limits](providers/grok.md#cursor-limits).
+Each provider page also has the limits of its route. See [Providers](providers.md), [Grok Build limits](providers/grok.md#grok-build-config-keys-and-limits) and [Cursor limits](providers/grok.md#cursor-limits).
 
 ## Known limitations
+
+- The Grok Build route has no live check yet. It runs one Grok process for each chat, and it takes no images or documents.
+  See [Grok Build tool calls and chats](providers/grok.md#grok-build-tool-calls-and-chats).
 
 - [Token counts on the Codex leg](providers/codex.md#token-counting-on-the-codex-leg) are estimates, not exact counts.
 - `max_tokens` is not forwarded: the Codex backend rejects `max_output_tokens`

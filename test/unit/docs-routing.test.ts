@@ -10,6 +10,8 @@ import { FileConfigSchema, providerState } from "../../src/config.js";
 import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js";
+import { GROK_HOMEBREW_CASK, GROK_MIN_VERSION } from "../../src/grok-contract.js";
+import { GROK_MODEL_QUALIFIER, GROK_MODELS } from "../../src/grok-models.js";
 import { PROVIDER_IDS } from "../../src/models.js";
 
 const REPO = new URL("../../", import.meta.url);
@@ -25,6 +27,11 @@ const SECTION_PAGES: Readonly<Record<string, string>> = {
   "### Pictures on the Codex route": "docs/providers/codex.md",
   "### Token counting on the Codex leg": "docs/providers/codex.md",
   "## Kimi Code (Kimi CLI sign-in)": "docs/providers/kimi.md",
+  "## Grok Build": "docs/providers/grok.md",
+  "### Grok Build models": "docs/providers/grok.md",
+  "### Grok Build tool calls and chats": "docs/providers/grok.md",
+  "### Grok Build data and local files": "docs/providers/grok.md",
+  "### Grok Build config keys and limits": "docs/providers/grok.md",
   "## Cursor (CLI)": "docs/providers/grok.md",
   "### Cursor models": "docs/providers/grok.md",
   "### Cursor requests and recovery": "docs/providers/grok.md",
@@ -507,4 +514,68 @@ it("uses the newest catalog model of a family in each example rule", () => {
     assert.ok(model, `${name} is not in the Claude catalog`);
     assert.equal(id, resolve(model.family), `${name} is not the newest ${model.family} model`);
   }
+});
+
+const grokHeading = "## Grok Build";
+const grokSecurity = (heading: string): string =>
+  readPage("SECURITY.md").split(`\n${heading}\n`)[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
+
+it("leads the Grok page with Grok Build and states its setup, off switch and config rule", () => {
+  assert.equal(providerState("grok", { optedIn: false }).kind, "off");
+  const page = readPage("docs/providers/grok.md");
+  assert.equal(page.match(/^## .+$/m)?.[0], grokHeading);
+  const lead = page.split(`\n${grokHeading}\n`)[1]?.split("\n## ", 1)[0];
+  assert.ok(lead);
+  assert.doesNotMatch(lead, /cursor/i);
+  assertClaims(grokHeading, [
+    "The route is off until your config has a `providers.grok` block.",
+    `version ${GROK_MIN_VERSION.join(".")} or later in major version ${GROK_MIN_VERSION[0]}`,
+    `Homebrew cask \`${GROK_HOMEBREW_CASK}\``, "The formula `grok` is a different tool.",
+    "Start `grok` in your terminal and sign in there.", "`subswitch login grok`",
+    "`~/.local/bin` and `~/.grok/bin`", "`providers.grok.binaryPath`",
+    "A project config file cannot set `providers.grok`.",
+    "To turn the route off, set `providers.grok.enabled` to `false`.",
+    "At a reload, this setting stops the Grok processes at once.",
+    "a change of another `providers.grok` setting needs a relay restart",
+    "No live check of this route through the relay has run yet.",
+  ]);
+  assertClaims("### Grok Build models", [
+    ...GROK_MODELS.map(({ id }) => `\`${GROK_MODEL_QUALIFIER}${id}\``),
+    "`grok:grok` selects `grok:grok-4.7`.", "Do not use a `grok:` name as a redirect target or a fallback.",
+  ]);
+});
+
+it("TP-73 states the Grok Build data flow, stored chats, limits and config keys", () => {
+  assertClaims("### Grok Build tool calls and chats", [
+    "Subswitch refuses the tools of Grok itself.", "Only its tool lookup runs.", "The web, image and subagent tools of Grok do not run.",
+    "Each chat has its own Grok process.", "Plan for one tool call at a time",
+    "The tool lookup and Grok's own instructions use input tokens.", "starts a new Grok chat",
+    "`file` or `tool_input_file`", "images, documents, stop sequences and forced tool choices", "1 MiB",
+    "Subswitch did not test the connectors of a Grok account.",
+  ]);
+  assertClaims("### Grok Build data and local files", [
+    "full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to xAI",
+    "Your own Grok settings and hooks load.", "`~/.grok/sessions`", "Subswitch does not use `GROK_HOME`",
+    "looks signed out", "cannot see your Grok balance, or if Grok changes to paid use",
+    "`<stateDir>/grok-usage/<port>/grok-usage.jsonl`",
+  ]);
+  const schema = FileConfigSchema.shape.providers.unwrap().shape.grok;
+  const defaults = schema.parse(undefined);
+  const table = section("### Grok Build config keys and limits");
+  for (const key of Object.keys(schema.unwrap().shape)) {
+    const value = Reflect.get(defaults, key) as unknown;
+    const row = typeof value === "number" ? `| \`providers.grok.${key}\` | \`${value}\` |` : `| \`providers.grok.${key}\` |`;
+    assert.ok(table.includes(row), `missing ${row}`);
+  }
+});
+
+it("states one fact about agent files for all routes that start a program", () => {
+  const fact = "An agent file in a cloned repository can select a route that starts a program of yours";
+  const security = readPage("SECURITY.md").replace(/\s+/g, " ");
+  assert.equal(security.split(fact).length - 1, 1);
+  assert.ok(security.includes(`${fact}, such as Grok Build, \`agy\` or Devin. The program then runs with your sign-in.`));
+  const grok = grokSecurity("## Grok Build sign-in");
+  for (const claim of ["The route is off until your config has a `providers.grok` block.",
+    "Subswitch does not read or renew your Grok sign-in.", "A project config file cannot set `providers.grok`",
+    "Any local process that can reach the relay can use the route."]) assert.ok(grok.includes(claim), `SECURITY: missing ${claim}`);
 });

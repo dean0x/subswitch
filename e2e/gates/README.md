@@ -307,6 +307,12 @@ The block record does not name the tool. The relay can stop Devin before the hoo
 None of these results is a pass. A dry run cannot prove a result with the real CLI.
 See the [Devin live status](../../docs/providers/devin.md#devin-tool-controls-and-live-status).
 
+## Grok live check
+
+This tree holds no live check of the Grok Build route, and no live check of the route through the relay has run yet.
+A small check with Grok 2.0.25 tested the program itself: its hooks and its tool reports.
+It did not test the connectors of an account. See [Grok Build](../../docs/providers/grok.md#grok-build).
+
 ## Cursor live check
 
 ```sh

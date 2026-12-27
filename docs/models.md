@@ -3,6 +3,7 @@
 ## Model names
 
 Put a model name in the `model:` line of an agent file. See [Providers](providers.md) for the names of each provider.
+For Grok Build, use a `grok:` name, such as `grok:grok`. See [Grok Build models](providers/grok.md#grok-build-models).
 
 ### Routable set and aliases
 
@@ -168,6 +169,7 @@ subswitch models --json | jq .models[].id
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
   The `agy` provider reports route state, not sign-in or readiness.
   The Devin provider reports route state and family count. When on, the top-level `devin` object lists the compiled families.
+  The `grok` provider reports route state and model count. When on, the top-level `grok` object lists the three model IDs.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
   For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
@@ -240,6 +242,7 @@ It does not read sign-in data, start a provider, or make network calls. Schema 1
 - `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
   Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
   Cursor also reports `allowPaidModels`.
+  Grok shows its state and model count. When on, `families` has its three models with a context window of 256000 and `unknown` billing.
   Ollama reports an opaque `endpointId` and a `snapshotRevision`. The revision is `null` if Ollama is off or no valid snapshot exists.
 - `families` includes family winners and models without a family, including all six Together models.
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.

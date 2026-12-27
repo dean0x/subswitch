@@ -1,5 +1,132 @@
 # Grok and Composer
 
+Grok models have a route through Grok Build, the `grok` program of xAI. Its model names start with `grok:`.
+An older route serves the short names `grok` and `composer`. This page describes Grok Build first.
+
+## Grok Build
+
+**No live check of this route through the relay has run yet.**
+A small check with Grok 2.0.25 tested the program itself, with its hooks and its tool reports.
+Tests with a simulated program cover the route.
+
+Use this route from Claude Code. The route is off until your config has a `providers.grok` block.
+
+1. Install Grok Build, version 2.0.25 or later in major version 2.
+   Subswitch accepts the Homebrew cask `grok-build`. The formula `grok` is a different tool.
+2. Start `grok` in your terminal and sign in there.
+3. Add this block to your user config or the file that `SUBSWITCH_CONFIG` names.
+
+   ```json
+   { "providers": { "grok": {} } }
+   ```
+
+4. Run `subswitch doctor`. It checks the program and its version. It does not check your Grok sign-in.
+5. Set the model of a Claude Code subagent to `grok:grok`.
+
+Subswitch has no Grok sign-in command, and it does not read or renew your Grok sign-in.
+`subswitch login grok` prints one line that tells you where to sign in.
+If Subswitch cannot find Grok, the request gets HTTP 503. If you are not signed in, it gets HTTP 401.
+Each error says what to do. After a failed start, wait 30 s before you retry.
+
+With no `providers.grok.binaryPath`, Subswitch looks for `grok` on the `PATH` of the relay.
+Then it looks in `~/.local/bin` and `~/.grok/bin`, in this order.
+The macOS login service does not use the `PATH` of your shell. For a Homebrew install with the service,
+set `providers.grok.binaryPath` to the absolute path of the program and restart the relay.
+You or root must own the program and each folder above it. Other users must not have write access.
+On Linux, your private group can have write access.
+See [Program write access](../../SECURITY.md#program-write-access).
+Subswitch does not accept a `grok` that it finds on the `PATH` inside a git repository.
+The Homebrew folders and the two install folders above are exceptions.
+
+A project config file cannot set `providers.grok`. See [Grok Build sign-in](../../SECURITY.md#grok-build-sign-in).
+
+To turn the route off, set `providers.grok.enabled` to `false`. A request for a `grok:` name then gets HTTP 400,
+and Subswitch starts nothing. At a reload, this setting stops the Grok processes at once. A removed block does the same.
+The relay applies a new block at the next [config check](../configuration.md#reload-the-config).
+After Grok first starts, a change of another `providers.grok` setting needs a relay restart.
+
+After an update, stop the old relay and start it again before you use Grok.
+An old relay can refuse the new config or send a `grok:` request to Anthropic.
+
+### Grok Build models
+
+| Model name | Grok model |
+| --- | --- |
+| `grok:grok-4.7` | Grok 4.7 |
+| `grok:grok-4.6` | Grok 4.6 |
+| `grok:grok-4.5` | Grok 4.5 |
+
+`grok:grok` selects `grok:grok-4.7`.
+You can also request another ID that starts with `grok-` and a digit.
+The relay confirms each model with Grok before the first prompt. If Grok does not confirm it, the request gets HTTP 409.
+`subswitch models` lists the three names when the route is on. It does not know what your account offers.
+The route ignores `output_config.effort`.
+Bare `grok` selects the older route, and a bare version such as `grok-4.7` goes to Anthropic.
+Do not use a `grok:` name as a redirect target or a fallback.
+
+### Grok Build tool calls and chats
+
+Claude Code runs its own tools with its own permissions.
+Subswitch refuses the tools of Grok itself. Only its tool lookup runs.
+The web, image and subagent tools of Grok do not run.
+Before each start, Subswitch tests its tool guard. If the test fails, Grok does not start.
+The guard needs `/bin/sh`, `/usr/bin/curl` and `/usr/bin/grep`.
+If Grok does not load the guard, the relay does not send your message. Your organization can turn off Grok hooks.
+If a call of a tool of Grok itself does not fail, the relay stops the chat.
+Subswitch refuses a tool call with a `file` or `tool_input_file` key in its input.
+It also refuses a call with an input that Grok shortens for its hook.
+Subswitch did not test the connectors of a Grok account.
+
+Each chat has its own Grok process.
+Plan for one tool call at a time, so a task with many calls takes longer.
+The tool lookup and Grok's own instructions use input tokens.
+After Claude Code replaces the history with a summary, Subswitch starts a new Grok chat.
+
+The route refuses images, documents, stop sequences and forced tool choices with HTTP 400.
+A tool result must be smaller than 1 MiB.
+
+### Grok Build data and local files
+
+The full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to xAI through your Grok program.
+Tool results can contain the contents of your files. The terms and data policies of xAI apply.
+Any local process that can reach the relay can use the route when it is on.
+
+- Your own Grok settings and hooks load.
+- Grok keeps its chats in `~/.grok/sessions`. Subswitch does not remove them.
+- Subswitch does not use `GROK_HOME`. If you keep your sign-in there, Grok looks signed out.
+- Subswitch cannot see your Grok balance, or if Grok changes to paid use.
+
+The private folder of a chat is `<stateDir>/grok/<port>/<uuid>`. Subswitch removes it when the chat ends.
+After a forced stop of the relay, the next Grok start on the same port stops an old process and removes its folder.
+`<stateDir>` is `~/.cache/subswitch` by default, or `subswitch` under an absolute `XDG_CACHE_HOME`.
+It must not be in a git repository.
+
+Each recorded prompt adds a line to `<stateDir>/grok-usage/<port>/grok-usage.jsonl`.
+A line holds the model, token counts and the outcome. It holds no conversation text.
+
+### Grok Build config keys and limits
+
+| Key or fixed limit | Default | Maximum | Effect |
+| --- | --- | --- | --- |
+| `providers.grok.enabled` | unset | none | Only `false` turns a configured route off. |
+| `providers.grok.binaryPath` | `grok` on `PATH` or in an install folder | none | Set an absolute path to the program. Subswitch then checks only this path. |
+| `providers.grok.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
+| `providers.grok.requestTimeoutMs` | `3600000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
+| `providers.grok.streamIdleTimeoutMs` | `300000` | `900000` | End the turn after this much silence. |
+| `providers.grok.holdTimeoutMs` | `1800000` | `1800000` | End the conversation if a tool result does not arrive in time. A permission prompt counts. |
+| `providers.grok.conversationIdleMs` | `900000` | `3600000` | Expire an idle conversation. |
+| `providers.grok.maxLiveProcesses` | `8` | `16` | Close an idle process or refuse a new one at the limit. |
+| `providers.grok.maxActivePrompts` | `8` | `16` | Refuse a new prompt at the limit. |
+| `providers.grok.maxConversations` | `32` | `256` | Refuse a new conversation at the limit. |
+| `providers.grok.maxHeldCalls` | `16` | `64` | End the turn at excess simultaneous calls. |
+| `providers.grok.toolCallWindowMs` | `150` | `2000` | Collect related tool calls within this time. |
+| `providers.grok.maxPromptBytes` | `4194304` | `16777216` | Refuse a prompt over the byte limit. |
+| `providers.grok.maxRunOutputTokens` | `32000` | `128000` | Limit reply text by byte count. The request's `max_tokens` can lower the limit. |
+| Tool calls in one message | 256 | fixed | End the conversation at the limit. |
+| Tool input | 256 KiB | fixed | Refuse an input over the limit. |
+| Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
+| Start retry delay | 30 s | fixed | Return the start error again if a new start is due before the delay ends. |
+
 ## Cursor (CLI)
 
 > **Cursor uses auto mode without a config block.** Cursor requires a verified sign-in before it sends a prompt.

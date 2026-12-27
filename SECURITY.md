@@ -29,6 +29,7 @@ subswitch is a **loopback-only development proxy**. Its intended clients are the
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
 Global Kimi and Cursor can serve direct requests without provider blocks.
+Grok Build needs a `providers.grok` block. See [Grok Build sign-in](#grok-build-sign-in).
 Direct Z.ai requests require [explicit opt-in](#zai-coding-plan-key).
 The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
 
@@ -42,6 +43,8 @@ Defense-in-depth controls built into the proxy:
   Loopback is not authentication. The relay has no local token.
   Any local process that can reach the port can use the relay, including paid Together requests.
   See [Together AI API key](#together-ai-api-key).
+- **Routes that start your program.** An agent file in a cloned repository can select a route that starts a program of yours, such as Grok Build, `agy` or Devin.
+  The program then runs with your sign-in. Check the agent files of a repository that you do not control.
 - **macOS login service.** The service runs the relay from login. The relay has no local token in this mode.
   Install checks the config file and any file that `NODE_EXTRA_CA_CERTS` names.
   Both files must be regular files that you own, with one link and no group or other write bits.
@@ -92,7 +95,7 @@ process on the machine can send a Together request that spends your Together key
 
 ## Program write access
 
-Before Subswitch starts `agy`, the Devin CLI or the Cursor CLI, it checks the program and the folders above it.
+Before Subswitch starts Grok Build, `agy`, the Devin CLI or the Cursor CLI, it checks the program and the folders above it.
 For `agy`, it also checks Node and the Subswitch hook file.
 You or root must own them, and other users must not have write access.
 A folder above them with the sticky bit is an exception.
@@ -126,6 +129,7 @@ Subswitch accepts these folders in `/opt/homebrew` and `/usr/local`, only for th
 | Subswitch itself, for the `agy` route | `lib` |
 | Ollama, when Subswitch starts it | `bin` for the link, and `Cellar` for the program |
 | Devin CLI | `bin` for the link, and `Caskroom/devin-cli` for the programs |
+| Grok Build | `bin` for the link, and `Caskroom/grok-build` for the programs |
 
 Another admin user of the same Mac can replace these programs. They run with your account.
 If you do not trust each admin user of the Mac, do not use these programs from Homebrew.
@@ -329,6 +333,26 @@ from sending files that your account can read.
 The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
 under your home, outside the workspace config. SubSwitch cannot remove either.
 See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-access).
+
+## Grok Build sign-in
+
+The route is off until your config has a `providers.grok` block. Set `providers.grok.enabled` to `false` to turn it off.
+A project config file cannot set `providers.grok`, as for the other providers.
+Subswitch starts your own `grok` program, with the sign-in that the program already has.
+Subswitch does not read or renew your Grok sign-in.
+
+**Local access and data.** Any local process that can reach the relay can use the route.
+The request text, `CLAUDE.md` files, tool descriptions and tool results go to xAI through your program.
+
+**Tool controls.** Subswitch gives Grok a private hook for each chat. The hook refuses each tool call, apart from a call to the tools of Claude Code and the tool lookup of Grok.
+Subswitch tests the hook before each start. If the test fails, Grok does not start.
+The relay sends no prompt until Grok shows that it loaded the hook.
+Each call of a Claude Code tool still needs the permissions of Claude Code.
+The hook runs in the Grok program, so this control depends on that program.
+Your own Grok settings and hooks load. Subswitch did not test the connectors of a Grok account.
+
+**Local files.** Grok keeps its chats in `~/.grok/sessions`. Subswitch does not remove them.
+The private files of Subswitch and their place are in [Grok Build data and local files](docs/providers/grok.md#grok-build-data-and-local-files).
 
 ## Antigravity CLI sign-in
 

@@ -198,8 +198,9 @@ It uses the same short loopback probe as `doctor --json`. It never starts Ollama
 
 Use `subswitch doctor --json` for a local report. It uses the config file for this shell, not the config of the active relay.
 It starts no provider CLI, renews no token, writes no file, and does not check the relay port.
-For the `program` field, it looks for `agy` and `devin` at their `binaryPath`.
-With no `binaryPath`, it looks on the `PATH` of this shell, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
+For the `program` field, it looks for `agy`, `devin` and `grok` at their `binaryPath`.
+With no `binaryPath`, it looks on the `PATH` of this shell. Then it looks for `agy` and `devin` in
+`~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, and for `grok` in `~/.local/bin` and `~/.grok/bin`, in this order.
 It makes no network call except to check the local Ollama server when the route is on.
 The Ollama check reads version and tags over one loopback connection, with a one-second deadline that includes the owner check.
 On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local process and socket data.
@@ -217,7 +218,7 @@ With `enabled: false`, the row reports `not_checked`. It checks only the environ
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
-| `program` | Only on the `agy` and `devin` rows. See the values below. |
+| `program` | Only on the `agy`, `devin` and `grok` rows. See the values below. |
 
 | `program` | Meaning |
 |-----------|---------|
@@ -252,12 +253,17 @@ The text doctor uses `cursor-agent status` for a configured Cursor provider. The
 The two views use different evidence and can report different states.
 The Gemini, Cursor and `agy` JSON rows always have `expiresAt: null` and `renewable: false`.
 The `agy` row has `state: "not_checked"`. It does not check the sign-in.
+The Grok row also has `state: "not_checked"`, `expiresAt: null` and `renewable: false`.
+No `doctor` form reads your Grok sign-in.
 The Devin row reports `not_checked` when off. When on, it checks for a regular sign-in file without opening it.
 Its `expiresAt` is `null` and its `renewable` is `false`.
 For Devin with a `providers.devin` block, the text doctor checks the CLI version and calls `devin auth status`.
 With no block, it looks only at the installation.
 For `agy` with a `providers.agy` block, the text doctor checks the version and the local start requirements.
 With no block, it looks only at the installation.
+For Grok with a `providers.grok` block, the text doctor checks the installation, the version and the programs of the tool guard.
+A missing or old program, or a missing guard program, makes it fail. With no block, it starts no Grok program.
+When the route is on, it names each project agent file that uses a `grok:` model.
 Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
 
 In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
@@ -360,6 +366,8 @@ The service does not use your shell's `PATH`.
 For `agy` and Devin, it also looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
 If it cannot find one of them, set `providers.agy.binaryPath` or `providers.devin.binaryPath`
 to the absolute path of the program. Then restart the service.
+For Grok, it looks only in `~/.local/bin` and `~/.grok/bin`.
+If it cannot find Grok, set `providers.grok.binaryPath` to the absolute path of the program. Then restart the service.
 For Cursor, set `providers.cursor.binaryPath`
 to the absolute path of the CLI if the service cannot find it.
 
