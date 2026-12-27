@@ -434,10 +434,10 @@ it("permits a retry after a start-time read times out and cleans up before it re
 
 for (const closing of [false, true]) it(`retains the workspace after a start check timeout until ${closing ? "leg close" : "the group leaves"}`, async (t) => {
   let gone = false;
-  const checks = new Set<() => void>();
+  const checks = new Set<() => void>(), intervals: number[] = [];
   const fixture = await legFixture(t, {}, {
     firstStartReadError: "timeout", firstGroupGone: () => gone, limits: { maxLiveProcesses: 1 },
-    scheduleGroupCheck: (ms, check) => { assert.equal(ms, 1_000); checks.add(check); return () => { checks.delete(check); }; },
+    scheduleGroupCheck: (ms, check) => { intervals.push(ms); checks.add(check); return () => { checks.delete(check); }; },
   });
   const workspaces = join(fixture.dir, "agy", String(fixture.port));
   const request = agyRequest("start", false);
@@ -448,9 +448,14 @@ for (const closing of [false, true]) it(`retains the workspace after a start che
   assert.equal(fixture.exits, 1);
   assert.equal((await readdir(workspaces)).length, 1);
 
+  assert.deepEqual(intervals, [1_000]);
+
   if (closing) {
     assert.equal(checks.size, 1);
-    await fixture.close();
+    const closed = fixture.close();
+    assert.deepEqual(intervals, [1_000, 20]);
+    for (let i = 0; i < 20; i++) for (const check of [...checks]) check();
+    await closed;
     assert.equal(checks.size, 0);
     assert.equal((await readdir(workspaces)).length, 1);
     return;
