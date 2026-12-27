@@ -52,6 +52,8 @@ export interface GrokGuardRecord {
   readonly keys: GrokGuardKeys;
   /** Accept requests with the secret of this chat. Only the offered tools can pass. */
   readonly open: (tools: readonly string[]) => Result<void, Fault>;
+  /** The tools that can pass, in the order of the request. */
+  readonly offered: () => readonly string[];
   /** Accept the fault secrets too. The returned function removes these fault records. */
   readonly openFaults: () => Result<() => void, Fault>;
   /** Keep the start proof and the allowed calls from here on. Call it after the self-test, before Grok starts. */
@@ -75,8 +77,9 @@ const MAX_HELD_CALLS = 64;
 const MAX_DEPTH = 64;
 const SILENT_MS = 10_000;
 const REFUSED = "refused";
-const LOOKUP = "GetDynamicTools";
-const PROVEN_NAMES: ReadonlySet<string> = new Set<string>([...GROK_OWN_TOOL_NAMES, LOOKUP]);
+/** The tool with which Grok looks up the tools of a server. */
+export const GROK_LOOKUP_TOOL = "GetDynamicTools";
+const PROVEN_NAMES: ReadonlySet<string> = new Set<string>([...GROK_OWN_TOOL_NAMES, GROK_LOOKUP_TOOL]);
 
 /** Grok can replace a value `$file:<path>` with the text of the file. A value that is too deep to check counts as one. */
 const hasFileValue = (value: unknown, depth = 0): boolean => typeof value === "string" ? value.trimStart().startsWith("$file:")
@@ -94,7 +97,7 @@ const permit = (event: ObjectValue, bridgeName: string, tools: ReadonlySet<strin
   const name = event.toolName, input = object(event.toolInput);
   if (typeof name !== "string" || input === undefined || hasFileValue(input)) return undefined;
   if (event.toolInputTruncated !== undefined && event.toolInputTruncated !== false) return undefined;
-  if (name === LOOKUP) {
+  if (name === GROK_LOOKUP_TOOL) {
     return Object.keys(input).length === 0 || hasExactKeys(input, ["namespace", "toolName"])
       && typeof input.namespace === "string" && typeof input.toolName === "string" ? {} : undefined;
   }
@@ -214,6 +217,7 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
         ends.add(end);
         return ok(undefined);
       },
+      offered: () => [...tools],
       openFaults: () => {
         if (chat === undefined || lifecycle.signal.aborted || entries.size + FAULTS.length > MAX_RECORDS) return err("controls_unavailable");
         const test = new AbortController();

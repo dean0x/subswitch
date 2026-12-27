@@ -408,3 +408,13 @@ it("TP-27 logs allow or refuse and only a proven name", async (t) => {
   const logged = JSON.stringify(rows);
   for (const text of [secret, replyValue, "PRIVATE"]) assert.ok(!logged.includes(text), "The log must hold no private text");
 });
+
+it("the record names the offered tools in order, and no tool before it is open", async (t) => {
+  const { guard: served } = await serveGuard(t);
+  const record = served.record(BRIDGE, 4);
+
+  assert.deepEqual(record.offered(), []);
+  assert.ok(record.open(["Read", "Bash"]).ok);
+
+  assert.deepEqual(record.offered(), ["Read", "Bash"]);
+});
