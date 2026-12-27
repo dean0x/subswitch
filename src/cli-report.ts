@@ -18,7 +18,6 @@ const bannerHost = (credential: ProviderRuntimeConfig): string => {
       try { return new URL(credential.baseUrl).hostname; }
       catch { return credential.baseUrl; }
     }
-    case "cli-signin": return "Cursor CLI";
     case "acp-cli": return credential.displayName.endsWith(" CLI") ? credential.displayName : `${credential.displayName} CLI`;
     case "local": return "local";
   }

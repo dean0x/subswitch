@@ -789,7 +789,7 @@ export type OllamaProviderConfig = Readonly<z.infer<typeof OllamaProviderSchema>
   readonly optedIn: boolean;
 };
 
-export type CursorProviderConfig = Readonly<z.infer<typeof CursorProviderSchema>> & {
+type CursorProviderConfig = Readonly<z.infer<typeof CursorProviderSchema>> & {
   readonly optedIn: boolean;
 };
 
@@ -891,11 +891,6 @@ export type Credential =
       readonly defaultHost: string;
       readonly keySpec: ApiKeySpec;
     }
-  | {
-      readonly kind: "cli-signin";
-      readonly binaryPath?: string;
-      readonly loginCommand: string;
-    }
   | { readonly kind: "acp-cli"; readonly binaryPath?: string }
   | { readonly kind: "removed" }
   | { readonly kind: "local" };
@@ -918,7 +913,6 @@ export const withCredential = <R>(credential: Credential, table: CredentialKindT
     case "oauth-file": return table["oauth-file"](credential);
     case "api-key": return table["api-key"](credential);
     case "plan-key": return table["plan-key"](credential);
-    case "cli-signin": return table["cli-signin"](credential);
     case "acp-cli": return table["acp-cli"](credential);
     case "removed": return table.removed(credential);
     case "local": return table.local(credential);
@@ -1765,7 +1759,6 @@ const AUTH_FALLBACK_SOURCE: CredentialKindTable<"allowed" | "refused" | "ignored
   "api-key": () => "allowed",
   "plan-key": () => "refused",
   removed: () => "refused",
-  "cli-signin": () => "allowed",
   "acp-cli": () => "refused",
   local: () => "ignored",
 };

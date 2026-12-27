@@ -10,7 +10,6 @@ import {
   livePrivateGroup, privateGroupOf, readAccountFile, resolveTrustedExecutable, resolveTrustedFile,
 } from "../../src/binary-trust.js";
 import type { CliBinaryFs } from "../../src/cli-binary.js";
-import { resolveCursorBinary } from "../../src/cursor-runner.js";
 import { createDevinRunner } from "../../src/devin-runner.js";
 import { err, ok } from "../../src/result.js";
 import { resolveLiveAgy } from "../../src/server.js";
@@ -137,7 +136,6 @@ const install = async (home: string, name: string, mode: number, content = Buffe
 const NVM = ".nvm/versions/node/v22.0.0";
 const HOOK = `${NVM}/lib/node_modules/subswitch/dist/agy-deny-hook.js`;
 const DEVIN = ".local/share/devin/cli/_versions/1.0.0";
-const CURSOR = ".local/share/cursor-agent/versions/1.0.0";
 
 interface Layout {
   /** A real Linux user install. */
@@ -203,21 +201,6 @@ const layouts: Readonly<Record<string, Layout>> = {
     },
     files: [`${DEVIN}/bin/devin`, `${DEVIN}/libexec/devin-telemetry`],
     folders: [".local/bin", `${DEVIN}/libexec`],
-  },
-  "the Cursor program check": {
-    build: async home => {
-      const launcher = await install(home, `${CURSOR}/cursor-agent`, 0o775);
-      await install(home, `${CURSOR}/node`, 0o775);
-      await install(home, `${CURSOR}/index.js`, 0o664);
-      await link(home, ".local/bin/cursor-agent", launcher);
-    },
-    accepts: async (home, fs) => {
-      const result = resolveCursorBinary(undefined, join(home, ".local", "bin"), fs);
-      assert.deepEqual(result, result.ok ? ok(join(home, CURSOR, "cursor-agent")) : err("binary_missing"));
-      return result.ok;
-    },
-    files: [`${CURSOR}/cursor-agent`, `${CURSOR}/node`, `${CURSOR}/index.js`],
-    folders: [".local/share/cursor-agent", CURSOR],
   },
 };
 

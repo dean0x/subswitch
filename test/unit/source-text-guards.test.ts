@@ -1252,6 +1252,13 @@ describe("source-text guards: assert messages", () => {
   });
 });
 
+describe("source-text guards: removed program routes", () => {
+  // The package holds only the build output of src, so a file that src does not have can not ship.
+  it("keeps no source file of a removed program route", () => {
+    assert.deepEqual(globSync("cursor-*.ts", { cwd: SRC_DIR }), []);
+  });
+});
+
 // The environment names that turn off Grok's use of the settings of another tool are fixed by Grok.
 const FIXED_GROK_ENV = /\bGROK_CURSOR_(?:SKILLS|RULES|AGENTS|MCPS|HOOKS)_ENABLED\b/g;
 // The map from a saved name holds the prefix of the released IDs.

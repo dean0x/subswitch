@@ -546,7 +546,8 @@ describe("Astra registry", () => {
 
 describe("Gemini registry", () => {
   it("adds gemini after codex, together and kimi", () => {
-    assert.deepEqual(PROVIDER_IDS.slice(0, 4), ["codex", "together", "kimi", "gemini"]);
+    assert.deepEqual(PROVIDER_IDS,
+      ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama", "devin", "grok"]);
   });
 
   it("does not let another provider claim a Gemini-qualified alias", () => {

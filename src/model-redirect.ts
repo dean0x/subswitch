@@ -74,20 +74,18 @@ const METERED: CredentialKindTable<boolean> = {
   "plan-key": () => true,
   removed: () => false,
   // REDIRECTABLE refuses a CLI sign-in target before this table; that sign-in is a subscription sign-in.
-  "cli-signin": () => false,
   "acp-cli": () => false,
   local: () => false,
 };
 
 export const isMeteredCredential = (credential: ProviderRuntimeConfig): boolean => withCredential(credential, METERED);
 
-// A CLI sign-in route keeps its own model and paid-model checks. No redirect plan or live check covers it.
+// A CLI sign-in route keeps its own model checks. No redirect plan or live check covers it.
 const REDIRECTABLE: CredentialKindTable<boolean> = {
   "oauth-file": () => true,
   "api-key": () => true,
   "plan-key": () => false,
   removed: () => false,
-  "cli-signin": () => false,
   "acp-cli": () => false,
   local: () => true,
 };
@@ -97,7 +95,6 @@ const FALLBACK_CAPABLE: CredentialKindTable<boolean> = {
   "api-key": () => true,
   "plan-key": () => false,
   removed: () => false,
-  "cli-signin": () => false,
   "acp-cli": () => false,
   local: () => true,
 };

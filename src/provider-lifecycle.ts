@@ -44,7 +44,7 @@ export interface ProviderGeneration {
   acquire(): () => void;
 }
 
-export async function waitForProviderCloses(closes: readonly Promise<void>[]): Promise<void> {
+async function waitForProviderCloses(closes: readonly Promise<void>[]): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, PROVIDER_SHUTDOWN_MS); });
   try { await Promise.race([Promise.allSettled(closes), bound]); }

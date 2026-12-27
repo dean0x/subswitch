@@ -23,7 +23,6 @@ const credentialKindsRequireHandlers = (credential: Credential): string => {
     "oauth-file": (source: Extract<typeof credential, { kind: "oauth-file" }>) => source.authFile,
     "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.keySpec.envName,
     "plan-key": (source: Extract<typeof credential, { kind: "plan-key" }>) => source.keySpec.envName,
-    "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
     "acp-cli": (source: Extract<typeof credential, { kind: "acp-cli" }>) => {
       // @ts-expect-error the ACP CLI owns its sign-in; Subswitch has no auth file for it.
       void source.authFile;

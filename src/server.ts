@@ -86,7 +86,7 @@ import {
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import type { HandOff, ProviderHandler } from "./provider-handler.js";
-import { createProviderLifecycle, waitForProviderCloses } from "./provider-lifecycle.js";
+import { createProviderLifecycle } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
@@ -730,7 +730,6 @@ type CredentialUrl = Pick<Parameters<typeof vetCredentialUrl>[0],
 };
 
 const CREDENTIAL_URLS: CredentialKindTable<readonly CredentialUrl[]> = {
-  "cli-signin": () => [],
   "acp-cli": () => [],
   "oauth-file": ({ baseUrl, defaultHost, oauthTokenUrl, defaultOauthHost, allowInsecureBaseUrl, hostOptIn, requireHttps }) => [
     { url: baseUrl, expectedHost: defaultHost, key: "baseUrl", allowOverride: allowInsecureBaseUrl, hostOptIn, refreshToken: false,
@@ -842,7 +841,6 @@ const signInInput = (destinations: HotDeps["destinations"], id: ProviderId): str
     removed: () => false,
     "api-key": () => true,
     "plan-key": () => true,
-    "cli-signin": () => false,
     "acp-cli": () => false,
     local: () => true,
   });
@@ -1175,10 +1173,6 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   });
 };
 
-/** Start every provider close before the HTTP listener drains. */
-export const closeProviders = (providers: ServerDeps["providers"]): Promise<void> =>
-  waitForProviderCloses(Object.values(providers).map(async (provider) => provider.close?.()));
-
 /**
  * Listen on `port`/`host` and return a Result rather than throwing.
  * Attaches the error listener before calling listen() so EADDRINUSE is captured cleanly.
@@ -1259,7 +1253,6 @@ const buildHealthBody = (
       const status = withCredential<{ configured: boolean; keySource?: "env" | null }>(credential, {
         "oauth-file": ({ authFile }) => ({ configured: existsSync(authFile) }),
         removed: () => ({ configured: false }),
-        "cli-signin": () => ({ configured: true }),
         "acp-cli": () => ({ configured: false }),
         local: () => ({ configured: false }),
         "api-key": apiKeyStatus,

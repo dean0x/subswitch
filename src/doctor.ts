@@ -860,7 +860,7 @@ export const runDoctor = async (
 
   // A pin to an API key provider fails the check if its key is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "plan-key": () => true, "cli-signin": () => false, "acp-cli": () => false,
+    "oauth-file": () => false, "api-key": () => true, "plan-key": () => true, "acp-cli": () => false,
     removed: () => false, local: () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));

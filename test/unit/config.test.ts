@@ -191,7 +191,6 @@ it("dispatches a removed credential to its own arm", () => {
     "oauth-file": () => "file",
     "api-key": () => "key",
     "plan-key": () => "plan",
-    "cli-signin": () => "cli",
     "acp-cli": () => "acp",
     removed: () => "removed",
     local: () => "local",
@@ -386,30 +385,72 @@ it("refuses both Ollama endpoints when off or without an active runtime", async 
   }
 });
 
-describe("Cursor paid model default", () => {
-  const loadCursor = (cursor: unknown) => loadConfig({
+describe("the old block of the removed provider", () => {
+  const loadOld = (cursor: unknown) => loadConfig({
     configPath: "/fixture/selected/subswitch.json",
     env: {},
     readFile: () => JSON.stringify({ providers: { cursor } }),
   });
+  const defaults = {
+    allowPaidModels: false, requestTimeoutMs: 600_000, streamIdleTimeoutMs: 300_000, maxRunOutputTokens: 32_000,
+    maxConversationTokens: 2_000_000, toolCallWindowMs: 150, maxConversations: 32, conversationIdleMs: 14_400_000,
+    maxConcurrentRuns: 4,
+  };
 
-  it("accepts an empty Cursor block and defaults paid models to false", () => {
-    const result = loadCursor({});
+  it("keeps the defaults of an empty block, which does not opt in", () => {
+    const result = loadOld({});
     assert.ok(result.ok, result.ok ? "" : result.error.message);
-    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
+    assert.deepEqual(result.value.config.providers.cursor, { ...defaults, aliases: {}, optedIn: false });
+    assert.equal(result.value.configuredProviders.has("cursor"), false);
   });
 
-  it("keeps an explicit true", () => {
-    const result = loadCursor({ allowPaidModels: true });
+  it("loads each key that a released version accepted", () => {
+    const block = { ...defaults, allowPaidModels: true, binaryPath: "/fixture/bin/agent",
+      aliases: { quick: "grok", pinned: "grok-4.6", exact: "grok-4.7-medium" } };
+    const result = loadOld(block);
     assert.ok(result.ok, result.ok ? "" : result.error.message);
-    assert.equal(result.value.config.providers.cursor.allowPaidModels, true);
+    const { optedIn: _optedIn, ...loaded } = result.value.config.providers.cursor;
+    assert.deepEqual(loaded, block);
   });
 
-  it("keeps an explicit false", () => {
-    const result = loadCursor({ allowPaidModels: false });
-    assert.ok(result.ok, result.ok ? "" : result.error.message);
-    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
-  });
+  for (const [label, aliases, message] of [
+    ["a reserved key", { opus: "composer" }, /alias keys matching/],
+    ["a reserved target", { quick: "claude-opus-5-5" }, /alias targets matching/],
+    ["a malformed key", { "cursor:quick": "composer" }, /use valid Cursor model IDs/],
+    ["a malformed target", { quick: "composer/2.5" }, /use valid Cursor model IDs/],
+  ] as const) {
+    it(`refuses aliases with ${label}`, () => {
+      const result = loadOld({ aliases });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^invalid config: providers\.cursor\.aliases:/);
+      assert.match(result.error.message, message);
+    });
+  }
+
+  for (const key of ["unknown", "optedIn", "modelListTtlMs", "maxStdoutLineBytes", "configDir", "cwd"]) {
+    it(`refuses the ${key} key`, () => {
+      const result = loadOld({ [key]: true });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^invalid config: providers\.cursor:/);
+      assert.ok(result.error.message.includes(`"${key}"`));
+    });
+  }
+
+  for (const [key, value] of [
+    ["binaryPath", "bin/agent"],
+    ["binaryPath", "/fixture/bin/agent\0"],
+    ["toolCallWindowMs", 2001],
+    ["requestTimeoutMs", 2_147_483_648],
+    ["streamIdleTimeoutMs", 2_147_483_648],
+    ["conversationIdleMs", 2_147_483_648],
+    ...Object.keys(defaults).filter((key) => key !== "allowPaidModels").map((key) => [key, 0] as const),
+  ] as const) {
+    it(`refuses ${key} when its value is ${JSON.stringify(value)}`, () => {
+      const result = loadOld({ [key]: value });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, new RegExp(`^invalid config: providers\\.cursor\\.${key}:`));
+    });
+  }
 });
 
 describe("hints schema", () => {

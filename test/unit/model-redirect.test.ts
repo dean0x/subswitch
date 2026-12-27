@@ -475,8 +475,6 @@ describe("primary redirect rules", () => {
       "oauth-file": { target: "codex:sol" },
       "api-key": { target: "together:org/model" },
       "plan-key": { target: "zai:glm", refusal: "target does not support fallback" },
-      "cli-signin": { target: "codex:sol", refusal: "target does not support fallback",
-        credential: { kind: "cli-signin", displayName: "Fixture CLI", active: true, loginCommand: "fixture login" } },
       "acp-cli": { target: "codex:sol", refusal: "target does not support fallback",
         credential: { kind: "acp-cli", displayName: "Fixture CLI", active: true } },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },
