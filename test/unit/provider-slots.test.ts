@@ -84,3 +84,33 @@ it("does not make either slot on a deferred replacement or after shutdown starts
   assert.equal(made, 0);
   await stopped;
 });
+
+it("closes the Grok slot when its route turns off, makes a new one for the next turn on, and shutdown waits for the close", async () => {
+  const events: string[] = [];
+  let finish = (): void => {};
+  let made = 0;
+  const factory = () => ({ close: async () => {} });
+  const lifecycle = createProviderLifecycle(factory, factory, undefined, factory, () => {
+    const number = ++made;
+    return { close: () => new Promise<void>(resolve => {
+      events.push(`close ${number}`);
+      if (number === 1) finish = resolve;
+      else resolve();
+    }) };
+  });
+  const inputs = { together: input() };
+  const replace = (grok: boolean) => lifecycle.replace(inputs, false, false, undefined, false, grok);
+  assert.ok(replace(true).ok);
+  assert.ok(replace(false).ok);
+  assert.deepEqual([events, lifecycle.grok], [["close 1"], undefined]);
+  assert.ok(replace(true).ok);
+  assert.equal(made, 2);
+
+  let drained = false;
+  const stopped = lifecycle.shutdown().then(() => { drained = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(drained, false);
+  finish();
+  await stopped;
+  assert.deepEqual(events, ["close 1", "close 2"]);
+});

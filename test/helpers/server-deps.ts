@@ -80,6 +80,10 @@ export const refusingProviderDeps = (refused: string[]) => ({
     refused.push("devin.prepare");
     throw new Error("Unexpected Devin start: inject the Devin deps");
   } },
+  grok: { prepare: async () => {
+    refused.push("grok.prepare");
+    throw new Error("Unexpected Grok start: inject the Grok deps");
+  } },
   ollama: refusingOllamaDeps(refused),
 } satisfies ProviderDepsById);
 

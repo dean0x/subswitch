@@ -66,7 +66,7 @@ const PROVIDERS = {
   zai: { model: "zai:glm-5.4", kind: "server", block: url => ({ baseUrl: url }) },
   agy: { model: "agy:gemini-4-neon-high", kind: "program", block: () => ({}) },
   devin: { model: "devin:swe", kind: "program", block: () => ({ enabled: true }) },
-  grok: { model: "grok:grok", kind: "refused", block: () => ({}) },
+  grok: { model: "grok:grok", kind: "program", block: () => ({}) },
 } satisfies Record<Exclude<ProviderId, "ollama">, ProviderFake>;
 const PROVIDER_FAKES: readonly (readonly [string, ProviderFake])[] = Object.entries(PROVIDERS);
 
@@ -277,7 +277,7 @@ async function start(t: TestContext, way: Way, state: State) {
         exec: async () => assert.fail("Unexpected Keychain call") },
       kimi: kimiDeps, zai: { transport: "fake", fetch, keyEnv: { [ZAI_KEY_SPEC.envName]: zaiKeys.primary } },
       cursor: { prepare: startProgram("cursor") }, agy: { prepare: startProgram("agy") },
-      devin: { prepare: startProgram("devin") }, ollama: createRuntime,
+      devin: { prepare: startProgram("devin") }, grok: { prepare: startProgram("grok") }, ollama: createRuntime,
     },
   });
   t.after(relay.close);

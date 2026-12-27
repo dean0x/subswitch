@@ -7,8 +7,8 @@ import { GROK_GUARD_PATH, GROK_HOOK_LIMIT_S } from "./grok-contract.js";
 import { GROK_GUARD_HEADER, grokGuardFiles, hookCommand, type GrokGuard, type GrokGuardRecord } from "./grok-guard.js";
 import { err, ok, type Result } from "./result.js";
 
-const HOOK_PROOF_MS = 5_000;
-const HOOK_POLL_MS = 25;
+export const HOOK_PROOF_MS = 5_000;
+export const HOOK_POLL_MS = 25;
 /** The time limit of curl stays below the hook limit, so the command itself always gives the decision. */
 const REPLY_LIMIT_S = 5;
 const SILENT_REPLY_LIMIT_S = 0.3;

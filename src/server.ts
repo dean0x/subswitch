@@ -108,7 +108,12 @@ import { createDevinRunner, type DevinCommandDeps, type DevinRunnerIo } from "./
 import { checkDevinState } from "./devin-workspace.js";
 import { devinRouteReport } from "./devin-models.js";
 import { localBadRequestHandler, notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
+import { GROK_GUARD_PATH } from "./grok-contract.js";
 import { GROK_ERRORS } from "./grok-errors.js";
+import { createGrokGuard, type GrokGuard } from "./grok-guard.js";
+import { createGrokBridge, createGrokLeg, GROK_MCP_PATH, replyGrokFailure,
+  type GrokLegError, type GrokLegRuntime } from "./grok-leg.js";
+import { createGrokRunner, type GrokRunnerIo } from "./grok-runner.js";
 import { grokRouteReport } from "./grok-models.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
 import type { CodexRepairResult } from "./codex-config-repair.js";
@@ -122,6 +127,9 @@ import { object as routingObject } from "./plain-object.js";
 interface ServerStaticDeps {
   readonly agyMcp?: AgyMcp;
   readonly devinMcp?: ReturnType<typeof createDevinBridge>;
+  readonly grokMcp?: ReturnType<typeof createGrokBridge>;
+  /** The hook commands of the Grok program ask here before each tool call. */
+  readonly grokGuard?: GrokGuard;
   readonly sharedRouting?: SharedRouting;
   readonly logger: Logger;
   readonly keyEnvs: KeyProviderTable<Readonly<NodeJS.ProcessEnv>>;
@@ -222,11 +230,12 @@ export interface ProviderDepsById {
     readonly probe?: AgyLegProbe;
   };
   readonly devin: DevinProviderDeps;
+  readonly grok: GrokProviderDeps;
   readonly ollama: (address: string) => ReturnType<typeof createOllamaRuntime>;
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
-export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "grok">]?: ProviderDepsById[K] };
+export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini">]?: ProviderDepsById[K] };
 
 const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";
 
@@ -747,6 +756,33 @@ const prepareLiveDevin = async (provider: Config["providers"]["devin"], sweep: (
   });
 };
 
+type GrokPrepared = Omit<GrokLegRuntime, "port">;
+type GrokServerIo = Pick<GrokRunnerIo, "env" | "home" | "spawn">;
+export const liveGrokRunner = (binaryPath: string | undefined, io: Omit<GrokServerIo, "spawn"> & { readonly spawn?: CliSpawn },
+  groups?: ReturnType<typeof createCliGroupOwner>) => createGrokRunner(binaryPath, {
+  ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
+  signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
+});
+
+type GrokProviderDeps = Partial<AcpPrepareTest<GrokPrepared, GrokLegError>> & {
+  readonly io?: GrokServerIo;
+  readonly now?: () => number;
+};
+
+const prepareLiveGrok = async (provider: Config["providers"]["grok"], sweep: () => boolean,
+  groups: ReturnType<typeof createCliGroupOwner>, io?: GrokServerIo): Promise<Result<GrokPrepared, GrokLegError>> => {
+  const { env, home, spawn } = io ?? { env: process.env, home: homedir(), spawn: spawnCli };
+  // The private state folder must not be in a project. The Devin route has the same check.
+  const checked = checkDevinState(subswitchStatePath(env, home));
+  if (!checked.ok) return err(checked.error.code);
+  const state = await subswitchStateDir(env, home);
+  if (!state.ok) return err("controls_unavailable");
+  return ok({ stateDir: state.value, processIdentity: acpProcessIdentity,
+    workspaceOptions: { sweep, sweepBudgetMs: Math.floor(provider.startTimeoutMs / 3), processes: acpSweepProcesses },
+    runner: liveGrokRunner(provider.binaryPath, { env, home, spawn }, groups),
+  });
+};
+
 interface AcpProviderOptions<Settings, Restart, Prepared, Fault, TestDeps> {
   readonly createLeg: (settings: Settings, pingIntervalMs: number, hooks: {
     readonly onStart: () => void;
@@ -817,6 +853,18 @@ const bindDevinProvider = (ownedPort: () => number | undefined, sweep: () => boo
     prepareLive: (_port, settings, sweep, groups) => prepareLiveDevin(settings, sweep, groups, deps?.io),
     restartSettings: devinRestartSettings,
     replyShuttingDown: res => replyDevinFailure(res, "relay_shutting_down"),
+    ...(deps === undefined ? {} : { testDeps: deps }),
+  });
+
+const bindGrokProvider = (ownedPort: () => number | undefined, sweep: () => boolean, logger: Logger,
+  bridge: ReturnType<typeof createGrokBridge>, guard: GrokGuard, deps?: GrokProviderDeps) =>
+  createAcpProvider<Config["providers"]["grok"], ReturnType<typeof grokRestartSettings>, GrokPrepared, GrokLegError,
+    GrokProviderDeps>(ownedPort, sweep, {
+    createLeg: (limits, pingIntervalMs, hooks, testDeps) => createGrokLeg({ limits, pingIntervalMs, logger, bridge, guard, ...hooks,
+      ...(testDeps?.now === undefined ? {} : { now: testDeps.now }) }),
+    prepareLive: (_port, settings, sweep, groups) => prepareLiveGrok(settings, sweep, groups, deps?.io),
+    restartSettings: grokRestartSettings,
+    replyShuttingDown: res => replyGrokFailure(res, "relay_shutting_down"),
     ...(deps === undefined ? {} : { testDeps: deps }),
   });
 
@@ -956,7 +1004,8 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof bindAgyProvider>, ReturnType<typeof bindDevinProvider>>>;
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof bindAgyProvider>, ReturnType<typeof bindDevinProvider>,
+    ReturnType<typeof bindGrokProvider>>>;
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
   readonly kimiDeps: KimiStoreDeps;
@@ -1016,7 +1065,8 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     ...(directRequestable(config, "zai") ? { zai: { config: zai, deps: zaiAuth,
       create: () => createZaiProvider(zai, logger, zaiAuth, routingOptions.providerDeps?.zai?.fetch) } } : {}),
   }, directRequestable(config, "cursor"), directRequestable(config, "agy"),
-  { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs }, directRequestable(config, "devin"));
+  { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs }, directRequestable(config, "devin"),
+  directRequestable(config, "grok"));
   if (!generation.ok) return generation;
 
   const destinations = enumerateDestinations(config, routingOptions.providerConfigFor);
@@ -1102,7 +1152,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     agy: acpHandler("agy", lifecycle.agy),
     ollama: ollamaHandler,
     devin: acpHandler("devin", lifecycle.devin),
-    grok: acpOff.grok,
+    grok: acpHandler("grok", lifecycle.grok),
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -1166,13 +1216,16 @@ function agyRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings 
 function devinRestartSettings({ optedIn: _optedIn, enabled: _enabled, aliases: _aliases, termsNotice: _terms,
   ...settings }: Config["providers"]["devin"]) { return settings; }
 
+function grokRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings }: Config["providers"]["grok"]) { return settings; }
+
 type StartedSettings = { readonly cursor: CursorRestartSettings | undefined; readonly agy: AgyRestartSettings | undefined;
-  readonly devin: ReturnType<typeof devinRestartSettings> | undefined };
+  readonly devin: ReturnType<typeof devinRestartSettings> | undefined;
+  readonly grok: ReturnType<typeof grokRestartSettings> | undefined };
 
 function effectiveConfig(start: Config, candidate: Config, started: StartedSettings): Config {
   const { codex, ollamaAddress, pingIntervalMs, ...kept } = restartSettings(start);
   const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
-  const devin = candidate.providers.devin;
+  const { devin, grok } = candidate.providers;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
   return {
     ...hot,
@@ -1193,6 +1246,9 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
         ? { ...started.devin, optedIn: devin.optedIn, aliases: devin.aliases,
           ...(devin.enabled === undefined ? {} : { enabled: devin.enabled }) }
         : devin,
+      grok: directRequestable(candidate, "grok") && started.grok !== undefined
+        ? { ...started.grok, optedIn: grok.optedIn, ...(grok.enabled === undefined ? {} : { enabled: grok.enabled }) }
+        : grok,
       ollama: { ...candidate.providers.ollama, address: ollamaAddress },
     },
   };
@@ -1206,7 +1262,9 @@ function restartRequired(start: Config, candidate: Config, previousFile: Config,
     (providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined &&
       !isDeepStrictEqual(agyRestartSettings(candidate.providers.agy), started.agy)) ||
     (directRequestable(candidate, "devin") && started.devin !== undefined &&
-      !isDeepStrictEqual(devinRestartSettings(candidate.providers.devin), started.devin));
+      !isDeepStrictEqual(devinRestartSettings(candidate.providers.devin), started.devin)) ||
+    (directRequestable(candidate, "grok") && started.grok !== undefined &&
+      !isDeepStrictEqual(grokRestartSettings(candidate.providers.grok), started.grok));
 }
 
 /** Vet config before the server wires its production dependencies. */
@@ -1244,11 +1302,14 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!ollamaRuntime.ok) return err("Invalid Ollama address");
   const agyMcp = createAgyMcp();
   const devinMcp = createDevinBridge();
+  const grokMcp = createGrokBridge();
+  const grokGuard = createGrokGuard({ logger });
   const lifecycle = createProviderLifecycle(
     (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
     (ownedPort, sweep) => bindAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
     ollamaRuntime.value,
     (ownedPort, sweep) => bindDevinProvider(ownedPort, sweep, logger, devinMcp, routingOptions.providerDeps?.devin),
+    (ownedPort, sweep) => bindGrokProvider(ownedPort, sweep, logger, grokMcp, grokGuard, routingOptions.providerDeps?.grok),
   );
   const pins = new PinMap(quota.clock);
   // Keep the static plan key for the process lifetime, not the lifetime of a route snapshot.
@@ -1266,7 +1327,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const reloadBuilder = (startFile: Config): ServerDeps["buildReloadSnapshot"] => ({ config: raw }, previousFile, current) => {
     if (stopping) return err("deferred");
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
-    const started = { cursor: lifecycle.cursor?.restartOnly, agy: lifecycle.agy?.restartOnly, devin: lifecycle.devin?.restartOnly };
+    const started = { cursor: lifecycle.cursor?.restartOnly, agy: lifecycle.agy?.restartOnly, devin: lifecycle.devin?.restartOnly,
+      grok: lifecycle.grok?.restartOnly };
     const effective = effectiveConfig(config, raw, started);
     // The overlay must neither hide a file conflict nor introduce a live one.
     if (explicitAliasConflicts(raw).length > 0 || routingNameCollisions(effective).length > 0 ||
@@ -1296,6 +1358,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     logger,
     agyMcp,
     devinMcp,
+    grokMcp,
+    grokGuard,
     sharedRouting,
     forwardAnthropic,
     recordBoundPort: lifecycle.recordBoundPort,
@@ -1306,6 +1370,8 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
       const drain = lifecycle.shutdown();
       agyMcp.close();
       devinMcp.close();
+      grokMcp.close();
+      grokGuard.close();
       return drain;
     },
     keyEnvs: mapKeyProviders(id => keyReaders[id].env),
@@ -1561,12 +1627,16 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
   const { logger } = deps;
   const agyMcp = deps.agyMcp ?? createAgyMcp();
   const devinMcp = deps.devinMcp ?? createDevinBridge();
+  const grokMcp = deps.grokMcp ?? createGrokBridge();
+  const grokGuard = deps.grokGuard ?? createGrokGuard({ logger });
   let inFlight = 0;
 
   const server = new SubswitchServer(() => {
     void deps.shutdownProviders();
     agyMcp.close();
     devinMcp.close();
+    grokMcp.close();
+    grokGuard.close();
     deps.sharedRouting?.close();
     deps.forwardAnthropic.close?.();
   }, (req, res) => {
@@ -1576,7 +1646,9 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
     const pathname = path.split("?")[0] ?? path;
     const isRemovedCodex = isRemovedCodexPath(path);
     const bridge = pathname === AGY_MCP_PATH ? { handler: agyMcp, route: "agy_mcp" }
-      : pathname === DEVIN_MCP_PATH ? { handler: devinMcp, route: "devin_mcp" } : undefined;
+      : pathname === DEVIN_MCP_PATH ? { handler: devinMcp, route: "devin_mcp" }
+      : pathname === GROK_MCP_PATH ? { handler: grokMcp, route: "grok_mcp" }
+      : pathname === GROK_GUARD_PATH ? { handler: grokGuard, route: "grok_guard" } : undefined;
     let logPath = pathname;
     if (bridge !== undefined) logPath = pathname;
     else if (pathname.startsWith("/__subswitch/actions")) logPath = "/__subswitch/actions";
