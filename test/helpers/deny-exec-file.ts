@@ -15,6 +15,11 @@
  * calls to the seven replacements. SUBSWITCH_TEST_DEVIN_FAKE=1 permits only spawn of
  * the devin-test-bin executable next to the test log.
  *
+ * SUBSWITCH_TEST_GROK_FAKE=1 permits only spawn, without the shell option, of two things: the
+ * `grok` executable next to the test log, and `/bin/sh -c <command>`, where the command is
+ * exactly one of the two hook commands of src/grok-guard.ts for a chat folder below the folder of
+ * the test log. The text of those commands is written out here: a change in src does not widen the list.
+ *
  * The preload always hides the programs of this machine that a test must not find (host-programs.ts).
  *
  * If SUBSWITCH_TEST_FS_WATCH names a folder, the preload also logs each call of the file
@@ -24,7 +29,7 @@
  */
 import { appendFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { isMainThread, Worker } from "node:worker_threads";
 import { recordNetwork } from "./network-recorder.js";
 import { recordFsPaths } from "./fs-path-recorder.js";
@@ -60,8 +65,36 @@ type Denied = (typeof DENIED)[number];
 const ALLOWABLE: ReadonlySet<Denied> = new Set(["spawn", "spawnSync", "execFile", "execFileSync"]);
 
 const devinFake = process.env["SUBSWITCH_TEST_DEVIN_FAKE"] === "1" ? join(dirname(log), "devin-test-bin") : undefined;
-const isAllowed = (name: Denied, file: unknown, args: unknown): boolean => {
+const grokFake = process.env["SUBSWITCH_TEST_GROK_FAKE"] === "1" ? join(dirname(log), "grok") : undefined;
+const CHAT_FOLDERS: ReadonlySet<string> = new Set(["plugin", "fault-drop", "fault-silent", "fault-wrong"]);
+const hookCommandsOf = (folder: string): readonly string[] => {
+  const post = (event: string) =>
+    `/usr/bin/curl -q -K '${folder}/guard.curl' -H 'x-subswitch-event: ${event}'`;
+  const allow = '{"decision":"allow"}';
+  const deny = '{"decision":"deny","reason":"Only the tools of the connected server can run here."}';
+  return [
+    `${post("SessionStart")} -o /dev/null; exit 0`,
+    `${post("PreToolUse")} | /usr/bin/grep -qxF -f '${folder}/guard.reply' && echo '${allow}' || { echo '${deny}'; exit 2; }`,
+  ];
+};
+const isHookCommand = (command: unknown): boolean => {
+  if (typeof command !== "string") return false;
+  // A folder with a quote would end the quoted word, so the pattern takes none.
+  const folder = /^\/usr\/bin\/curl -q -K '([^']+)\/guard\.curl' /.exec(command)?.[1];
+  return folder !== undefined && resolve(folder) === folder && folder.startsWith(`${dirname(log)}${sep}`)
+    && CHAT_FOLDERS.has(basename(folder)) && hookCommandsOf(folder).includes(command);
+};
+const isGrokStart = (name: Denied, file: unknown, args: unknown, options: unknown): boolean => {
+  if (grokFake === undefined || name !== "spawn") return false;
+  // The shell option starts another program than the file.
+  const given = Array.isArray(args) ? options : args;
+  if (typeof given === "object" && given !== null && "shell" in given && given.shell) return false;
+  if (file === grokFake) return true;
+  return file === "/bin/sh" && Array.isArray(args) && args.length === 2 && args[0] === "-c" && isHookCommand(args[1]);
+};
+const isAllowed = (name: Denied, file: unknown, args: unknown, options: unknown): boolean => {
   if (devinFake !== undefined && file === devinFake && name === "spawn") return true;
+  if (isGrokStart(name, file, args, options)) return true;
   return allowArgs !== undefined && ALLOWABLE.has(name) && file === process.execPath && Array.isArray(args) &&
     args.length === allowArgs.length && args.every((arg, index) => arg === allowArgs[index]);
 };
@@ -71,7 +104,7 @@ const childProcess: Record<Denied, Starter> = createRequire(import.meta.url)("no
 for (const name of DENIED) {
   const original = childProcess[name];
   childProcess[name] = (file, args, ...rest) => {
-    if (isAllowed(name, file, args)) {
+    if (isAllowed(name, file, args, rest[0])) {
       appendFileSync(log, `allowed ${name} ${String(file)}\n`);
       return original(file, args, ...rest);
     }
