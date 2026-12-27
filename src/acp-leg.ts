@@ -178,7 +178,7 @@ const createReply = <E extends string>(res: ServerResponse, model: string, strea
   return { reply, done };
 };
 
-type WaitForGroup = (gone: () => boolean, remove: () => Promise<void>) => Promise<void> | undefined;
+type WaitForGroup = (gone: () => boolean, remove: () => Promise<void>) => Promise<void>;
 
 const startSession = <W extends Workspace, E extends string, H>(
   { limits, events, bind, createClient }: AcpLegProfile<E, H>, { logger, probe }: LegOptions<W, E, H>,
@@ -234,10 +234,7 @@ const startSession = <W extends Workspace, E extends string, H>(
     await child.exited;
     if (inspectEvidence) hookEvidence = await controls.readStopEvidence(workspace);
     if (identity === undefined || identity.gone()) await remove();
-    else {
-      const released = waitForGroup(identity.gone, remove);
-      if (released !== undefined) context.retainUntil(released);
-    }
+    else context.retainUntil(waitForGroup(identity.gone, remove));
   })();
   try {
     if (identity !== undefined) {
@@ -284,19 +281,35 @@ ProviderHandler & { close(): Promise<void> } => {
     const timer = setInterval(check, ms).unref();
     return () => { clearInterval(timer); };
   });
-  const groupChecks = new Set<() => void>();
+  const groupWaits = new Set<{ readonly close: () => void; readonly ended: Promise<void> }>();
   let closing = false;
   const waitForGroup: WaitForGroup = (gone, remove) => {
-    if (closing) return undefined;
-    return new Promise<void>((resolve) => {
-      const cancel = scheduleGroupCheck(ACP_FIXED_LIMITS.processGroupCheckIntervalMs, () => {
-        if (!gone()) return;
-        cancel();
-        groupChecks.delete(cancel);
-        void remove().then(resolve, () => { logger.log("warn", events.controlsUnavailable); resolve(); });
-      });
-      groupChecks.add(cancel);
-    });
+    let resolve = (): void => {};
+    const ended = new Promise<void>((complete) => { resolve = complete; });
+    let cancel = (): void => {};
+    let checksLeft = Infinity;
+    let settled = false;
+    const end = (): void => { groupWaits.delete(wait); resolve(); };
+    const check = (): void => {
+      const left = gone();
+      if (!left && --checksLeft > 0) return;
+      settled = true;
+      cancel();
+      // A folder whose group did not leave stays for the next start of the relay.
+      if (left) void remove().then(end, () => { logger.log("warn", events.controlsUnavailable); end(); });
+      else end();
+    };
+    const close = (): void => {
+      if (settled) return;
+      cancel();
+      checksLeft = ACP_FIXED_LIMITS.processGroupCloseChecks;
+      cancel = scheduleGroupCheck(ACP_FIXED_LIMITS.processGroupCloseIntervalMs, check);
+    };
+    const wait = { close, ended };
+    groupWaits.add(wait);
+    if (closing) close();
+    else cancel = scheduleGroupCheck(ACP_FIXED_LIMITS.processGroupCheckIntervalMs, check);
+    return ended;
   };
   let recorder: Recorder | undefined;
   let preparation: Promise<Result<LegDeps<E, H>["start"], Code<E>>> | undefined;
@@ -343,10 +356,10 @@ ProviderHandler & { close(): Promise<void> } => {
     handleCountTokens: (_req, res, raw) => { respondJson(res, 200, JSON.stringify({ input_tokens: estimateUsage(raw.length).inputTokens })); },
     close: async () => {
       closing = true;
-      for (const cancel of groupChecks) cancel();
-      groupChecks.clear();
+      for (const wait of groupWaits) wait.close();
       await conversations.close();
-      await recorder?.flush();
+      // Each stop is done, so no new wait can start.
+      await Promise.all([recorder?.flush(), ...[...groupWaits].map(({ ended }) => ended)]);
     },
   };
 };

@@ -37,7 +37,7 @@ const latch = () => {
 };
 
 const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveGroup = false,
-  afterPromptFault = false, removeFault = false, deferExit = false }: {
+  afterPromptFault = false, removeFault = false, removing, deferExit = false }: {
   readonly fault?: Fault;
   readonly abortAt?: "check" | "started";
   readonly refuse?: Phase;
@@ -47,6 +47,7 @@ const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveG
   readonly liveGroup?: boolean;
   readonly afterPromptFault?: boolean;
   readonly removeFault?: boolean;
+  readonly removing?: Promise<void>;
   readonly deferExit?: boolean;
 } = {}) => {
   const trace: string[] = [];
@@ -72,7 +73,7 @@ const fixture = ({ fault, abortAt, refuse, submit, repeatFailure, prepare, liveG
       if (abortAt === "started") abort.abort();
       return fault === "started" ? workspaceFault : ok(undefined);
     },
-    remove: async () => { trace.push("remove"); return removeFault ? workspaceFault : ok(undefined); },
+    remove: async () => { trace.push("remove"); await removing; return removeFault ? workspaceFault : ok(undefined); },
   };
   const controls: Runtime["controls"] = {
     initialStopEvidence: "not read",
@@ -223,16 +224,56 @@ it("retains the slot until the group exits and reports a late remove fault", asy
   assert.deepEqual(f.trace.slice(-4), ["gone", "cancel group check", "remove", "sample.controls"]);
 });
 
-it("cancels a pending check before close and does not start another check during close", async () => {
+/** Close the leg while the group of one session already waits. The close itself stops the second session. */
+const closeWithTwoGroups = async () => {
   const f = fixture({ liveGroup: true });
   await (await f.session()).stop();
   const second = await f.session();
   f.onClose(second.stop);
   const before = f.trace.length;
-  await f.leg.close();
+  let closed = false;
+  const closing = f.leg.close().then(() => { closed = true; });
+  await tick();
+  assert.deepEqual(f.trace.slice(before), ["cancel group check", "schedule 20", "close conversations", "kill", "revoke", "gone",
+    "schedule 20", "flush"]);
+  return { ...f, closing, closed: () => closed, removed: () => f.trace.filter(entry => entry === "remove").length };
+};
+
+it("removes each workspace during close as soon as its group leaves", async () => {
+  const f = await closeWithTwoGroups();
+  f.checkGroup(false);
+  await tick();
+  assert.equal(f.closed(), false);
+  assert.equal(f.removed(), 0);
   f.checkGroup(true);
-  assert.equal(f.retained.length, 1);
-  assert.deepEqual(f.trace.slice(before), ["cancel group check", "close conversations", "kill", "revoke", "gone", "flush"]);
+  await f.closing;
+  assert.equal(f.removed(), 2);
+});
+
+it("ends the close after the last check and keeps the workspace of a group that stays", async () => {
+  const f = await closeWithTwoGroups();
+  for (let i = 1; i < 20; i++) f.checkGroup(false);
+  await tick();
+  assert.equal(f.closed(), false);
+  f.checkGroup(false);
+  await f.closing;
+  f.checkGroup(true);
+  assert.equal(f.removed(), 0);
+});
+
+it("waits during close for a remove that already runs", async () => {
+  const removing = latch();
+  const f = fixture({ liveGroup: true, removing: removing.promise });
+  await (await f.session()).stop();
+  f.checkGroup(true);
+  const before = f.trace.length;
+  let closed = false;
+  const closing = f.leg.close().then(() => { closed = true; });
+  await tick();
+  assert.equal(closed, false);
+  removing.release();
+  await closing;
+  assert.deepEqual(f.trace.slice(before), ["close conversations", "flush"]);
 });
 
 for (const kind of ["refusal", "throw"] as const) {

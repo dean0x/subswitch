@@ -15,5 +15,9 @@ export const ACP_FIXED_LIMITS = {
   maxMcpSessionsPerCapability: 1,
   processStartCheckMs: 2_000,
   processGroupCheckIntervalMs: 1_000,
+  // At close, a group can need some milliseconds after its last signal. The kill grace, the pipe limit and these checks
+  // together stay below PROVIDER_SHUTDOWN_MS.
+  processGroupCloseIntervalMs: 20,
+  processGroupCloseChecks: 20,
   startRetryDelayMs: 30_000,
 } as const;
