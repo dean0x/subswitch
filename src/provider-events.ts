@@ -360,6 +360,8 @@ export const GROK_EVENTS = {
   invalidRequest: "grok_invalid_request",
   lateToolCall: "grok_late_tool_call",
   launcherUnverified: "grok_launcher_unverified",
+  modelConfirmed: "grok_model_confirmed",
+  modelDiffers: "grok_model_differs",
   modelUnavailable: "grok_model_unavailable",
   permissionDenied: "grok_permission_denied",
   permissionUnanswerable: "grok_permission_unanswerable",
