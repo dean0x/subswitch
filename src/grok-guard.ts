@@ -112,9 +112,10 @@ const readEvent = (body: Buffer): ObjectValue | undefined => {
   catch { return undefined; }
 };
 
+/** Keep the connection open. A close while a large body still arrives can lose the status. */
 const reply = (res: ServerResponse, status: number, text: string): void => {
   if (res.destroyed) return;
-  res.writeHead(status, { "content-type": "text/plain", connection: "close" }).end(text);
+  res.writeHead(status, { "content-type": "text/plain" }).end(text);
 };
 const reject = (req: IncomingMessage, res: ServerResponse, status: number): void => {
   reply(res, status, REFUSED);
