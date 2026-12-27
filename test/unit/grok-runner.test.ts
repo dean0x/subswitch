@@ -354,6 +354,20 @@ it("a stop after the checks passed starts no program", async (t) => {
   assert.equal(programs(), 0);
 });
 
+it("gives each child to the group owner, so that a relay that stops can end it", async (t) => {
+  const { io, workspace, calls } = await ready(t);
+  const tracked: number[] = [];
+  const runner = createGrokRunner(undefined, { ...io, groups: { track: pid => { tracked.push(pid); }, close: () => {} } });
+
+  const started = await runner.start(workspace);
+
+  assert.ok(started.ok);
+  assert.equal(tracked.length, calls.length, "the version check, the self-test cases and the program");
+  assert.equal(tracked.at(-1), started.value.pid);
+  started.value.killGroup();
+  await started.value.exited;
+});
+
 it("a program that can not be started gives the start fault", async (t) => {
   const { runner, workspace, watch } = await ready(t);
   watch.onProgram = () => { throw new Error("no process"); };
