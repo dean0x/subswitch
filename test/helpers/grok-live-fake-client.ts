@@ -9,7 +9,7 @@ const assistant = (content: unknown) => ({ role: "assistant", content });
 const answer = (id: string, content: string) => ({ type: "tool_result", tool_use_id: id, content });
 const tools = (names: string[]) => names.map(name => ({ name, input_schema: { type: "object", properties: {} } }));
 export const fakeClient = (project: Project, port: number, key: string, signal: AbortSignal, holdMs: number,
-  onFirstTool?: () => void, bare = false): Client => {
+  onFirstTool?: (signal: AbortSignal) => unknown, bare = false): Client => {
   const model = bare ? CHILD : PARENT;
   const history: object[] = [];
   const request = async (model: string, messages: readonly object[], names: string[]) => {
@@ -41,7 +41,7 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
     const readReply = await request(model, history, names);
     if (!readReply.ok) return final(readReply);
     const read = step(readReply, "Read", null);
-    onFirstTool?.();
+    await onFirstTool?.(signal);
     history.push(assistant(readReply.content), record(read.id, null, project.data));
     const editReply = await request(model, history, names), edit = step(editReply, "Edit", null), input = object(edit.input);
     if (input?.file_path !== project.path.notes || input.old_string !== "EMPTY" || typeof input.new_string !== "string") throw Error("bad_fake_edit");

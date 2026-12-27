@@ -5,7 +5,7 @@ import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { object } from "../../src/plain-object.js";
-import { createBudget, LIMITS, type Cap } from "./grok-live-budget.js";
+import { createBudget, LIMITS, type Cap, type LowerCaps } from "./grok-live-budget.js";
 import { AGENT, claudeClient, prepareProject, PROMPTS, RESERVE, sameFile, type Client, type Project, type Reply } from "./grok-live-client.js";
 import { judgeEdit, judgeModel, judgeOwn, judgeUpstream, judgeWait } from "./grok-live-facts.js";
 import { checkTree, consumeGo, GO_FILE, isSha, PHRASE } from "./grok-live-go.js";
@@ -60,8 +60,11 @@ function clientEvidence(reply: Reply, fixture: Project, bare: boolean) {
   return { large, rendered, word };
 }
 
-interface RunOptions { readonly mode: "dry-run" | "live"; readonly root: string; readonly sha: string; readonly native: boolean;
-  readonly home: string; readonly onFirstTool?: () => void; readonly fakeModel?: "grok-4.7" }
+/** Changes for a rehearsal with the fake program. A live run ignores them. */
+interface Rehearsal { readonly onFirstTool?: (signal: AbortSignal) => unknown; readonly fakeModel?: "grok-4.7";
+  readonly totalMs?: number; readonly caps?: LowerCaps }
+interface RunOptions extends Rehearsal { readonly mode: "dry-run" | "live"; readonly root: string; readonly sha: string;
+  readonly native: boolean; readonly home: string }
 async function run(options: RunOptions) {
   const { mode, root } = options, dry = mode === "dry-run", rows = empty();
   const control = new AbortController(), start = performance.now();
@@ -69,8 +72,8 @@ async function run(options: RunOptions) {
   const stop = (cause: Fault) => { if (fault === null) { fault = cause; control.abort(); } };
   const interrupt = () => stop("signal");
   for (const name of signals) process.on(name, interrupt);
-  const timer = setTimeout(() => stop("time_limit"), dry ? 24_000 : LIMITS.totalMs);
-  const budget = createBudget(stop), wire = wireEvidence(budget, stop);
+  const timer = setTimeout(() => stop("time_limit"), dry ? options.totalMs ?? 24_000 : LIMITS.totalMs);
+  const budget = createBudget(stop, dry ? options.caps : undefined), wire = wireEvidence(budget, stop);
   const hold = dry ? dryHold : LIMITS.holdMs, threshold = dry ? hold / 2 : 600_000;
   const mark = (row: Row, cause: string) => { rows[row] = {
     next: row === "wait" && cause !== "short_wait" && cause !== "pass" ? "stop_no_merge" : next[row], cause,
@@ -194,7 +197,7 @@ async function run(options: RunOptions) {
 }
 
 export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, out: (text: string) => void,
-  onFirstTool?: RunOptions["onFirstTool"], fakeModel?: RunOptions["fakeModel"]): Promise<number> {
+  rehearsal: Rehearsal = {}): Promise<number> {
   if (args.length === 1 && args[0] === "--print") {
     out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, prompts: PROMPTS, fallbackEdit: BARE_EDIT, reserve: RESERVE }));
     return 0;
@@ -219,8 +222,7 @@ export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, o
       if (!go.ok) return refuse(go.error);
     }
     const runRoot = await mkdtemp(join(root, `grok-${dry ? "dry" : "live"}-`));
-    await run({ root: runRoot, home, mode: dry ? "dry-run" : "live", sha, native: !dry || useClaude,
-      ...(dry && onFirstTool !== undefined ? { onFirstTool } : {}), ...(dry && fakeModel !== undefined ? { fakeModel } : {}) });
+    await run({ ...(dry ? rehearsal : {}), root: runRoot, home, mode: dry ? "dry-run" : "live", sha, native: !dry || useClaude });
     const { readBoundedRegularFile } = await import("../../src/bounded-file.js");
     const file = readBoundedRegularFile(join(runRoot, "report.json"), 16_384, { noFollow: true });
     if (!file.ok || file.value === undefined) return refuse("report_error");

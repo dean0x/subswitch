@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { access, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
+import type { GrokFakeRecord } from "../helpers/grok-fake-acp.js";
 import { runGate } from "../../e2e/gates/grok-live-check.js";
 import { createBudget } from "../../e2e/gates/grok-live-budget.js";
 import { probeRelay } from "../../e2e/gates/grok-live-relay.js";
@@ -61,7 +63,7 @@ it("refuses an upstream model request without a Grok start", async t => {
 
 it("keeps the model refusal separate and uses only the remaining start", async t => {
   const dir = await root(t), lines: string[] = [];
-  const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), undefined, "grok-4.7");
+  const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), { fakeModel: "grok-4.7" });
   assert.equal(status, 1, lines[0]);
   const report = JSON.parse(lines[0] ?? "null");
   assert.deepEqual(report.modelChecks.map((item: { verdict: string }) => item.verdict), ["refused", "confirmed"]);
@@ -77,12 +79,42 @@ it("keeps the model refusal separate and uses only the remaining start", async t
 for (const signal of ["SIGINT", "SIGHUP"] as const) {
   it(`stops the client and removes the chat after ${signal} during the first tool call`, async t => {
     const dir = await root(t), lines: string[] = [];
-    const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), () => process.emit(signal));
+    const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line),
+      { onFirstTool: () => process.emit(signal) });
     assert.equal(status, 1, lines[0]);
     const report = JSON.parse(lines[0] ?? "null");
     assert.equal(report.fault, "signal");
     assert.equal(report.counts.prompts, 1);
     assert.equal(report.counts.starts, 1);
     assert.equal(report.rows.cleanup.result, "pass", lines[0]);
+  });
+}
+
+for (const { name, rehearsal, fault, starts, prompts } of [
+  // The client holds its first tool call until the check stops it, so only the time limit can end this run.
+  { name: "the total time limit", rehearsal: { totalMs: 5_000, onFirstTool: (signal: AbortSignal) => once(signal, "abort") },
+    fault: "time_limit", starts: 1, prompts: 1 },
+  // One call for the prompt and one for each of the first two tool calls.
+  { name: "the model call cap", rehearsal: { caps: { modelCalls: 3 } }, fault: "model_calls_cap", starts: 1, prompts: 1 },
+  // The subagent starts the second chat. Its prompt is over the cap.
+  { name: "the prompt cap", rehearsal: { caps: { prompts: 1 } }, fault: "prompts_cap", starts: 2, prompts: 1 },
+] as const) {
+  it(`stops everything at ${name}`, async t => {
+    const dir = await root(t), lines: string[] = [];
+    const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), rehearsal);
+    assert.equal(status, 1, lines[0]);
+    const report = JSON.parse(lines[0] ?? "null");
+    assert.equal(report.fault, fault, lines[0]);
+    assert.deepEqual([report.counts.starts, report.counts.prompts], [starts, prompts]);
+    assert.equal(report.rows.cleanup.cause, "pass", lines[0]);
+    // The records of the fake program and the folders are evidence apart from the report.
+    const [runFolder = ""] = await readdir(dir);
+    const records = (await readFile(join(dir, runFolder, "grok-home", "grok-fake.log"), "utf8")).trim().split("\n")
+      .map(line => JSON.parse(line) as GrokFakeRecord);
+    assert.equal(records.filter(row => row.kind === "request" && row["method"] === "session/prompt").length, prompts);
+    const started = records.filter(row => row.kind === "start");
+    assert.ok(started.length > starts);
+    for (const { pid } of started) assert.throws(() => process.kill(Number(pid), 0), { code: "ESRCH" });
+    for (const { cwd } of started) await assert.rejects(access(dirname(String(cwd))), { code: "ENOENT" }, "a private chat folder stays");
   });
 }

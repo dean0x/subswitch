@@ -69,3 +69,12 @@ it("refuses a dirty file in src even if both commits match", () => {
   const sha = "f".repeat(40);
   assert.equal(checkTree(sha, args => args[0] === "rev-parse" ? sha : args[0] === "status" ? " M src/file.ts" : ""), false);
 });
+
+it("lets a rehearsal lower a cap but never raise it", () => {
+  const stops: string[] = [], budget = createBudget(reason => stops.push(reason), { starts: 1, prompts: LIMITS.prompts + 1 });
+  assert.equal(budget.admit("starts"), true);
+  for (let i = 0; i < LIMITS.prompts; i++) assert.equal(budget.admit("prompts"), true);
+  assert.equal(budget.admit("prompts"), false);
+  assert.deepEqual(stops, ["prompts_cap"]);
+  assert.equal(createBudget(() => {}, { starts: 0 }).admit("starts"), false);
+});

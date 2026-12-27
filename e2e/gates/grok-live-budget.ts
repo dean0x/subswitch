@@ -3,8 +3,13 @@ export const LIMITS = { starts: 2, prompts: 4, modelCalls: 40, totalMs: 1_200_00
   bytes: 4 * 1024 * 1024, versions: 2, selfTests: 12 } as const;
 export type Cap = "starts_cap" | "prompts_cap" | "model_calls_cap" | "versions_cap" | "selfTests_cap";
 
+/** Lower caps for a rehearsal. A value above the fixed cap has no effect. */
+export type LowerCaps = Partial<Record<"starts" | "prompts" | "modelCalls", number>>;
+
 type Meter = { estimate: number; exact: number };
-export const createBudget = (stop: (reason: Cap) => void) => {
+export const createBudget = (stop: (reason: Cap) => void, lower: LowerCaps = {}) => {
+  const lowest = (kind: keyof LowerCaps) => Math.min(LIMITS[kind], lower[kind] ?? LIMITS[kind]);
+  const caps = { ...LIMITS, starts: lowest("starts"), prompts: lowest("prompts"), modelCalls: lowest("modelCalls") };
   const counts = { starts: 0, prompts: 0, versions: 0, selfTests: 0 };
   const meters: Meter[] = [];
   let stopped = false;
@@ -13,10 +18,10 @@ export const createBudget = (stop: (reason: Cap) => void) => {
     return false;
   };
   const modelCalls = () => meters.reduce((sum, { estimate, exact }) => sum + Math.max(estimate, exact), 0);
-  const check = () => { if (modelCalls() >= LIMITS.modelCalls) halt("model_calls_cap"); };
+  const check = () => { if (modelCalls() >= caps.modelCalls) halt("model_calls_cap"); };
   const admit = (kind: keyof typeof counts): boolean => {
     if (stopped) return false;
-    if (counts[kind] >= LIMITS[kind]) return halt(`${kind}_cap`);
+    if (counts[kind] >= caps[kind]) return halt(`${kind}_cap`);
     counts[kind]++;
     return true;
   };
