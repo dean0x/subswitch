@@ -28,7 +28,7 @@ const report = (result: CliChildResult) => {
 };
 const row = (id: string, enabled: boolean, state: string, expiresAt: string | null = null, renewable = false) =>
   ({ id, enabled, state, expiresAt, renewable });
-const programRow = (id: "agy" | "devin", enabled: boolean, state: string, program: string | null) =>
+const programRow = (id: "agy" | "devin" | "grok", enabled: boolean, state: string, program: string | null) =>
   ({ ...row(id, enabled, state), program });
 const args = ["doctor", "--json"];
 /** A PATH folder that does not exist: no test can find a program of this machine. */
@@ -93,6 +93,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
       programRow("agy", enabled, "not_checked", "not_found"),
       row("ollama", enabled, enabled ? "signed_out" : "not_checked"),
       programRow("devin", devinData !== undefined, devinState, enabled && devinData === undefined ? null : "not_found"),
+      programRow("grok", false, "not_checked", null),
     ]);
     const calls = await readExecLog(folders);
     assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(), bothLookups(folders.home));
@@ -162,7 +163,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
     row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "unknown"),
     programRow("agy", false, "not_checked", "not_found"), row("ollama", false, "not_checked"),
-    programRow("devin", false, "signed_out", "not_found")]);
+    programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", null)]);
   const calls = await readExecLog(folders);
   assert.ok(calls.includes(`fs/promises.open ${path}`), "Record the Kimi read");
   assert.deepEqual(calls.filter(line => /^(network|execFile) /.test(line)), []);
@@ -227,4 +228,31 @@ it("reads a valid Codex file but does not read an oversized or nonregular file",
     execFileSync("mkfifo", ["-m", "600", codex], { timeout: 2_000 });
     await check(unknown, [open]);
   });
+});
+
+it("reports the Grok program from its files, starts no program and reads no file of its sign-in", async (t) => {
+  const { folders, configure, opts } = await fixture(t);
+  const grokHome = join(folders.home, ".grok"), bin = join(grokHome, "bin"), grok = join(bin, "grok");
+  const signIn = join(grokHome, "auth.json");
+  await mkdir(bin, { recursive: true, mode: 0o700 });
+  await writeFile(signIn, fakeAccess, { mode: 0o600 });
+  // No test step runs this file.
+  await writeFile(grok, "", { mode: 0o700 });
+  await configure({ providers: { grok: {} } });
+  // With no program on PATH, the layout check looks for it in its two install folders.
+  const grokRow = async () => {
+    const result = await runCliChild(folders, args, { ...opts, recordFsUnder: grokHome });
+    assert.ok(!(result.stdout + result.stderr).includes(folders.home), "Do not print a path");
+    return report(result).providers.find(({ id }) => id === "grok");
+  };
+
+  assert.deepEqual(await grokRow(), programRow("grok", true, "not_checked", "found"));
+  await rm(grok);
+  assert.deepEqual(await grokRow(), programRow("grok", true, "not_checked", "not_found"));
+  const calls = await readExecLog(folders);
+  assert.deepEqual(calls.filter(line => /^(?:exec|spawn|fork)\w* /.test(line) && line.includes(grokHome)), []);
+  const underGrokHome = calls.filter(line => line.includes(grokHome));
+  assert.ok(underGrokHome.some(line => line.endsWith(` ${grok}`)), "Record the layout check");
+  // Each call names the program or a folder above it.
+  assert.deepEqual(underGrokHome.filter(line => ![grokHome, bin, grok].some(path => line.endsWith(` ${path}`))), []);
 });

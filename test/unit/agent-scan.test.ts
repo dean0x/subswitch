@@ -510,4 +510,12 @@ describe("checkAgentModels", () => {
       );
     }
   });
+
+  it("gives a project pin to a Grok model the auto row and the project row", () => {
+    const findings = checkAgentModels([{ path: "/repo/agent.md", text: "---\nmodel: grok:grok-4.6\n---\n" }], table,
+      noConfiguredProviders, false, MODEL_REGISTRY, new Set(), new Set(), new Set(["grok"]),
+      new Set(["/repo/agent.md"]), new Set(["grok"]));
+    assert.deepEqual(findings.map(({ kind, severity }) => [kind, severity]),
+      [["plan_pin_project", "info"], ["provider_auto", "info"]]);
+  });
 });

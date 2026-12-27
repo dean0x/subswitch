@@ -6,7 +6,7 @@ import { bodyBytes } from "./acp-bridge.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { isBridgeName } from "./acp-rpc.js";
 import { quoted } from "./devin-workspace.js";
-import { GROK_GUARD_PATH, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
+import { GROK_CURL, GROK_GREP, GROK_GUARD_PATH, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
 import type { Logger } from "./logger.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { GROK_EVENTS } from "./provider-events.js";
@@ -32,9 +32,9 @@ export const grokGuardFiles = (folder: string) => ({
  */
 export const hookCommand = (folder: string, event: GrokHookEvent): string => {
   const { curl, reply } = grokGuardFiles(folder);
-  const post = `/usr/bin/curl -q -K ${quoted(curl)} -H '${GROK_EVENT_HEADER}: ${event}'`;
+  const post = `${GROK_CURL} -q -K ${quoted(curl)} -H '${GROK_EVENT_HEADER}: ${event}'`;
   return event === "SessionStart" ? `${post} -o /dev/null; exit 0`
-    : `${post} | /usr/bin/grep -qxF -f ${quoted(reply)} && echo '${GROK_HOOK_ALLOW}' || { echo '${GROK_HOOK_DENY}'; exit 2; }`;
+    : `${post} | ${GROK_GREP} -qxF -f ${quoted(reply)} && echo '${GROK_HOOK_ALLOW}' || { echo '${GROK_HOOK_DENY}'; exit 2; }`;
 };
 
 /** How a fault record behaves. The self-test of the hook command needs each of these transport faults. */

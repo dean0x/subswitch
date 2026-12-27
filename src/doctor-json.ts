@@ -4,6 +4,7 @@ import { abortable } from "./abortable.js";
 import type { AgyRunner } from "./agy-runner.js";
 import { devinDataHome, type DevinCommandDeps } from "./devin-runner.js";
 import { inspectDevinLayout } from "./devin-sign-in.js";
+import type { GrokRunner } from "./grok-runner.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
@@ -70,6 +71,8 @@ export interface DoctorJsonDeps {
   readonly agyRunner?: (binaryPath: string | undefined) => Pick<AgyRunner, "checkLayout">;
   /** For the layout check only: `inspectDevinLayout` starts no program. */
   readonly devin?: DevinCommandDeps;
+  /** For the layout check only. The type gives no way to start the program. */
+  readonly grokRunner?: (binaryPath: string | undefined) => Pick<GrokRunner, "checkLayout">;
 }
 
 type OllamaRow = { readonly name: string; readonly verdict: OllamaSnapshot["rows"][number]["verdict"]
@@ -244,7 +247,7 @@ const withDeadline = async <T>(ms: number, run: (budget: OllamaHttpBudget) => Pr
 };
 
 type Program = "found" | "not_found" | "unknown";
-type ProgramId = Extract<ProviderId, "agy" | "devin">;
+type ProgramId = Extract<ProviderId, "agy" | "devin" | "grok">;
 
 /** The install layout check of each CLI route. An error is its fault code. */
 const layoutChecks: Readonly<Record<ProgramId, (config: LoadConfigResult["config"], deps: DoctorJsonDeps) => Result<unknown, string>>> = {
@@ -253,7 +256,9 @@ const layoutChecks: Readonly<Record<ProgramId, (config: LoadConfigResult["config
     const layout = inspectDevinLayout(config.providers.devin, deps.devin);
     return layout.ok ? layout : err(layout.error.code);
   },
+  grok: (config, deps) => deps.grokRunner?.(config.providers.grok.binaryPath).checkLayout() ?? err("unwired"),
 };
+const hasProgram = (id: ProviderId): id is ProgramId => Object.hasOwn(layoutChecks, id);
 
 /** Null means that the route is off. A check that did not run, or found another fault, gives `unknown`. */
 const checkProgram = (
@@ -292,9 +297,7 @@ export const runDoctorJson = async (
     // Layout checks are synchronous, so the timer can not stop them. Run them last, one at a time,
     // and read the clock before each one.
     const expired = () => total.signal.aborted || cancel?.aborted === true || Date.now() >= total.deadline;
-    return rows.map((row) => row.id === "agy" || row.id === "devin"
-      ? { ...row, program: checkProgram(row.id, config, deps, expired) }
-      : row);
+    return rows.map((row) => hasProgram(row.id) ? { ...row, program: checkProgram(row.id, config, deps, expired) } : row);
   });
   const line = `${JSON.stringify({ schema: 1, version: SUBSWITCH_VERSION, checkedAt, providers })}\n`;
   return Buffer.byteLength(line, "utf8") <= MAX_OUTPUT_BYTES ? ok(line) : err("output_limit");

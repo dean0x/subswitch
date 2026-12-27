@@ -1,16 +1,19 @@
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, writeFile, rm, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { AGY_ERRORS } from "../../src/agy-errors.js";
+import { inspectGrok, type GrokCommandDeps } from "../../src/grok-doctor.js";
+import { GROK_ERRORS } from "../../src/grok-errors.js";
 import type { AgyRunner } from "../../src/agy-runner.js";
 import { prepareAgyWorkspaces, type AgyWorkspaceFault } from "../../src/agy-workspace.js";
 import { listenServer } from "../../src/server.js";
 import {
+  grokCheck,
   probeSubswitch,
   probeTlsReachable,
   makeLiveHttpGet,
@@ -1692,6 +1695,136 @@ describe("doctor Z.ai plan", () => {
         'FAIL /user/home-agent.md: model "zai:glm" resolves to "glm-5.4" but its provider is not configured',
       ] : []);
       assert.equal(result, source === "missing" || source === "off" ? 1 : 0);
+    });
+  }
+});
+
+interface GrokDoctorFault {
+  readonly layout?: "binary_missing" | "launcher_unverified";
+  readonly version?: "version_unsupported" | "version_untested" | "start_timeout";
+  readonly missing?: readonly string[];
+}
+
+/** Fake checks of the Grok route. They record each call and start no program. */
+const grokDoctor = async (t: TestContext, fault: GrokDoctorFault = {}) => {
+  const stateDir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-doctor-grok-")));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const calls: string[] = [];
+  const folders: string[] = [];
+  const binaryPath = "/fixture/bin/grok";
+  const deps: GrokCommandDeps = {
+    stateDir,
+    runner: () => ({
+      checkLayout: () => { calls.push("layout"); return fault.layout === undefined ? ok({ binaryPath }) : err(fault.layout); },
+      checkVersion: async ({ cwd, tmp }) => {
+        calls.push("version");
+        folders.push(cwd, tmp);
+        assert.deepEqual([await readdir(cwd), await readdir(tmp)], [[], []], "The version check gets empty folders");
+        return fault.version === undefined ? ok({ binaryPath, version: "2.0.25" }) : err(fault.version);
+      },
+    }),
+    executable: path => { calls.push(`tool ${path}`); return !fault.missing?.includes(path); },
+  };
+  return { deps, calls, folders, stateDir, binaryPath };
+};
+const grokTools = ["/bin/sh", "/usr/bin/curl", "/usr/bin/grep"];
+const grokBlock = (grok: Record<string, unknown> = {}) => {
+  const loaded = loadConfig({ configPath: "fixture", env: {}, readFile: () => JSON.stringify({ providers: { grok } }) });
+  assert.ok(loaded.ok);
+  return loaded.value;
+};
+const grokReport = async (deps: GrokCommandDeps, extra: Partial<DoctorIO> = {}, grok: Record<string, unknown> = {}) => {
+  const lines: string[] = [];
+  const { config, configuredProviders } = grokBlock(grok);
+  const exit = await runDoctor(config, "fixture", true, { ...allPassIO(lines), ...extra, grok: deps }, configuredProviders);
+  return { exit, output: lines.join("\n") };
+};
+
+describe("runDoctor — Grok route", () => {
+  it("checks the layout, the guard programs and the version of a configured route, and reads no sign-in", async (t) => {
+    const { deps, calls, folders, binaryPath } = await grokDoctor(t);
+    const authReads: string[] = [];
+    const { readAuthFile } = allPassIO([]);
+    const { exit, output } = await grokReport(deps, { readAuthFile: async path => { authReads.push(path); return readAuthFile(); } });
+    assert.ok(output.split("\n").some(line => line.startsWith("  grok.binary:") && line.endsWith(JSON.stringify(binaryPath))));
+    assert.match(output, /^  grok version:\s+2\.0\.25$/m);
+    assert.match(output, /^  grok sign-in:\s+not checked$/m);
+    assert.doesNotMatch(output, /grok.*signed in|grok guard:/i);
+    assert.deepEqual(calls, [...grokTools.map(path => `tool ${path}`), "layout", "version"]);
+    for (const folder of folders) await assert.rejects(readdir(folder), { code: "ENOENT" });
+    assert.deepEqual(authReads.filter(path => path.includes(".grok")), []);
+    assert.equal(exit, 0, output);
+  });
+
+  for (const [fault, text] of [
+    [{ layout: "binary_missing" }, GROK_ERRORS.binary_missing.text],
+    [{ layout: "launcher_unverified" }, GROK_ERRORS.launcher_unverified.text],
+    [{ version: "version_unsupported" }, GROK_ERRORS.version_unsupported.text],
+    [{ version: "version_untested" }, GROK_ERRORS.version_untested.text],
+    [{ version: "start_timeout" }, GROK_ERRORS.start_timeout.text],
+  ] as const) {
+    it(`fails a configured route with the fixed text: ${JSON.stringify(fault)}`, async (t) => {
+      const { deps, calls } = await grokDoctor(t, fault);
+      const { exit, output } = await grokReport(deps);
+      assert.ok(output.split("\n").some(line => line.startsWith("  grok version:") && line.endsWith(`FAIL (${text})`)), output);
+      assert.equal(calls.includes("version"), "version" in fault);
+      assert.equal(exit, 1);
+    });
+  }
+
+  it("fails a configured route when a program of the tool guard is missing", async (t) => {
+    const { deps } = await grokDoctor(t, { missing: ["/usr/bin/curl", "/usr/bin/grep"] });
+    const { exit, output } = await grokReport(deps);
+    assert.match(output, /^  grok guard:\s+FAIL \(the tool guard of Subswitch needs \/usr\/bin\/curl, \/usr\/bin\/grep\)$/m);
+    assert.equal(exit, 1);
+  });
+
+  it("starts no program when the state folder is in a repository", async (t) => {
+    const { deps, calls, stateDir } = await grokDoctor(t);
+    await mkdir(join(stateDir, ".git"));
+    const { exit, output } = await grokReport(deps);
+    assert.match(output, /^  grok state:\s+FAIL \(The Subswitch state folder is in a git repository/m);
+    assert.ok(!calls.includes("version") && !calls.includes("layout"), calls.join());
+    assert.equal(exit, 1);
+  });
+
+  it("makes no check of a route that is off", async (t) => {
+    const { deps, calls } = await grokDoctor(t, { layout: "binary_missing" });
+    const { exit, output } = await grokReport(deps, {}, { enabled: false });
+    assert.match(output, /^  grok auth:\s+not turned on \(set `providers\.grok\.enabled` to `true`\)$/m);
+    assert.deepEqual(calls, []);
+    assert.equal(exit, 0);
+  });
+
+  for (const [fault, found] of [
+    [{}, "program found; sign-in not checked"],
+    [{ layout: "binary_missing" }, GROK_ERRORS.binary_missing.text],
+    [{ layout: "launcher_unverified" }, GROK_ERRORS.launcher_unverified.text],
+  ] as const) {
+    it(`starts no program in auto and does not fail: ${JSON.stringify(fault)}`, async (t) => {
+      const { deps, calls } = await grokDoctor(t, fault);
+      const check = grokCheck(await inspectGrok("auto", grokBlock().config.providers.grok, deps), false);
+      assert.deepEqual(check.lines, [`  grok auth:`.padEnd(22) + `auto (no block); ${found}`]);
+      assert.equal(check.failed, false);
+      assert.deepEqual(calls, [...grokTools.map(path => `tool ${path}`), "layout"]);
+    });
+  }
+
+  it("warns about a missing guard program in auto and does not fail", async (t) => {
+    const { deps } = await grokDoctor(t, { missing: ["/usr/bin/curl"] });
+    const check = grokCheck(await inspectGrok("auto", grokBlock().config.providers.grok, deps), false);
+    assert.deepEqual(check.lines.slice(1), ["  grok guard:".padEnd(22) + "WARN (the tool guard of Subswitch needs /usr/bin/curl)"]);
+    assert.equal(check.failed, false);
+  });
+
+  for (const [providers, rows] of [[{ grok: {} }, 1], [{ grok: { enabled: false } }, 0]] as const) {
+    it(`names a project agent that uses the Grok plan: ${JSON.stringify(providers)}`, async (t) => {
+      const { deps } = await grokDoctor(t);
+      const { exit, output } = await grokReport(deps, {
+        listAgentFiles: async () => ["/fixture/agent.md"], readTextFile: async () => "---\nmodel: grok:grok-4.6\n---\n",
+      }, providers.grok);
+      assert.equal(output.split('"/fixture/agent.md": model "grok:grok-4.6" can send workspace content to your Grok plan.').length - 1, rows);
+      assert.equal(exit, 0, output);
     });
   }
 });

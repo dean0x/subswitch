@@ -10,6 +10,11 @@ export const GROK_VERSION_MAX_BYTES = 4_096;
 export const GROK_VERSION_TIMEOUT_MS = 5_000;
 /** The Homebrew cask that installs the program. */
 export const GROK_HOMEBREW_CASK = "grok-build";
+/** The programs that the tool guard runs, apart from Grok. */
+export const GROK_SHELL = "/bin/sh";
+export const GROK_CURL = "/usr/bin/curl";
+export const GROK_GREP = "/usr/bin/grep";
+export const GROK_GUARD_PROGRAMS = [GROK_SHELL, GROK_CURL, GROK_GREP] as const;
 /** The time limit of Grok for one hook command. */
 export const GROK_HOOK_LIMIT_S = 10;
 export const GROK_MODEL_PATTERN = /^grok-\d[a-z0-9.-]{0,122}$/;

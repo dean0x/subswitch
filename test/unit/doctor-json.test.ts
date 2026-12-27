@@ -56,7 +56,8 @@ const togetherProbe = (probe: DoctorJsonDeps["apiKeys"]["together"]["probe"]): D
   ({ together: { ...emptyApiKey, probe }, zai: emptyApiKey });
 type LayoutFault = "binary_missing" | "launcher_unverified";
 /** Fake runners for the layout checks. Each records every call, so a program start can not hide. */
-const layouts = (agy: () => LayoutFault | undefined, devin: () => LayoutFault | undefined, calls: string[] = []) => {
+const layouts = (agy: () => LayoutFault | undefined, devin: () => LayoutFault | undefined, calls: string[] = [],
+  grok: () => LayoutFault | undefined = () => "binary_missing") => {
   const refused = async () => { calls.push("program start"); return err("start_failed" as const); };
   return {
     agyRunner: (binaryPath: string | undefined) => ({
@@ -79,7 +80,15 @@ const layouts = (agy: () => LayoutFault | undefined, devin: () => LayoutFault | 
         start: async () => { calls.push("program start"); return err({ code: "start_failed" as const }); },
       }),
     },
-  } satisfies Pick<DoctorJsonDeps, "agyRunner" | "devin">;
+    grokRunner: (binaryPath: string | undefined) => ({
+      checkLayout: () => {
+        calls.push(`grok layout ${binaryPath ?? "from PATH"}`);
+        const fault = grok();
+        return fault === undefined ? ok({ binaryPath: "/fixture/grok" }) : err(fault);
+      },
+      checkVersion: refused, start: refused,
+    }),
+  } satisfies Pick<DoctorJsonDeps, "agyRunner" | "devin" | "grokRunner">;
 };
 const notInstalled = () => "binary_missing" as const;
 const installed = () => undefined;
@@ -95,7 +104,7 @@ const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
 const expected = (id: ProviderId, enabled: boolean, state: string, expiry: string | null = null, renewable = false) => ({
   id, enabled, state, expiresAt: expiry, renewable,
 });
-const programRow = (id: "agy" | "devin", enabled: boolean, state: string, program: string | null) =>
+const programRow = (id: "agy" | "devin" | "grok", enabled: boolean, state: string, program: string | null) =>
   ({ ...expected(id, enabled, state), program });
 
 const report = (deps: DoctorJsonDeps, loaded = config()) => runDoctorJson(loaded, deps);
@@ -159,7 +168,7 @@ test("Z.ai with no block asks only for Keychain item attributes", async () => {
     args: ["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"] }]);
 });
 
-test("reports the program of agy and Devin from the layout check, and starts no program", async () => {
+test("reports the program of agy, Devin and Grok from the layout check, and starts no program", async () => {
   const cases = [
     [installed, "found"],
     [notInstalled, "not_found"],
@@ -168,15 +177,16 @@ test("reports the program of agy and Devin from the layout check, and starts no 
   ] as const;
   for (const [layout, program] of cases) {
     const calls: string[] = [];
-    const loaded = config({ agy: { binaryPath: "/fixture/agy" }, devin: { binaryPath: "/fixture/devin" } });
-    const result = await report(defaults(layouts(layout, layout, calls)), loaded);
+    const loaded = config({ agy: { binaryPath: "/fixture/agy" }, devin: { binaryPath: "/fixture/devin" },
+      grok: { binaryPath: "/fixture/grok" } });
+    const result = await report(defaults(layouts(layout, layout, calls, layout)), loaded);
     assert.ok(result.ok);
     const { schema, providers } = JSON.parse(result.value) as { schema: number; providers: ReturnType<typeof expected>[] };
     assert.equal(schema, 1);
-    assert.deepEqual(providers.filter(({ id }) => id === "agy" || id === "devin"),
-      [programRow("agy", true, "not_checked", program), programRow("devin", true, "signed_out", program)]);
-    assert.deepEqual(providers.filter(value => "program" in value).map(({ id }) => id), ["agy", "devin"]);
-    assert.deepEqual(calls, ["agy layout /fixture/agy", "devin layout /fixture/devin"]);
+    assert.deepEqual(providers.filter(value => "program" in value),
+      [programRow("agy", true, "not_checked", program), programRow("devin", true, "signed_out", program),
+        programRow("grok", true, "not_checked", program)]);
+    assert.deepEqual(calls, ["agy layout /fixture/agy", "devin layout /fixture/devin", "grok layout /fixture/grok"]);
     assert.equal(result.value.includes("/fixture"), false, "The report must omit program paths");
     assert.equal(result.value.includes(home), false, "The report must omit program text");
   }
@@ -185,9 +195,10 @@ test("reports the program of agy and Devin from the layout check, and starts no 
 test("gives a null program and runs no layout check when the route is off", async () => {
   const calls: string[] = [];
   const deps = defaults(layouts(installed, installed, calls));
-  const off = config({ agy: { enabled: false }, devin: { enabled: false } });
+  const off = config({ agy: { enabled: false }, devin: { enabled: false }, grok: { enabled: false } });
   assert.deepEqual(await row("agy", deps, off), programRow("agy", false, "not_checked", null));
   assert.deepEqual(await row("devin", deps, off), programRow("devin", false, "not_checked", null));
+  assert.deepEqual(await row("grok", deps, off), programRow("grok", false, "not_checked", null));
   assert.deepEqual(calls, []);
 });
 
@@ -200,9 +211,10 @@ test("checks the agy and Devin programs with no block, because the routes are on
 });
 
 test("reports an unknown program when no layout check is wired", async () => {
-  const { agyRunner: _agyRunner, devin: _devin, ...deps } = defaults();
+  const { agyRunner: _agyRunner, devin: _devin, grokRunner: _grokRunner, ...deps } = defaults();
   assert.deepEqual(await row("agy", deps, config({ agy: {} })), programRow("agy", true, "not_checked", "unknown"));
   assert.deepEqual(await row("devin", deps), programRow("devin", false, "signed_out", "unknown"));
+  assert.deepEqual(await row("grok", deps, config({ grok: {} })), programRow("grok", true, "not_checked", "unknown"));
 });
 
 test("runs the layout checks after every other check, agy first", async () => {
@@ -279,7 +291,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "signed_out"),
     programRow("agy", false, "not_checked", "not_found"),
-    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"), expected("grok", false, "not_checked"),
+    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", null),
   ] });
 });
 
@@ -603,7 +615,7 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "signed_out"),
     programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found"),
-    expected("grok", false, "not_checked")]);
+    programRow("grok", false, "not_checked", null)]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {

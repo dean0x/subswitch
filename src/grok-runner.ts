@@ -10,15 +10,14 @@ import {
 import { checkDevinState } from "./devin-workspace.js";
 import {
   GROK_ENV, GROK_HOMEBREW_CASK, GROK_HOOK_LIMIT_S, GROK_MIN_VERSION, GROK_OWN_TOOL_NAMES, GROK_VERSION_LINE,
-  GROK_VERSION_MAX_BYTES, GROK_VERSION_TIMEOUT_MS, grokStartArgs,
+  GROK_SHELL, GROK_VERSION_MAX_BYTES, GROK_VERSION_TIMEOUT_MS, grokStartArgs,
 } from "./grok-contract.js";
 import type { GrokErrorCode } from "./grok-errors.js";
 import { GROK_HOOK_ALLOW, GROK_HOOK_DENY, GROK_LOOKUP_TOOL, grokGuardFiles, hookCommand } from "./grok-guard.js";
-import type { GrokWorkspace } from "./grok-workspace.js";
+import type { GrokCommandFolders, GrokWorkspace } from "./grok-workspace.js";
 import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
 
-const SHELL = "/bin/sh";
 const INSTALL_FOLDERS = [[".local", "bin"], [".grok", "bin"]] as const;
 const TRUST = { allowHomebrewCaskroom: GROK_HOMEBREW_CASK };
 const MAX_HOOKS_FILE_BYTES = 64 * 1024;
@@ -30,9 +29,6 @@ export type GrokStartFault = LayoutFault | Extract<GrokErrorCode, "controls_unav
 type ProcessFault = "process_exited" | "acp_protocol" | "start_failed";
 export type GrokProcess = CliProcess<ProcessFault> & { readonly pid: number | undefined };
 export interface GrokInstall { readonly binaryPath: string }
-/** The private folders of one command of the program. */
-export type GrokFolders = Pick<GrokWorkspace, "cwd" | "tmp">;
-
 export interface GrokRunnerIo {
   readonly env: Readonly<NodeJS.ProcessEnv>;
   /** The home folder of the user. Two install folders are below it. */
@@ -48,7 +44,7 @@ export interface GrokRunnerIo {
 
 export interface GrokRunner {
   readonly checkLayout: () => Result<GrokInstall, LayoutFault>;
-  readonly checkVersion: (folders: GrokFolders, signal?: AbortSignal) =>
+  readonly checkVersion: (folders: GrokCommandFolders, signal?: AbortSignal) =>
     Promise<Result<GrokInstall & { readonly version: string }, GrokStartFault>>;
   /** Check the program and the guard, then start the program for this workspace. */
   readonly start: (workspace: GrokWorkspace, signal?: AbortSignal) => Promise<Result<GrokProcess, GrokStartFault>>;
@@ -160,7 +156,7 @@ export const createGrokRunner = (binaryPath: string | undefined, io: GrokRunnerI
 
   const passes = async ({ command, event, code, output }: HookCase, cwd: string, env: Readonly<NodeJS.ProcessEnv>,
     signal?: AbortSignal): Promise<boolean> => {
-    const child = launch(SHELL, ["-c", command], cwd, env);
+    const child = launch(GROK_SHELL, ["-c", command], cwd, env);
     if (!child.ok) return false;
     child.value.stdin.end(event);
     const said = await readCliAnyExitOutput<ProcessFault | "guard_failed" | "relay_shutting_down">(child.value, {

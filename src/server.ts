@@ -49,7 +49,7 @@ import { createKimiHandler } from "./kimi-handler.js";
 import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
 import type { IncomingMessage, OutgoingHttpHeader, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import { Server as NetServer, type Socket } from "node:net";
@@ -113,6 +113,7 @@ import { GROK_ERRORS } from "./grok-errors.js";
 import { createGrokGuard, type GrokGuard } from "./grok-guard.js";
 import { createGrokBridge, createGrokLeg, GROK_MCP_PATH, replyGrokFailure,
   type GrokLegError, type GrokLegRuntime } from "./grok-leg.js";
+import type { GrokCommandDeps } from "./grok-doctor.js";
 import { createGrokRunner, type GrokRunnerIo } from "./grok-runner.js";
 import { grokRouteReport } from "./grok-models.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
@@ -424,6 +425,7 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
     lstat: (path) => lstat(path),
     agyRunner: (binaryPath) => resolveLiveAgy(binaryPath, env),
     devin: liveDevinCommandDeps(homedir(), env),
+    grokRunner: (binaryPath) => liveGrokRunner(binaryPath, { home: homedir(), env }),
   };
 };
 
@@ -762,6 +764,19 @@ export const liveGrokRunner = (binaryPath: string | undefined, io: Omit<GrokServ
   groups?: ReturnType<typeof createCliGroupOwner>) => createGrokRunner(binaryPath, {
   ...io, spawn: io.spawn ?? spawnCli, fs: liveAcpBinaryFs(),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", ...(groups === undefined ? {} : { groups }),
+});
+
+const isExecutableFile = (path: string): boolean => {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch { return false; }
+};
+
+/** The Grok checks of the text doctor. */
+export const liveGrokCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEnv>): GrokCommandDeps => ({
+  stateDir: subswitchStatePath(env, home), runner: (binaryPath) => liveGrokRunner(binaryPath, { home, env }),
+  executable: isExecutableFile,
 });
 
 type GrokProviderDeps = Partial<AcpPrepareTest<GrokPrepared, GrokLegError>> & {

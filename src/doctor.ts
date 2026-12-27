@@ -9,6 +9,8 @@ import type { DevinCommandDeps } from "./devin-runner.js";
 import { DEVIN_SYSTEM_FILE, inspectDevin, inspectDevinLayout } from "./devin-sign-in.js";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
+import { inspectGrok, type GrokCommandDeps, type GrokInspection } from "./grok-doctor.js";
+import { GROK_ERRORS } from "./grok-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
 import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
@@ -86,9 +88,9 @@ export type DoctorAuthInspection =
   | { readonly kind: "agy-off" }
   | { readonly kind: "agy-auto"; readonly layout: AgyLayout }
   | { readonly kind: "devin-off" }
-  | { readonly kind: "grok-off" }
   | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
   | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>> }
+  | GrokInspection
   | { readonly kind: "removed" }
   | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
@@ -290,8 +292,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
     if (kind === "auto") return { kind: "devin-auto", layout: inspectDevinLayout(slice, io.devin) };
     return { kind: "devin", check: await inspectDevin(slice, io.devin) };
   },
-  // The route takes no request, so doctor reads nothing for it.
-  grok: async () => ({ kind: "grok-off" }),
+  grok: (slice, io) => inspectGrok(providerState("grok", slice).kind, slice, io.grok),
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
@@ -450,6 +451,7 @@ export interface DoctorIO {
   readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
   readonly agy?: AgyDoctorDeps;
   readonly devin?: DevinCommandDeps;
+  readonly grok?: GrokCommandDeps;
   readonly ollama?: OllamaDoctorDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
@@ -530,6 +532,40 @@ const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readon
   return lines;
 };
 
+/** The result of one provider check. */
+interface ProviderCheck {
+  readonly lines: readonly string[];
+  readonly failed: boolean;
+  readonly credentialUsable: boolean;
+}
+
+/** A path or a name of the user, on one line. */
+const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
+
+/** The Grok rows. Only a configured route can fail the check. */
+export const grokCheck = (inspection: GrokInspection, color: boolean): ProviderCheck => {
+  const pc = createColors(color);
+  const fail = (text: string): string => pc.red(`FAIL (${text})`);
+  const check = (lines: readonly string[], failed = false): ProviderCheck => ({ lines, failed, credentialUsable: false });
+  if (inspection.kind === "grok-off") {
+    return check([row("grok auth:", pc.dim("not turned on") + " (set `providers.grok.enabled` to `true`)")]);
+  }
+  const needs = `the tool guard of Subswitch needs ${inspection.missing.join(", ")}`;
+  const guard = (value: string): readonly string[] => inspection.missing.length === 0 ? [] : [row("grok guard:", value)];
+  if (inspection.kind === "grok-auto") {
+    const { layout } = inspection;
+    const found = layout.ok ? "program found; sign-in not checked" : GROK_ERRORS[layout.error].text;
+    return check([row("grok auth:", `${pc.dim("auto (no block)")}; ${found}`), ...guard(pc.yellow(`WARN (${needs})`))]);
+  }
+  const { binaryPath, version, missing } = inspection;
+  const program = !version.ok && version.error === "state_in_repository"
+    ? [row("grok state:", fail(GROK_ERRORS[version.error].text))]
+    : [row("grok.binary:", binaryPath === undefined ? "unavailable" : quotedLabel(binaryPath)),
+      row("grok version:", version.ok ? pc.green(version.value.version) : fail(GROK_ERRORS[version.error].text)),
+      row("grok sign-in:", "not checked")];
+  return check([...program, ...guard(fail(needs))], !version.ok || missing.length > 0);
+};
+
 /**
  * Run all doctor checks and write output to io.write.
  * Returns 0 if all checks passed, 1 if any check failed. (applies PF-006)
@@ -569,14 +605,13 @@ export const runDoctor = async (
   const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
-  const acpRoutes = ["agy", "devin"] as const;
+  const acpRoutes = ["agy", "devin", "grok"] as const;
   const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases, isRemoved: isRemovedProvider,
     isDisabled: id => acpRoutes.some(route => route === id && !directProviderState(config, route).requestable) });
   for (const line of aliasLines) {
     io.write(`    ${line}`);
   }
 
-  const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
   const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
   for (const alias of config.rejectedProjectAliases ?? []) {
     aliasWarning(`${quotedLabel(alias)} — ${PROJECT_ALIAS_REJECTED}`);
@@ -610,11 +645,6 @@ export const runDoctor = async (
   //
   // Each check RETURNS its output instead of writing it, so N concurrent checks
   // cannot interleave — rows are written afterwards in PROVIDER_IDS order.
-  interface ProviderCheck {
-    readonly lines: readonly string[];
-    readonly failed: boolean;
-    readonly credentialUsable: boolean;
-  }
 
   const fieldRow = ({ label, value, pass }: DoctorAuthField): string => row(label, pass === true ? passStr(value) : value);
 
@@ -717,10 +747,7 @@ export const runDoctor = async (
         lines: [row("devin auth:", pc.dim("not turned on") + " (set `providers.devin.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
-      case "grok-off": return {
-        lines: [row("grok auth:", pc.dim("not turned on") + " (set `providers.grok.enabled` to `true`)")],
-        failed: false, credentialUsable: false,
-      };
+      case "grok-off": case "grok-auto": case "grok": return grokCheck(inspection, io.color);
       case "devin-auto": {
         const { layout } = inspection;
         const found = layout.ok ? "program found; sign-in not checked" : devinErrorReply(layout.error).text;
@@ -900,9 +927,12 @@ export const runDoctor = async (
   // ACP pins depend on opt-in, not on sign-in or a local start check.
   const pinProviders = new Set(providersWithCredentials);
   for (const id of acpRoutes) if (directProviderState(config, id).requestable) pinProviders.add(id);
+  // A project pin to one of these routes sends workspace content to a plan of the user.
+  const planProviders = new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id));
+  if (directProviderState(config, "grok").requestable) planProviders.add("grok");
   const agentFindings = checkAgentModels(fileTexts, table, pinProviders,
     cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
-    new Set(projectFiles), new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id)));
+    new Set(projectFiles), planProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"

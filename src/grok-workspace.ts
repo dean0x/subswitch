@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import {
-  prepareAcpWorkspaces, workspaceClock, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
+  prepareAcpWorkspaces, withAcpCommandFolders, workspaceClock, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
 } from "./acp-workspace.js";
 import { checkDevinState } from "./devin-workspace.js";
 import { GROK_GUARD_PATH, GROK_HOOK_LIMIT_S } from "./grok-contract.js";
@@ -29,6 +29,8 @@ export interface GrokWorkspace {
   readonly guard: GrokGuardRecord;
 }
 
+export type GrokCommandFolders = Pick<GrokWorkspace, "cwd" | "tmp">;
+
 export type GrokWorkspaces = Omit<AcpWorkspaces<GrokWorkspace, Cause>, "check" | "checkedRoot"> & {
   readonly checkControls: AcpWorkspaces<GrokWorkspace, Cause>["check"];
   /** Wait until Grok ran the start hook of this workspace. Send no prompt before that. */
@@ -55,6 +57,16 @@ const guardFiles = (folder: string, port: number, secret: string, replyValue: st
     { path: reply, content: Buffer.from(`${replyValue}\n`) }];
 };
 
+type GrokControls = ReturnType<AcpWorkspaceProfile<GrokWorkspace, Cause>["prepare"]>;
+type CheckState = Extract<GrokControls, { ok: true }>["value"]["checkState"];
+
+const checkState: CheckState = (state) => {
+  const checked = checkDevinState(state);
+  if (checked.ok) return checked;
+  return checked.error.code === "state_in_repository"
+    ? err({ code: "controls_unavailable", cause: "state_in_repository" }) : unsafe;
+};
+
 const profile = (port: number, guard: GrokGuard, maxHeldCalls: number): AcpWorkspaceProfile<GrokWorkspace, Cause> => ({
   providerFolder: "grok",
   folders: [
@@ -63,12 +75,7 @@ const profile = (port: number, guard: GrokGuard, maxHeldCalls: number): AcpWorks
   ],
   contentMismatch: "config_changed",
   prepare: () => ok({
-    checkState: (state) => {
-      const checked = checkDevinState(state);
-      if (checked.ok) return checked;
-      return checked.error.code === "state_in_repository"
-        ? err({ code: "controls_unavailable", cause: "state_in_repository" }) : unsafe;
-    },
+    checkState,
     createWorkspace: (root, bridgeName) => ok({
       bridgeName, cwd: join(root, "work"), pluginDir: join(root, "plugin"), tmp: join(root, "tmp"),
       faultDirs: { drop: join(root, "fault-drop"), silent: join(root, "fault-silent"), wrong: join(root, "fault-wrong") },
@@ -85,6 +92,27 @@ const profile = (port: number, guard: GrokGuard, maxHeldCalls: number): AcpWorks
     check: () => ok(undefined),
   }),
 });
+
+/** The folders of one command of the program. A command has no guard and no pinned file. */
+const commandProfile: AcpWorkspaceProfile<GrokCommandFolders, Cause> = {
+  providerFolder: "grok",
+  folders: [{ path: "work", mode: 0o500 }, { path: "tmp", mode: 0o700 }],
+  contentMismatch: "config_changed",
+  prepare: () => ok({
+    checkState,
+    createWorkspace: (root) => ok({ cwd: join(root, "work"), tmp: join(root, "tmp") }),
+    pinnedFiles: () => ok([]),
+    check: () => ok(undefined),
+  }),
+};
+
+export const withGrokCommandFolders = async <T, E>(
+  stateDir: string, run: (folders: GrokCommandFolders) => Promise<Result<T, E>>,
+): Promise<Result<T, GrokWorkspaceFault | E>> => {
+  const outside = checkDevinState(stateDir);
+  return outside.ok
+    ? withAcpCommandFolders(stateDir, () => prepareAcpWorkspaces(stateDir, "commands", commandProfile), run) : outside;
+};
 
 const confirmHooks = async ({ guard }: GrokWorkspace, clock: NonNullable<AcpWorkspaceOptions["clock"]>):
 Promise<Result<void, typeof unconfirmed.error>> => {
