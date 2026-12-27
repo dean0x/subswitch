@@ -26,6 +26,7 @@ export interface GrokFakeCall {
 /** One thing that a prompt does. */
 export type GrokFakeStep =
   | { readonly do: "say"; readonly text: string }
+  | { readonly do: "think"; readonly text: string }
   | ({ readonly do: "call" } & GrokFakeCall)
   /** Calls of one tool window. */
   | { readonly do: "calls"; readonly calls: readonly GrokFakeCall[] }
@@ -220,6 +221,7 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
   const play = async (step: GrokFakeStep): Promise<object | "open" | undefined> => {
     switch (step.do) {
       case "say": say(step.text); return undefined;
+      case "think": update("agent_thought_chunk", { content: { type: "text", text: step.text } }); return undefined;
       case "call": await (await clientCall(step))(); return undefined;
       case "calls": {
         const runs: (() => Promise<void>)[] = [];

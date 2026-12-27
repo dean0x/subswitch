@@ -15,7 +15,7 @@ import { publishRelayRecord, readRelayRecord, readRelayRecordForOwner, relayFold
 import { actionControlPath, publishActionControl, readActionControlOwner, stageActionControl } from "../../src/routing/action-control.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
-import { buildTestDeps } from "../helpers/server-deps.js";
+import { buildTestDeps, preparedDevin } from "../helpers/server-deps.js";
 import { agyRelayFixture, agyRequest } from "../helpers/agy-relay-fixture.js";
 import { loadConfig } from "../../src/config.js";
 import { bounded, cli, deferred, freePort, get, handoverFixture, launch, scratchHome } from "../helpers/relay-handover-process.js";
@@ -437,18 +437,18 @@ it("restores only a child-owned or absent action control file", async (t) => {
 });
 
 for (const pending of [false, true]) {
-  it(`TP-140: handover protects overlapping workspaces from ${pending ? "a pending" : "the first"} Cursor start`, async (t) => {
+  it(`TP-140: handover protects overlapping workspaces from ${pending ? "a pending" : "the first"} Devin start`, async (t) => {
     const stateDir = await scratch(t);
     const prepared = new Server();
     const configPath = join(stateDir, "fixture.json");
-    const config = loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => JSON.stringify({ ...offline, providers: { cursor: {} } }) });
+    const config = loadConfig({ configPath, globalConfigPath: false, env: {}, readFile: () => JSON.stringify({ ...offline, providers: { devin: {} } }) });
     assert.ok(config.ok);
-    const deps = value(buildTestDeps(config.value.config, noopLogger, { providerDeps: { cursor: {
-      async prepare() {
+    const deps = value(buildTestDeps(config.value.config, noopLogger, { providerDeps: { devin: {
+      async prepare(_port, _binaryPath, sweep) {
         const resume = pending ? once(prepared, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
         prepared.emit("ready");
         await resume;
-        return ok({ stateDir, runnerFor: () => ({ start: () => err("binary_missing") }) });
+        return preparedDevin(stateDir, sweep);
       },
     } } }));
     const server = createProxyServer(deps);
@@ -458,7 +458,7 @@ for (const pending of [false, true]) {
     assert.ok(address && typeof address === "object");
     const send = () => fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
       method: "POST", signal: AbortSignal.timeout(4000), headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
+      body: JSON.stringify({ model: "devin:swe-1-6-slow", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
     });
     const ready = pending ? once(prepared, "ready", { signal: AbortSignal.timeout(3000) }) : undefined;
     const reply = pending ? send() : undefined;
@@ -466,14 +466,13 @@ for (const pending of [false, true]) {
     await ready;
     const rig = fixture({ disableSweep: deps.disableCursorSweep });
     rig.parent.start();
-    const workspace = join(stateDir, "cursor", String(address.port), "11111111-1111-4111-8111-111111111111");
-    const configDir = join(stateDir, "cursor-config", String(address.port), "11111111-1111-4111-8111-111111111111");
-    for (const path of [workspace, configDir]) await mkdir(path, { mode: 0o700, recursive: true });
+    const workspace = join(stateDir, "devin", String(address.port), "11111111-1111-4111-8111-111111111111");
+    await mkdir(workspace, { mode: 0o700, recursive: true });
     prepared.emit("resume");
     const response = await (reply ?? send());
     assert.equal(response.status, 503);
     await response.text();
-    for (const path of [workspace, configDir]) assert.ok((await lstat(path)).isDirectory());
+    assert.ok((await lstat(workspace)).isDirectory());
     rig.childExit();
   });
 }

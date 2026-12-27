@@ -1,21 +1,18 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
-import type { CursorRunner } from "../../src/cursor-runner.js";
 import type { KimiTokenRecord } from "../../src/kimi-native-store.js";
-import { ok } from "../../src/result.js";
 import type { ProviderDeps } from "../../src/server.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
-import { assistant, init, result, thinking } from "../fixtures/cursor-events.js";
 import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { cleanUp } from "../helpers/clean-up.js";
-import { signedInProcess } from "../helpers/cursor-fake-agent.js";
+import { writeFakeGrok } from "../helpers/grok-fake-acp.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 const TEXT = "Visible reply sentinel";
@@ -84,24 +81,19 @@ const together = async (t: TestContext): Promise<LegFixture> => {
   } };
 };
 
-const cursor = async (t: TestContext): Promise<LegFixture> => {
-  const root = await privateFolder(t);
-  const stateDir = join(root, "state");
-  const entryPath = join(root, "entry.js");
-  await mkdir(stateDir, { mode: 0o700 });
-  await writeFile(entryPath, "// Fixture entry.\n");
-  const events = [init, thinking(THOUGHT), assistant(TEXT), result].map(event => `${JSON.stringify(event)}\n`);
-  const runner: CursorRunner = { start: ({ kind }) => {
-    if (kind === "status") return ok(signedInProcess());
-    return ok({
-      stdin: new Writable({ write(_chunk, _encoding, done) { done(); } }),
-      stdout: Readable.from(kind === "run" ? events : []),
-      stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup: () => {},
-    });
-  } };
-  return { model: "cursor:composer-2.5", providers: { cursor: {} }, providerDeps: {
-    cursor: { prepare: async () => ok({ stateDir, entryPath, runnerFor: () => runner }) },
-  } };
+const grok = async (t: TestContext): Promise<LegFixture> => {
+  const home = await privateFolder(t);
+  const bin = join(home, "programs");
+  await mkdir(bin, { mode: 0o700 });
+  await writeFakeGrok(bin, { turns: [[{ do: "think", text: THOUGHT }, { do: "say", text: TEXT }]] });
+  return { model: "grok:grok", providers: {}, providerDeps: { grok: { io: {
+    home, env: { PATH: bin, HOME: home, XDG_CACHE_HOME: home },
+    spawn: (file, args, { cwd, env }) => {
+      assert.ok(file === "/bin/sh" || file.startsWith(`${home}/`), `A test must not start ${file}`);
+      return spawn(file, args, { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+        timeout: 15_000, killSignal: "SIGKILL" });
+    },
+  } } } };
 };
 
 const Block = z.object({ type: z.string(), text: z.string().optional() });
@@ -142,7 +134,7 @@ const assertAggregate = async (response: Response) => {
   for (const block of message.content) assertNoThinking(block.type);
 };
 
-for (const [leg, start] of Object.entries({ codex, kimi, together, cursor })) {
+for (const [leg, start] of Object.entries({ codex, kimi, together, grok })) {
   for (const stream of [true, false]) {
     test(`${leg} keeps reasoning out of the ${stream ? "stream" : "aggregate"} Messages reply`, async t => {
       const { model, providers, providerDeps } = await start(t);

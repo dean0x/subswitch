@@ -7,7 +7,6 @@ import { it } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { loadConfig, type LoadConfigResult } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
-import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
 import { noopLogger } from "../../src/logger.js";
 import type { OllamaRuntime } from "../../src/ollama-runtime.js";
 import type { ProviderHandler } from "../../src/provider-handler.js";
@@ -15,7 +14,7 @@ import { createProviderLifecycle } from "../../src/provider-lifecycle.js";
 import { err, ok, type Result } from "../../src/result.js";
 import { createProxyServer, listenServer, liveAgyDoctorDeps } from "../../src/server.js";
 import { hookFileFs } from "../helpers/agy-hook-files.js";
-import { buildTestDeps, refusingProviderDeps } from "../helpers/server-deps.js";
+import { buildTestDeps, preparedDevin, refusingProviderDeps } from "../helpers/server-deps.js";
 
 function value<T, E>(result: Result<T, E>): T {
   assert.ok(result.ok);
@@ -32,10 +31,8 @@ function fixture(ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">) {
       close: async () => { events.push(`close ${revision}`); },
     }),
   });
-  const lifecycle = createProviderLifecycle(ownedPort => ({
-    ownedPort,
-    close: async () => { events.push("close Cursor"); },
-  }), undefined, ollama);
+  const lifecycle = createProviderLifecycle((): never => assert.fail("No test makes this slot"), undefined, ollama,
+    ownedPort => ({ ownedPort, close: async () => { events.push("close Devin"); } }));
   const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
     handleMessages: async () => undefined, handleCountTokens: () => {},
   }) };
@@ -86,21 +83,22 @@ it("keeps a Z.ai instance until the last holder releases it after the route turn
   await lifecycle.shutdown();
 });
 
-it("keeps Cursor outside the cap and defers a replacement until a retired instance closes", async () => {
+it("keeps a program route outside the cap and defers a replacement until a retired instance closes", async () => {
   const { events, lifecycle, spec, together } = fixture();
-  const replace = (revision: number, cursor = false) => lifecycle.replace({ kimi: spec(revision), together }, cursor);
+  const replace = (revision: number, devin = false) =>
+    lifecycle.replace({ kimi: spec(revision), together }, false, false, undefined, devin);
   const releases = Array.from({ length: 33 }, (_, i) => value(replace(i)).acquire());
   assert.deepEqual(replace(33, true), err("deferred"));
-  assert.deepEqual({ cursor: lifecycle.cursor }, { cursor: undefined });
+  assert.deepEqual({ devin: lifecycle.devin }, { devin: undefined });
   lifecycle.recordBoundPort(3159);
   value(replace(32, true));
-  const cursor = lifecycle.cursor;
-  assert.ok(cursor);
-  assert.equal(cursor.ownedPort(), 3159);
+  const devin = lifecycle.devin;
+  assert.ok(devin);
+  assert.equal(devin.ownedPort(), 3159);
   value(replace(32));
-  assert.equal(lifecycle.cursor, cursor);
+  assert.equal(lifecycle.devin, devin);
   value(replace(32, true));
-  assert.equal(lifecycle.cursor, cursor);
+  assert.equal(lifecycle.devin, devin);
   assert.deepEqual(events, []);
 
   const release = releases[0];
@@ -114,7 +112,7 @@ it("keeps Cursor outside the cap and defers a replacement until a retired instan
   assert.equal(lifecycle.shutdown(), close);
   await close;
   for (const release of releases) release();
-  assert.deepEqual(events.sort(), ["close Cursor", ...Array.from({ length: 34 }, (_, i) => `close ${i}`)].sort());
+  assert.deepEqual(events.sort(), ["close Devin", ...Array.from({ length: 34 }, (_, i) => `close ${i}`)].sort());
   assert.deepEqual(replace(33, true), err("deferred"));
 });
 
@@ -162,17 +160,17 @@ it("keeps an active agy relay workspace when doctor prepares its own", async (t)
 });
 
 for (const pending of [false, true]) {
-  it(`preserves Cursor workspaces when the sweep stops before a ${pending ? "pending" : "late"} start`, async (t) => {
+  it(`preserves Devin workspaces when the sweep stops before a ${pending ? "pending" : "late"} start`, async (t) => {
     const stateDir = await mkdtemp(join(tmpdir(), "provider-sweep-"));
     t.after(() => rm(stateDir, { recursive: true, force: true }));
     const input = new EventEmitter();
-    const config = parsed({ providers: { cursor: pending ? {} : { enabled: false } } });
-    const deps = value(buildTestDeps(config.config, noopLogger, { providerDeps: { cursor: {
-      async prepare() {
+    const config = parsed({ providers: { devin: pending ? {} : { enabled: false } } });
+    const deps = value(buildTestDeps(config.config, noopLogger, { providerDeps: { devin: {
+      async prepare(_port, _binaryPath, sweep) {
         const resume = pending ? once(input, "resume", { signal: AbortSignal.timeout(3000) }) : undefined;
         input.emit("prepare");
         await resume;
-        return ok({ stateDir, runnerFor: () => ({ start: () => err("binary_missing") }) });
+        return preparedDevin(stateDir, sweep);
       },
     } } }));
     let snapshot = deps.initialSnapshot;
@@ -186,44 +184,36 @@ for (const pending of [false, true]) {
     const address = server.address();
     assert.ok(address && typeof address === "object");
     assert.notEqual(address.port, 4141);
-    const pair = [join(stateDir, "cursor", String(address.port), "11111111-1111-4111-8111-111111111111"),
-      join(stateDir, "cursor-config", String(address.port), "11111111-1111-4111-8111-111111111111")];
-    for (const path of pair) await mkdir(path, { mode: 0o700, recursive: true });
+    const stale = join(stateDir, "devin", String(address.port), "11111111-1111-4111-8111-111111111111");
+    await mkdir(stale, { mode: 0o700, recursive: true });
     const send = () => fetch(`http://127.0.0.1:${address.port}/v1/messages`, {
       method: "POST", signal: AbortSignal.timeout(4000), headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
+      body: JSON.stringify({ model: "devin:swe-1-6-slow", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
     });
     const prepared = pending ? once(input, "prepare", { signal: AbortSignal.timeout(3000) }) : undefined;
     const reply = pending ? send() : undefined;
     await prepared;
     deps.disableCursorSweep();
     if (pending) input.emit("resume");
-    else snapshot = value(deps.buildReloadSnapshot(parsed({ providers: { cursor: {} } }), config, snapshot));
+    else snapshot = value(deps.buildReloadSnapshot(parsed({ providers: { devin: {} } }), config, snapshot));
     const response = await (reply ?? send());
     assert.equal(response.status, 503);
     await response.text();
-    for (const path of pair) assert.equal((await lstat(path)).isDirectory(), true);
+    assert.equal((await lstat(stale)).isDirectory(), true);
   });
 }
 
-it("starts Cursor on the owned port at the first valid request and keeps its record when off", async (t) => {
+it("starts Devin on the owned port at the first valid request and keeps its record when off", async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), "provider-lifecycle-"));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const entryPath = join(stateDir, "cursor-mcp.js");
-  await writeFile(entryPath, "// Fake Cursor MCP entry.");
-  const first = parsed({ providers: { cursor: { enabled: false } } });
+  const first = parsed({ providers: { devin: { enabled: false } } });
   const events: string[] = [];
   const preparedPorts: number[] = [];
-  let workspacePreparations = 0;
   const built = buildTestDeps(first.config, { log: (_level, event) => events.push(event) }, {
-    providerDeps: { cursor: {
-      prepare: async (port) => {
+    providerDeps: { devin: {
+      prepare: async (port, _binaryPath, sweep) => {
         preparedPorts.push(port);
-        return ok({ stateDir, entryPath, runnerFor: () => ({ start: () => err("binary_missing") }) });
-      },
-      prepareWorkspaces: (...args: Parameters<typeof prepareCursorWorkspaces>) => {
-        workspacePreparations++;
-        return prepareCursorWorkspaces(...args);
+        return preparedDevin(stateDir, sweep);
       },
     } },
   });
@@ -231,8 +221,8 @@ it("starts Cursor on the owned port at the first valid request and keeps its rec
   const deps = built.value;
   let snapshot = deps.initialSnapshot;
   let previousFile = first;
-  const reload = (cursor: object | undefined) => {
-    const candidate = parsed({ providers: { cursor } });
+  const reload = (devin: object | undefined) => {
+    const candidate = parsed({ providers: { devin } });
     const result = deps.buildReloadSnapshot(candidate, previousFile, snapshot);
     assert.ok(result.ok);
     previousFile = candidate;
@@ -255,33 +245,31 @@ it("starts Cursor on the owned port at the first valid request and keeps its rec
   const send = async (path = "/v1/messages/count_tokens") => {
     const reply = await fetch(`${url}${path}`, {
       method: "POST", signal: AbortSignal.timeout(3000), headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
+      body: JSON.stringify({ model: "devin:swe-1-6-slow", max_tokens: 16, messages: [{ role: "user", content: "Fixture." }] }),
     });
     await reply.text();
     return reply.status;
   };
 
-  const invalid = parsed({ anthropic: { baseUrl: "https://different.invalid" }, providers: { cursor: {} } });
+  const invalid = parsed({ anthropic: { baseUrl: "https://different.invalid" }, providers: { devin: {} } });
   assert.deepEqual(deps.buildReloadSnapshot(invalid, first, snapshot), err("host"));
   assert.deepEqual(preparedPorts, []);
-  const on = reload({ maxConcurrentRuns: 1, allowPaidModels: false });
+  const on = reload({ maxLiveProcesses: 1 });
   assert.equal(await send(), 200);
   assert.deepEqual(preparedPorts, []);
   assert.equal(await send("/v1/messages"), 503);
   assert.deepEqual(preparedPorts, [address.port]);
-  assert.equal(workspacePreparations, 1);
   reload({ enabled: false });
   assert.equal(await send(), 400);
   assert.deepEqual(events.filter(event => event === "config_restart_required"), []);
 
-  const again = reload({ maxConcurrentRuns: 2, binaryPath: "/unused/fixture", allowPaidModels: true });
+  const again = reload({ maxLiveProcesses: 2, binaryPath: "/unused/fixture", aliases: { quick: "swe-1-6-slow" } });
   assert.equal(await send(), 200);
-  assert.equal(again.providers.cursor.close, on.providers.cursor.close);
-  assert.equal(again.config.providers.cursor.maxConcurrentRuns, 1);
-  assert.equal(again.config.providers.cursor.binaryPath, undefined);
-  assert.equal(again.config.providers.cursor.allowPaidModels, true);
+  assert.equal(again.providers.devin.close, on.providers.devin.close);
+  assert.equal(again.config.providers.devin.maxLiveProcesses, 1);
+  assert.equal(again.config.providers.devin.binaryPath, undefined);
+  assert.deepEqual(again.config.providers.devin.aliases, { quick: "swe-1-6-slow" });
   assert.deepEqual(preparedPorts, [address.port]);
-  assert.equal(workspacePreparations, 1);
   assert.deepEqual(events.filter(event => event === "config_restart_required"), ["config_restart_required"]);
   const health = await fetch(`${url}/__subswitch/health`, { signal: AbortSignal.timeout(3000) });
   const body: unknown = await health.json();

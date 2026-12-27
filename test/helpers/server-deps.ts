@@ -1,4 +1,4 @@
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { buildDeps, type ProviderDepsById } from "../../src/server.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import type { KimiNativeStore } from "../../src/kimi-native-store.js";
@@ -86,6 +86,12 @@ export const refusingProviderDeps = (refused: string[]) => ({
   } },
   ollama: refusingOllamaDeps(refused),
 } satisfies ProviderDepsById);
+
+/** A prepared Devin start whose program is missing. The real workspaces and their sweep run below `stateDir`. */
+export const preparedDevin = (stateDir: string, sweep: () => boolean) => ok({
+  stateDir, workspaceOptions: { sweep }, runner: { start: async () => err({ code: "binary_missing" as const }) },
+  processIdentity: { startTime: async () => err("query_failed" as const), gone: () => true },
+});
 
 export const missingCursorBinaryDeps = {
   prepare: async () => err("binary_missing"),

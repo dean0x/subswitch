@@ -986,13 +986,13 @@ it("refuses an over-cap prompt without starting agy", async (t) => {
   assert.deepEqual(relay.prepares, []);
 });
 
-it("refuses unsupported agy input without a Cursor billing check and counts tokens locally", async (t) => {
-  let billing = 0;
-  const relay = await agyRelayFixture(t, {}, { onCursorBilling: () => { billing++; } });
+it("refuses unsupported agy input with no call of another route and counts tokens locally", async (t) => {
+  let otherCalls = 0;
+  const relay = await agyRelayFixture(t, {}, { onOtherRoute: () => { otherCalls++; } });
   const base = toolOpening();
-  // Positive control: a routed Cursor request reaches the same billing spy.
-  await (await relay.post({ ...base, model: "cursor:composer-2-5" })).text();
-  assert.equal(billing, 1);
+  // Positive control: a request for the other route reaches the spy.
+  await (await relay.post({ ...base, model: "grok:grok" })).text();
+  assert.equal(otherCalls, 1);
   for (const [fields, unsupported] of [
     [{ tool_choice: { type: "tool", name: "Read" } }, "forced tool choice"],
     [{ messages: [{ role: "user", content: [{ type: "image" }] }] }, "images"],
@@ -1008,7 +1008,7 @@ it("refuses unsupported agy input without a Cursor billing check and counts toke
   const count = await relay.post(base, "/count_tokens");
   assert.equal(count.status, 200);
   assert.deepEqual(await count.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(base)) / 4) });
-  assert.equal(billing, 1);
+  assert.equal(otherCalls, 1);
   assert.deepEqual(relay.refusedStoreCalls, []);
   assert.equal(relay.starts, 0);
 });
