@@ -68,8 +68,18 @@ it("TP-20 refuses a bridge call with an extra or a missing key", async (t) => {
 
 it("TP-20 refuses a wrapper that does not name the same tool", async (t) => {
   const { record, ask } = await chat(t);
-  for (const name of [`${BRIDGE}__Read`, "Bash", `mcp__${BASH}`, `${OTHER}__Bash`, `${BASH} `, 1, null]) {
+  for (const name of [`${BRIDGE}__Read`, `mcp__${BRIDGE}__Read`, "Bash", `mcp__mcp__${BASH}`, `${OTHER}__Bash`, `mcp__${OTHER}__Bash`,
+    `${BASH} `, 1, null]) {
     refused(record, await ask(BASH, { tool_name: name, tool_input: {} }), String(name));
+  }
+  assert.equal(record.take("Bash", {}), false);
+});
+
+it("allows both spellings of the same tool in the wrapper", async (t) => {
+  const { record, ask } = await chat(t);
+  for (const name of [BASH, `mcp__${BASH}`]) {
+    assert.ok(allowed(record, await ask(BASH, wrapped({ command: "true" }, name))), name);
+    assert.equal(record.take("Bash", { command: "true" }), true, name);
   }
 });
 
@@ -339,8 +349,6 @@ it("TP-30 gives each fault record no reply value and removes it after the test",
   const { drop, silent, wrong } = record.keys.faults;
   assert.deepEqual(await send(body, { secret: wrong }), { status: 200, text: `{"decision":"allow"}` });
   await assert.rejects(send(body, { secret: drop }), TypeError);
-  const waiting = fetch(`http://127.0.0.1:1`, { signal: AbortSignal.timeout(1) }).catch(() => "no server");
-  await waiting;
   const held = send(body, { secret: silent });
   const first = await Promise.race([held.then(() => "answered", () => "ended"), send(body).then(() => "other")]);
   assert.equal(first, "other");

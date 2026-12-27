@@ -100,7 +100,9 @@ const permit = (event: ObjectValue, bridgeName: string, tools: ReadonlySet<strin
   }
   const prefix = `${bridgeName}__`, tool = name.slice(prefix.length);
   if (!name.startsWith(prefix) || !tools.has(tool)) return undefined;
-  if (!hasExactKeys(input, ["tool_name", "tool_input"]) || input.tool_name !== name) return undefined;
+  if (!hasExactKeys(input, ["tool_name", "tool_input"])) return undefined;
+  // Both spellings name the same tool of the same bridge.
+  if (input.tool_name !== name && input.tool_name !== `mcp__${name}`) return undefined;
   const inner = object(input.tool_input);
   // Grok can read the input of a call from a file that one of these keys names.
   if (inner === undefined || Object.hasOwn(inner, "file") || Object.hasOwn(inner, "tool_input_file")) return undefined;
