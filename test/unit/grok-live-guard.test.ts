@@ -78,3 +78,14 @@ it("lets a rehearsal lower a cap but never raise it", () => {
   assert.deepEqual(stops, ["prompts_cap"]);
   assert.equal(createBudget(() => {}, { starts: 0 }).admit("starts"), false);
 });
+
+for (const line of [" M e2e/gates/file.ts", "?? test/helpers/file.ts"]) {
+  it(`refuses a start with the change "${line}"`, () => {
+    const sha = "f".repeat(40), folder = line.slice(3, line.lastIndexOf("/"));
+    // Git shows a change only if the command names its folder.
+    const git = (changed: string) => (args: readonly string[]) => args[0] === "rev-parse" ? sha
+      : args[0] === "status" && args.includes("--untracked-files=all") && args.includes(folder) ? changed : "";
+    assert.equal(checkTree(sha, git("")), true);
+    assert.equal(checkTree(sha, git(line)), false);
+  });
+}

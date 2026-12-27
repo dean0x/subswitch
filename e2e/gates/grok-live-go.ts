@@ -42,7 +42,9 @@ export const consumeGo = (scratch: string): Result<void, GoError> => {
 };
 
 export const isSha = (sha: string): boolean => /^[0-9a-f]{40}$/u.test(sha);
+const CODE = ["src", "package-lock.json"], PROBE = ["e2e/gates", "test/helpers"];
+/** The code must be the code of the named commit. The code and the files of this check must have no open change. */
 export const checkTree = (sha: string, git: (args: readonly string[]) => string | undefined): boolean =>
   isSha(sha) && git(["rev-parse", "--verify", `${sha}^{commit}`])?.trim() === sha
-  && git(["diff", "--quiet", sha, "HEAD", "--", "src", "package-lock.json"]) === ""
-  && git(["status", "--porcelain=v1", "--untracked-files=all", "--", "src", "package-lock.json"]) === "";
+  && git(["diff", "--quiet", sha, "HEAD", "--", ...CODE]) === ""
+  && git(["status", "--porcelain=v1", "--untracked-files=all", "--", ...CODE, ...PROBE]) === "";
