@@ -1817,6 +1817,15 @@ describe("runDoctor — Grok route", () => {
     assert.equal(check.failed, false);
   });
 
+  for (const layout of ["binary_missing", "launcher_unverified"] as const) {
+    it(`gives no warning in auto about the guard programs with no usable Grok program: ${layout}`, async (t) => {
+      const { deps } = await grokDoctor(t, { layout, missing: grokTools });
+      const check = grokCheck(await inspectGrok("auto", grokBlock().config.providers.grok, deps), false);
+      assert.deepEqual(check.lines, [`  grok auth:`.padEnd(22) + `auto (no block); ${GROK_ERRORS[layout].text}`]);
+      assert.equal(check.failed, false);
+    });
+  }
+
   for (const [providers, rows] of [[{ grok: {} }, 1], [{ grok: { enabled: false } }, 0]] as const) {
     it(`names a project agent that uses the Grok plan: ${JSON.stringify(providers)}`, async (t) => {
       const { deps } = await grokDoctor(t);

@@ -555,7 +555,8 @@ export const grokCheck = (inspection: GrokInspection, color: boolean): ProviderC
   if (inspection.kind === "grok-auto") {
     const { layout } = inspection;
     const found = layout.ok ? "program found; sign-in not checked" : GROK_ERRORS[layout.error].text;
-    return check([row("grok auth:", `${pc.dim("auto (no block)")}; ${found}`), ...guard(pc.yellow(`WARN (${needs})`))]);
+    // With no usable program, a missing guard program has no effect on the user.
+    return check([row("grok auth:", `${pc.dim("auto (no block)")}; ${found}`), ...(layout.ok ? guard(pc.yellow(`WARN (${needs})`)) : [])]);
   }
   const { binaryPath, version, missing } = inspection;
   const program = !version.ok && version.error === "state_in_repository"
