@@ -84,7 +84,7 @@ const answer = (res: ServerResponse, status: number, body?: object, headers: Rec
 };
 
 type ReadFailure = "large" | "timeout" | "revoked" | "closed";
-const bodyBytes = (req: IncomingMessage, signal: AbortSignal): Promise<Result<Buffer, ReadFailure>> => {
+export const bodyBytes = (req: IncomingMessage, signal: AbortSignal): Promise<Result<Buffer, ReadFailure>> => {
   const cap = ACP_FIXED_LIMITS.maxMcpBodyBytes;
   if (signal.aborted) return Promise.resolve(err("revoked"));
   if (req.destroyed) return Promise.resolve(err("closed"));

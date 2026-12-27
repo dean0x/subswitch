@@ -67,7 +67,7 @@ export const checkDevinState = (stateDir: string): Result<void, StateFault> => {
 };
 
 export const devinHookFiles = (cwd: string) => ({ ready: join(dirname(cwd), "hook-ready"), blocked: join(dirname(cwd), "hook-blocked") });
-const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
+export const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 
 // The hook pattern has no lookahead. So list each point at which a name can differ from our MCP names.
 // No name here is the start of another one, and each name has only letters, digits and "_".
