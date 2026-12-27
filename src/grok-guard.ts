@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { bodyBytes } from "./acp-bridge.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import { isBridgeName } from "./acp-rpc.js";
+import { isBridgeName, parseJson } from "./acp-rpc.js";
 import { quoted } from "./devin-workspace.js";
 import { GROK_CURL, GROK_GREP, GROK_GUARD_PATH, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
 import type { Logger } from "./logger.js";
@@ -33,8 +33,11 @@ export const grokGuardFiles = (folder: string) => ({
 export const hookCommand = (folder: string, event: GrokHookEvent): string => {
   const { curl, reply } = grokGuardFiles(folder);
   const post = `${GROK_CURL} -q -K ${quoted(curl)} -H '${GROK_EVENT_HEADER}: ${event}'`;
-  return event === "SessionStart" ? `${post} -o /dev/null; exit 0`
-    : `${post} | ${GROK_GREP} -qxF -f ${quoted(reply)} && echo '${GROK_HOOK_ALLOW}' || { echo '${GROK_HOOK_DENY}'; exit 2; }`;
+  if (event === "SessionStart") return `${post} -o /dev/null; exit 0`;
+  // Check curl's exit first. The only valid answer has 64 hex digits and the three status digits 200.
+  return `answer=$(${post} --max-filesize 64 -w '%{http_code}') && [ "\${#answer}" = 67 ]`
+    + ` && printf '%s\\n' "\${answer%200}" | ${GROK_GREP} -qxF -f ${quoted(reply)}`
+    + ` && echo '${GROK_HOOK_ALLOW}' || { echo '${GROK_HOOK_DENY}'; exit 2; }`;
 };
 
 /** How a fault record behaves. The self-test of the hook command needs each of these transport faults. */
@@ -112,11 +115,6 @@ const permit = (event: ObjectValue, bridgeName: string, tools: ReadonlySet<strin
   return { call: { name: tool, input: inner } };
 };
 
-const readEvent = (body: Buffer): ObjectValue | undefined => {
-  try { return object(JSON.parse(body.toString("utf8"))); }
-  catch { return undefined; }
-};
-
 /** Keep the connection open. A close while a large body still arrives can lose the status. */
 const reply = (res: ServerResponse, status: number, text: string): void => {
   if (res.destroyed) return;
@@ -157,7 +155,7 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
     let tools: ReadonlySet<string> = new Set();
     let calls: Call[] = [];
     let chat: Entry | undefined;
-    let armed = false, started = false, requests = 0;
+    let armed = false, started = false, requests = 0, generation = 0;
 
     const decide = (event: ObjectValue): string => {
       const permitted = permit(event, bridgeName, tools);
@@ -176,6 +174,8 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
     const serve: Entry["serve"] = async (hook, req, res) => {
       if (requests >= maxHeldCalls + ACP_FIXED_LIMITS.mcpOpenRequestReserve) { reject(req, res, 429); return; }
       requests++;
+      // An upload can outlast the self-test or its prompt. Never carry it into the next one.
+      const owner = generation;
       try {
         const body = await bodyBytes(req, lifecycle.signal);
         if (!body.ok) {
@@ -183,8 +183,8 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
           return;
         }
         if (res.destroyed) return;
-        if (lifecycle.signal.aborted) { reply(res, 404, REFUSED); return; }
-        const event = readEvent(body.value);
+        if (lifecycle.signal.aborted || owner !== generation) { reply(res, 404, REFUSED); return; }
+        const event = object(parseJson(body.value));
         if (event === undefined) {
           if (armed && hook === "PreToolUse") logger.log("info", GROK_EVENTS.guardRefused);
           reply(res, 400, REFUSED);
@@ -231,7 +231,7 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
         lifecycle.signal.addEventListener("abort", remove, { once: true });
         return ok(remove);
       },
-      arm: () => { armed = true; },
+      arm: () => { generation++; armed = true; },
       started: () => started,
       take: (name, input) => {
         const index = calls.findIndex(call => call.name === name && isDeepStrictEqual(call.input, input));
@@ -239,7 +239,7 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
         calls = calls.toSpliced(index, 1);
         return true;
       },
-      endPrompt: () => { calls = []; },
+      endPrompt: () => { generation++; calls = []; },
       end,
     };
   };

@@ -8,7 +8,7 @@ import { createGrokChecks, grokProfile } from "../../src/grok-profile.js";
 import type { LogFields, Logger } from "../../src/logger.js";
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { err, ok } from "../../src/result.js";
-import { fakeClock } from "../helpers/acp-client.js";
+import { allowOnce, fakeClock, rejectOnce, selected } from "../helpers/acp-client.js";
 
 const bridge = "ssabcdefghijklmnop";
 const server = { type: "http", name: bridge, url: "http://127.0.0.1:4020/bridge", headers: [] } as const;
@@ -33,6 +33,7 @@ interface Script {
   readonly current?: string | null;
   readonly listed?: readonly string[];
   readonly modelReply?: object;
+  readonly beforeSessionReply?: readonly object[];
   readonly beforeModelReply?: readonly object[];
   /** The method that gets a peer error with this code. */
   readonly refuse?: { readonly method: string; readonly code: number };
@@ -58,7 +59,7 @@ const client = (t: TestContext, script: Script = {}) => {
     else if (method === "authenticate") send({ id, result: {} });
     else if (method === "session/new") {
       const listed = script.listed ?? [wanted, other, "auto-smart"];
-      send({ id, result: { sessionId, models: { availableModels: listed.map(modelId => ({ modelId })),
+      send(...(script.beforeSessionReply ?? []), { id, result: { sessionId, models: { availableModels: listed.map(modelId => ({ modelId })),
         ...(script.current === null ? {} : { currentModelId: script.current ?? wanted }) } } });
     } else if (method === "session/set_model") send(...(script.beforeModelReply ?? []), { id, result: script.modelReply ?? {} });
   });
@@ -171,6 +172,14 @@ const badLists: readonly (readonly [string, unknown])[] = [
   ["no list in the place of the list", "read_file"],
 ];
 
+it("ignores a tool list before the session reply and accepts the next list of that session", async t => {
+  const f = client(t, { beforeSessionReply: [listOf(PROVEN)] });
+  assert.ok((await f.open()).ok);
+  assert.equal(f.checks.admitPrompt(), false);
+  f.send(listOf(PROVEN));
+  assert.equal(f.checks.admitPrompt(), true);
+});
+
 it("admits no prompt before a tool list arrives", async t => {
   const f = client(t);
   assert.ok((await f.open()).ok);
@@ -237,6 +246,20 @@ for (const method of ["fs/read_text_file", "fs/write_text_file", "terminal/creat
   });
 }
 
+for (const title of ["use_tool", "read_file"]) {
+  it(`checks a permission request titled ${title} against the earlier call`, async t => {
+    const f = client(t);
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    f.send(update("tool_call", { toolCallId: "a", title: "use_tool", rawInput: ours, ...stamped("use_tool") }),
+      { method: "session/request_permission", id: "permit", params: { sessionId, options: [allowOnce, rejectOnce],
+        toolCall: { toolCallId: "a", title } } });
+    f.finish();
+    assert.ok((await turn).ok);
+    assert.deepEqual(f.sent.find(frame => frame.id === "permit")?.result, selected(title === "use_tool" ? "yes" : "no"));
+  });
+}
+
 it("ends the chat for a tool report that only an own channel of the program shows", async t => {
   const f = client(t);
   assert.ok((await f.open()).ok);
@@ -288,6 +311,9 @@ const tracked: readonly (readonly [string, readonly object[], boolean])[] = [
   ["a client call that a later report names as an own tool", [update("tool_call", { toolCallId: "a", title: "use_tool",
     rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } }),
     update("tool_call_update", { toolCallId: "a", status: "completed", _meta: { "x.ai/tool": { name: "run_terminal_command" } } })], false],
+  ["a client call that gets the title of an own tool", [update("tool_call", { toolCallId: "a", title: "use_tool",
+    rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } }),
+    update("tool_call_update", { toolCallId: "a", title: "read_file", status: "completed" })], false],
   ["a client call that a later report gives a file for its input", [update("tool_call", { toolCallId: "a", title: "use_tool",
     rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } }),
     update("tool_call_update", { toolCallId: "a", rawInput: { tool_name: `${bridge}__Read`, tool_input_file: "/a" } })], false],

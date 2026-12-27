@@ -109,6 +109,22 @@ it("TP-24 refuses when another server on the port answers with the allow line", 
   assert.equal(asked, 6);
 });
 
+for (const fault of ["a short transfer", "an extra line", "a redirect"]) {
+  it(`refuses a matching reply with ${fault}`, async (t) => {
+    const { workspace, tool, call, server, port } = await fixture(t);
+    await closeServer(server);
+    await listen(t, createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        const value = workspace.guard.keys.replyValue;
+        if (fault === "a short transfer") res.setHeader("content-length", value.length + 1);
+        res.writeHead(fault === "a redirect" ? 302 : 200, { connection: "close" }).end(fault === "an extra line" ? `${value}\nextra` : value);
+      });
+    }), port);
+    assert.deepEqual(await run(tool, call({}), workspace), denied);
+  });
+}
+
 it("TP-48 refuses and allows from a state path with quotes, spaces and dollar signs", async (t) => {
   const { workspace, tool, start, call, own } = await fixture(t, `it's a "state" $HOME $(exit 0) \`x\``);
   assert.deepEqual(await run(start, "{}", workspace), quiet);

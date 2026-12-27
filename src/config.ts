@@ -1498,9 +1498,7 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig) => {
 
 /**
  * Dotted keys that a project `subswitch.config.json` can not set: explicit profiles
- * and routes, model redirects, auth fallbacks, hints, the whole Together block (it selects a paid key and its host),
- * the whole Kimi block (its presence turns on a sign-in route, and it selects the region, the
- * credential file and the hosts), the whole Cursor and Ollama blocks, the legacy Gemini block,
+ * and routes, model redirects, auth fallbacks, hints, each provider block except Codex,
  * every sign-in address, every key that selects a credential file or folder, and every
  * `allowInsecureBaseUrl` opt-in. Only the user configuration or a
  * file selected with SUBSWITCH_CONFIG sets them, so a file in the current folder can

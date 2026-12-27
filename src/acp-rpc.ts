@@ -4,7 +4,7 @@ export type RpcId = number | string;
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-const parseJson = (bytes: Buffer): unknown => {
+export const parseJson = (bytes: Buffer): unknown => {
   try { return JSON.parse(decoder.decode(bytes)); } catch { return undefined; }
 };
 export const parseRpc = (bytes: Buffer): ObjectValue | undefined => {

@@ -29,7 +29,8 @@ it("TP-45 pins the hook, curl and reply files to one fixed text", async (t) => {
   const { workspace, port } = await fixture(t);
   const { pluginDir: plugin, faultDirs, guard: { keys } } = workspace;
   const start = `/usr/bin/curl -q -K '${plugin}/guard.curl' -H 'x-subswitch-event: SessionStart' -o /dev/null; exit 0`;
-  const tool = `/usr/bin/curl -q -K '${plugin}/guard.curl' -H 'x-subswitch-event: PreToolUse' | /usr/bin/grep -qxF -f '${plugin}/guard.reply'`
+  const tool = `answer=$(/usr/bin/curl -q -K '${plugin}/guard.curl' -H 'x-subswitch-event: PreToolUse' --max-filesize 64 -w '%{http_code}')`
+    + ` && [ "\${#answer}" = 67 ] && printf '%s\\n' "\${answer%200}" | /usr/bin/grep -qxF -f '${plugin}/guard.reply'`
     + ` && echo '{"decision":"allow"}' || { echo '{"decision":"deny","reason":"Only the tools of the connected server can run here."}'; exit 2; }`;
   const expected = new Map([
     [join(plugin, "hooks", "hooks.json"), JSON.stringify({ hooks: {

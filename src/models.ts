@@ -113,7 +113,7 @@ export interface RoutingTable {
   readonly byQualified: ReadonlyMap<string, ResolvedModel>;
   /** Configured aliases and otherwise-unclaimed declared targets (own-property guarded). */
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
-  /** Unqualified alias keys local to the cursor: namespace. */
+  /** Unqualified alias keys local to the devin: namespace. */
   readonly devinAliases: ReadonlyMap<string, string>;
   /** Providers whose qualifier accepts only entries in the qualified lookup. */
   readonly closedQualifiers: ReadonlySet<ProviderId>;
@@ -138,7 +138,6 @@ export interface RoutingTableBuild {
   readonly danglingAliases: readonly { readonly alias: string; readonly target: string; readonly provider: ProviderId }[];
   /** Families claimed by more than one provider. */
   readonly ambiguousFamilies: readonly FamilyProviders[];
-  /** Cursor families with a native registry name claim. */
   /** Registry entries whose id or family is a reserved Anthropic name (self-check). */
   readonly reservedNameEntries: readonly string[];
   /**
@@ -160,7 +159,7 @@ export interface RoutingTableBuild {
  * - resolved: name mapped to a concrete destination.
  * - ambiguous: family name claimed by multiple providers; caller should error with provider list.
  * - unresolved: name not found.
- * - invalid_qualified: a malformed Together, Cursor or Ollama id, or an unlisted name in a closed qualifier.
+ * - invalid_qualified: a malformed ID or an unlisted name in a closed qualifier.
  * - unknown_qualifier: name looks like provider:id but the prefix is not in PROVIDER_IDS.
  *   Distinguishable from unresolved so Phase D can emit "unknown provider 'X'" vs "unknown model".
  */

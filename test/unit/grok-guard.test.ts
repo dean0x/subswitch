@@ -204,6 +204,21 @@ it("TP-25 gives bad JSON no reply value and no start proof", async (t) => {
   assert.equal(record.started(), false);
 });
 
+it("rejects invalid UTF-8 in a hook event instead of replacing it with text", async (t) => {
+  const { record, port } = await chat(t);
+  const body = Buffer.from(JSON.stringify({ toolName: BASH, toolInput: wrapped({ value: "!" }) }));
+  body[body.indexOf("!")] = 0xff;
+  for (const event of ["PreToolUse", "SessionStart"]) {
+    const res = await fetch(`http://127.0.0.1:${port}${GROK_GUARD_PATH}`, {
+      method: "POST", headers: { [GROK_GUARD_HEADER]: record.keys.secret, [GROK_EVENT_HEADER]: event },
+      body, signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(res.status, 400);
+    assert.ok(await res.text() === "refused", "An invalid event must not pass");
+  }
+  assert.equal(record.started(), false);
+});
+
 it("TP-25 refuses a body over 1 MiB, with and without a stated length", async (t) => {
   const { record, send, port } = await chat(t);
   const event = `{"toolName":"GetDynamicTools","toolInput":{}}`;
@@ -265,24 +280,27 @@ it("TP-26 gives a call after the end of its chat 404 and forgets its records", a
   assert.deepEqual(record.open(["Bash"]), { ok: false, error: "controls_unavailable" });
 });
 
-it("TP-26 refuses a call whose chat ends while its body arrives", async (t) => {
-  const { record, port, server } = await chat(t);
-  const body = JSON.stringify({ toolName: BASH, toolInput: wrapped({}) });
-  const arrived = new Promise<void>((resolve) => { server.once("request", () => resolve()); });
-  const reply = new Promise<{ status: number; text: string }>((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port, path: GROK_GUARD_PATH, method: "POST", timeout: 5_000,
-      headers: { [GROK_GUARD_HEADER]: record.keys.secret, [GROK_EVENT_HEADER]: "PreToolUse", "content-length": `${body.length}` } },
-    (res) => {
-      let text = "";
-      res.setEncoding("utf8").on("data", (part: string) => { text += part; }).on("end", () => resolve({ status: res.statusCode ?? 0, text }));
+for (const boundary of ["end", "endPrompt", "arm"] as const) {
+  it(`TP-26 refuses a call whose body crosses ${boundary}`, async (t) => {
+    const { record, port, server } = await chat(t, { arm: boundary !== "arm" });
+    const body = JSON.stringify({ toolName: BASH, toolInput: wrapped({}) });
+    const arrived = new Promise<void>((resolve) => { server.once("request", () => resolve()); });
+    const reply = new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port, path: GROK_GUARD_PATH, method: "POST", timeout: 5_000,
+        headers: { [GROK_GUARD_HEADER]: record.keys.secret, [GROK_EVENT_HEADER]: "PreToolUse", "content-length": `${body.length}` } },
+      (res) => {
+        let text = "";
+        res.setEncoding("utf8").on("data", (part: string) => { text += part; }).on("end", () => resolve({ status: res.statusCode ?? 0, text }));
+      });
+      req.on("error", reject);
+      req.write(body.slice(0, 5));
+      void arrived.then(() => { record[boundary](); req.end(body.slice(5)); });
     });
-    req.on("error", reject);
-    req.write(body.slice(0, 5));
-    void arrived.then(() => { record.end(); req.end(body.slice(5)); });
+    const response = await reply;
+    assert.ok(response.status === 404 && response.text === "refused", "A call cannot span two prompts");
+    assert.equal(record.take("Bash", {}), false);
   });
-  refused(record, await reply, "a call across the end", 404);
-  assert.equal(record.take("Bash", {}), false);
-});
+}
 
 it("knows no chat before it opens", async (t) => {
   const { guard, port } = await serveGuard(t);

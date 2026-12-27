@@ -31,7 +31,7 @@ export type GrokFakeStep =
   | ({ readonly do: "call" } & GrokFakeCall)
   /** Calls of one tool window. */
   | { readonly do: "calls"; readonly calls: readonly GrokFakeCall[] }
-  | { readonly do: "lookup"; readonly end?: "failed" }
+  | { readonly do: "lookup"; readonly end?: "failed"; readonly endTitle?: string }
   /** A tool of Grok. With no `end`, the hooks decide. `title` is the report name, if it is not the hook name. */
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
       readonly end?: "completed" | "failed" | "unfinished" }
@@ -205,12 +205,13 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
   };
 
   /** Report a call. The full form repeats the name and the input in each report. */
-  const report = (name: string, rawInput: Fields) => {
+  const report = (name: string, rawInput: Fields, endTitle?: string) => {
     const toolCallId = `call-${++calls}`;
     const full = options.full === true
       ? { _meta: { "x.ai/tool": { name } }, title: name, rawInput } : {};
     update("tool_call", { toolCallId, title: name, rawInput, ...full, ...(options.full === true ? { status: "pending" } : {}) });
     const status = (value: string, text?: string): void => update("tool_call_update", { ...full, toolCallId, status: value,
+      ...(endTitle === undefined || value === "in_progress" ? {} : { title: endTitle }),
       ...(options.full === true && text !== undefined ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) });
     // The program can report this before it asks the hook.
     if (options.full === true) status("in_progress");
@@ -244,7 +245,7 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
         return undefined;
       }
       case "lookup": {
-        const status = report("search_tool", { query: "tools" });
+        const status = report("search_tool", { query: "tools" }, step.endTitle);
         const denied = await refused("GetDynamicTools", {});
         status(denied || step.end === "failed" ? "failed" : "completed");
         return undefined;

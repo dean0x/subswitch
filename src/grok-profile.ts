@@ -60,8 +60,8 @@ const keptInput = (input: unknown): unknown => {
 const awaitsInput = (call: ObjectValue): boolean => nameOf(call) === WRAPPER && call.rawInput === undefined;
 const partialCalls: AcpPartialCalls = {
   merge: (update, prior) => {
-    // The first title is the name of a call without a stamp. A later report can change the title.
-    const title = prior?.title ?? update.title;
+    // Without a stamp, a new title is the only evidence that the tool changed.
+    const title = update.title ?? prior?.title;
     const stamp = stampOf(update) ?? stampOf(prior);
     const input = update.rawInput ?? prior?.rawInput;
     return { ...(title == null ? {} : { title: keptText(title) }),
@@ -78,7 +78,8 @@ const classifyReport = (update: ObjectValue, parts: ObjectValue, bridge: string)
 };
 // The program asks for no permission for a client call. A request with one of these facts describes different work.
 const describesOwnWork = (request: ObjectValue): boolean =>
-  request.kind != null || request.rawOutput != null || !isEmpty(request.content) || !isEmpty(request.locations);
+  (request.title != null && request.title !== WRAPPER) || request.kind != null || request.rawOutput != null
+  || !isEmpty(request.content) || !isEmpty(request.locations);
 const namesOwnTool: NonNullable<Policy["namesOwnTool"]> = (parts, bridge, request) =>
   (request !== undefined && describesOwnWork(request))
   || ((nameOf(parts) !== undefined || !isEmpty(parts.rawInput)) && !isClientCall(parts, bridge));
