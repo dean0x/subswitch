@@ -100,8 +100,10 @@ const client = {
   clientMethod: method => method === "elicitation/create" ? "decline" : /^(?:terminal|fs)\//u.test(method) ? "stop" : "continue",
   transportEnd: "process_exited",
   peerError: error => grokPeerError(error).code,
-  failureDetail: (error, model, listed) =>
-    error === "model_unavailable" ? grokErrorReply({ code: "model_unavailable", model, listed }).text : undefined,
+  // The leg has more error codes than the profile, so the code is only text here.
+  // A listed model can fail the check too. The text must not list it as a choice.
+  failureDetail: (error: string, model: string, listed: readonly string[]) => error === "model_unavailable"
+    ? grokErrorReply({ code: "model_unavailable", model, listed: listed.filter(name => name !== model) }).text : undefined,
 } satisfies AcpProfile<GrokProfileError>;
 
 /** The ways to a server. A call through one of them still needs the guard. */
@@ -145,9 +147,10 @@ const modelCheck = (logger: Pick<Logger, "log">) => {
   };
 };
 
-/** Keep the state of each call that only Grok can have run. */
+/** Keep the state of each call. A later report can name nothing, so a client call stays known. */
 const ownCalls = (bridge: string) => {
-  const calls = new Map<string, { readonly parts: ObjectValue; readonly own: boolean; readonly failed: boolean }>();
+  type Call = { readonly parts: ObjectValue; readonly client: boolean; readonly own: boolean; readonly failed: boolean };
+  const calls = new Map<string, Call>();
   /** A call that the relay can not follow. It has no proof of a failed end. */
   let lost = false;
   return {
@@ -155,19 +158,15 @@ const ownCalls = (bridge: string) => {
       const id = toolCallId(update.toolCallId);
       const prior = id === undefined ? undefined : calls.get(id);
       const parts = partialCalls.merge(update, prior?.parts, bridge);
-      const isClient = isClientCall(parts, bridge);
-      if (isClient && prior?.own !== true) {
-        if (id !== undefined) calls.delete(id);
-        return;
-      }
+      const client = isClientCall(parts, bridge);
       const failed = update.status == null ? prior?.failed === true : update.status === "failed";
-      if (id === undefined || (prior === undefined && calls.size >= MAX_TRACKED_CALLS)) { lost ||= !failed; return; }
+      if (id === undefined || (prior === undefined && calls.size >= MAX_TRACKED_CALLS)) { lost ||= !client && !failed; return; }
       // A call with no name or no input can still become a client call. Each other call stays a call of Grok.
-      const own = prior?.own === true || (!isClient && nameOf(parts) !== undefined && !awaitsInput(parts));
-      calls.set(id, { parts, own, failed });
+      const own = prior?.own === true || (!client && nameOf(parts) !== undefined && !awaitsInput(parts));
+      calls.set(id, { parts, client, own, failed });
     },
     end: (): boolean => {
-      const clean = !lost && [...calls.values()].every(call => call.failed);
+      const clean = !lost && [...calls.values()].every(call => call.failed || (call.client && !call.own));
       calls.clear();
       lost = false;
       return clean;

@@ -120,7 +120,7 @@ for (const [label, script] of unconfirmed) {
     assert.deepEqual(await f.open(), err("model_unavailable"));
     const model = script.model ?? wanted;
     assert.deepEqual(f.failures, [{ error: "model_unavailable",
-      detail: `Grok did not list ${model}. Listed models: ${wanted}, ${other}.` }]);
+      detail: `Grok did not list ${model}. Listed models: ${model === wanted ? other : wanted}.` }]);
     assert.equal(f.methods().includes("session/prompt"), false);
     assert.equal(f.stopped(), true);
   });
@@ -275,6 +275,16 @@ const tracked: readonly (readonly [string, readonly object[], boolean])[] = [
   ["an own call that turns into a client call", [update("tool_call", { toolCallId: "a", title: "use_tool",
     rawInput: { tool_name: "other__Read", tool_input: {} } }),
     update("tool_call_update", { toolCallId: "a", rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } })], false],
+  ["a client call with a completion that names nothing", [update("tool_call", { toolCallId: "a", title: "use_tool",
+    rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } }), update("tool_call_update", { toolCallId: "a", status: "completed" })], true],
+  ["a lookup with a completion that names nothing", [update("tool_call", { toolCallId: "a", title: "search_tool", rawInput: { query: "x" } }),
+    update("tool_call_update", { toolCallId: "a", status: "completed" })], true],
+  ["a client call that a later report names as an own tool", [update("tool_call", { toolCallId: "a", title: "use_tool",
+    rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } }),
+    update("tool_call_update", { toolCallId: "a", status: "completed", _meta: { "x.ai/tool": { name: "run_terminal_command" } } })], false],
+  ["a client call that a later report gives a file for its input", [update("tool_call", { toolCallId: "a", title: "use_tool",
+    rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } }),
+    update("tool_call_update", { toolCallId: "a", rawInput: { tool_name: `${bridge}__Read`, tool_input_file: "/a" } })], false],
 ];
 for (const [label, frames, clean] of tracked) {
   it(`${clean ? "passes" : "refuses"} the end of a prompt with ${label}`, async t => {
