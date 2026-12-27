@@ -57,3 +57,39 @@ it("bounds the captured ACP output", () => {
   child.stdout.write(Buffer.alloc(LIMITS.bytes + 1));
   assert.deepEqual(events, ["output_limit"]);
 });
+
+for (const [hook, report, name] of [
+  ["XSearch", "x_search", "x_search"],
+  ["Execute", "Execute a script", "Execute"],
+  ["read_file", "read_file", "read_file"],
+  ["Mystery", "Mystery", "other"],
+] as const) {
+  it(`pairs the hook name ${hook} with the report name "${report}"`, () => {
+    const { child, events, observer } = setup();
+    child.stdin.write(prompt(1));
+    observer.guard(1, true, hook);
+    child.stdout.write(update("failed", report));
+    child.stdout.write(end(1));
+    assert.deepEqual(events, []);
+    assert.deepEqual(observer.turns.map(({ attempted, refused }) => [attempted, refused]), [[[name], [name]]]);
+  });
+}
+
+it("refuses an own call that a later title names as a lookup", () => {
+  const { child, events } = setup();
+  child.stdin.write(prompt(1));
+  child.stdout.write(update("in_progress"));
+  child.stdout.write(update("completed", "search_tool", "tool_call_update"));
+  assert.deepEqual(events, ["own_tool"]);
+});
+
+it("keeps the first own name if a later title describes the refused call", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(prompt(1));
+  observer.guard(1, true, "Delete");
+  child.stdout.write(update("in_progress"));
+  child.stdout.write(update("failed", "Delete a file", "tool_call_update"));
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+  assert.deepEqual(observer.turns[0]?.attempted, ["Delete"]);
+});

@@ -4,6 +4,7 @@ import { lstat } from "node:fs/promises";
 import type { IncomingMessage, RequestListener } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { parseJson } from "../../src/acp-rpc.js";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import type { CliSpawn } from "../../src/cli-process.js";
 import { loadConfig } from "../../src/config.js";
@@ -32,8 +33,7 @@ function observeGuard(req: IncomingMessage, fact: GuardFact) {
   req.on("data", (part: Buffer) => { if ((bytes += part.length) <= 1024 * 1024) parts.push(part); });
   req.once("end", () => {
     if (bytes > 1024 * 1024) return;
-    try { fact.name = object(JSON.parse(Buffer.concat(parts).toString("utf8")))?.toolName; }
-    catch { /* The relay handles a malformed body. */ }
+    fact.name = object(parseJson(Buffer.concat(parts)))?.toolName;
   });
 }
 

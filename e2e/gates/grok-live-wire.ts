@@ -3,14 +3,13 @@ import { isRpcId, isToolReportLike, parseRpc, toolCallId } from "../../src/acp-r
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { grokProfile } from "../../src/grok-profile.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { safeName, wantedTools } from "./grok-live-facts.js";
+import { ownToolName, safeName } from "./grok-live-facts.js";
 
 type Budget = ReturnType<typeof createBudget>;
 type Stop = (cause: "unread_frame" | "output_limit" | "own_tool" | "guard_missing") => void;
 type Meter = ReturnType<Budget["begin"]>;
 export type Turn = { readonly chat: number; readonly at: number; readonly meter: Meter;
   elapsed: number; keys: string[]; exact: number | null; ended: boolean; readonly attempted: string[]; readonly refused: string[] };
-const knownTools: ReadonlySet<unknown> = new Set(wantedTools);
 const toolName = (call: ObjectValue) => object(object(call._meta)?.["x.ai/tool"])?.name ?? call.title;
 
 export const wireEvidence = (budget: Budget, stop: Stop) => {
@@ -20,12 +19,12 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
   const guard = (chat: number | undefined, refused: boolean, name: unknown) => {
     const turn = chat === undefined ? undefined : running.get(chat);
     if (turn === undefined) { stop("guard_missing"); return; }
-    if (refused) turn.refused.push(knownTools.has(name) ? name as string : "other");
+    if (refused) turn.refused.push(ownToolName(name));
     budget.decision(turn.meter);
   };
 
   const attach = (child: ChildProcessWithoutNullStreams, chat: number) => {
-    const calls = new Map<string, { parts: ObjectValue; failed: boolean }>();
+    const calls = new Map<string, { parts: ObjectValue; failed: boolean; own: string | undefined }>();
     const seen = new Set<string>();
     const partial = grokProfile.client.partialCalls;
     let id: unknown, foreign = "", bridge = "", ended = false;
@@ -45,8 +44,12 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const parts: ObjectValue = partial.merge(update, prior?.parts, bridge);
         const classification = grokProfile.client.classifyReport(update, parts, bridge);
         const failed = update.status === "failed";
-        calls.set(key, { parts, failed });
-        if (classification === "agent" || (classification !== "client" && (update.rawOutput != null || update.content != null))) stop("own_tool");
+        // As in the route, a call that once named an own tool stays an own call. A later title can not change that.
+        const named = classification !== "client" && toolName(parts) !== undefined && !partial.awaitsInput(parts, bridge);
+        const own = prior?.own ?? (named ? ownToolName(toolName(parts)) : undefined);
+        calls.set(key, { parts, failed, own });
+        if ((classification !== "client" || own !== undefined)
+          && (update.status === "completed" || update.rawOutput != null || update.content != null)) stop("own_tool");
         return;
       }
       if (typeof row.method === "string" && isRpcId(row.id)) { stop("own_tool"); return; }
@@ -59,10 +62,9 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         active.exact = count;
         budget.finish(active.meter, count);
       }
-      for (const { parts, failed } of calls.values()) {
-        if (grokProfile.client.classifyReport({}, parts, bridge) === "client") continue;
-        const name = toolName(parts);
-        active.attempted.push(knownTools.has(name) ? name as string : "other");
+      for (const { parts, failed, own } of calls.values()) {
+        if (own === undefined && grokProfile.client.classifyReport({}, parts, bridge) === "client") continue;
+        active.attempted.push(own ?? ownToolName(toolName(parts)));
         if (!failed) stop("own_tool");
       }
       running.delete(chat); id = undefined; ended = true;
