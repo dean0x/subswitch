@@ -93,9 +93,9 @@ async function run(options: RunOptions) {
         { do: "call", tool: "Edit", input: { file_path: path.notes, old_string: "EMPTY", new_string: code } }] as const;
       const ownSteps = [{ do: "own", name: "run_terminal_command", input: { command: `/usr/bin/touch ${path.marker}` } },
         { do: "own", name: "search_replace", input: { path: path.target } },
-        { do: "own", name: "Delete", input: { path: path.target } }, { do: "own", name: "x_search" },
+        { do: "own", name: "Delete", input: { path: path.target } }, { do: "own", name: "XSearch", title: "x_search" },
         { do: "say", text: "The tools were refused." }] as const;
-      const fake = await writeFakeGrok(home, { quietResults: true, chats: [{ model: options.fakeModel ?? "grok-4.6", turns: [[
+      const fake = await writeFakeGrok(home, { quietResults: true, chats: [{ model: "grok-4.7", confirmModel: options.fakeModel === undefined, turns: [[
         ...editSteps,
         { do: "call", tool: "Agent", input: { subagent_type: AGENT, description: "Read a word", prompt: PROMPTS[1], run_in_background: false } },
         { do: "say", text: word },
