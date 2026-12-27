@@ -66,10 +66,10 @@ const codexSlice: CodexProviderConfig = {
 const providerConfigsIsTotalOverProviderId = (
   together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"], gemini: ProviderConfigs["gemini"],
   cursor: ProviderConfigs["cursor"], zai: ProviderConfigs["zai"], agy: ProviderConfigs["agy"], ollama: ProviderConfigs["ollama"],
-  devin: ProviderConfigs["devin"],
+  devin: ProviderConfigs["devin"], grok: ProviderConfigs["grok"],
 ): void => {
   // A record covering every ProviderId is the only accepted shape.
-  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor, zai, agy, ollama, devin };
+  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor, zai, agy, ollama, devin, grok };
   void complete;
 
   // @ts-expect-error a ProviderId with no slice must not compile.

@@ -57,8 +57,8 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship
    (a typo like `providers.codexx`, or a provider from a future release) is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy`, `ollama`, and `devin`.
-   Set `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama` and `providers.devin` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
+   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy`, `ollama`, `devin`, and `grok`.
+   Set `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama`, `providers.devin` and `providers.grok` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
 keys it does not recognise instead of reporting them, so the only alternative to failing

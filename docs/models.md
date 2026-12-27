@@ -164,7 +164,7 @@ subswitch models --json | jq .models[].id
   narrows the accepted Responses effort vocabulary below the backend default
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
-- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, `agy`, and `devin`.
+- Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, `agy`, `devin`, and `grok`.
   The Gemini provider has `state: "removed"`. Its models have `routable: false`.
   The `agy` provider reports route state, not sign-in or readiness.
   The Devin provider reports route state and family count. When on, the top-level `devin` object lists the compiled families.

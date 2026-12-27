@@ -139,7 +139,7 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
 });
 
 it("requires an explicit block for Together, Z.ai and Ollama", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto" });
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto", grok: "opt-in" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -180,7 +180,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true, false]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -2778,5 +2778,57 @@ describe("userConfigPath — XDG_CONFIG_HOME counts only as an absolute path", (
 
   it("uses an absolute XDG_CONFIG_HOME", () => {
     assert.equal(userConfigPath({ XDG_CONFIG_HOME: "/fixture/xdg" }, homeDir), "/fixture/xdg/subswitch/config.json");
+  });
+});
+
+const loadUser = (raw: object) =>
+  loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {}, readFile: () => JSON.stringify(raw) });
+
+describe("the Grok route config", () => {
+  it("has the limits of 8 processes, 8 prompts, a 30 minute hold and a 60 minute message", () => {
+    const loaded = loadUser({});
+    assert.ok(loaded.ok);
+    const { grok } = loaded.value.config.providers;
+    assert.deepEqual([grok.maxLiveProcesses, grok.maxActivePrompts, grok.holdTimeoutMs, grok.requestTimeoutMs],
+      [8, 8, 1_800_000, 3_600_000]);
+    assert.equal("termsNotice" in grok, false);
+    assert.deepEqual(aliasesByProvider(loaded.value.config).grok, {});
+  });
+
+  for (const [key, limit] of [["maxLiveProcesses", 16], ["maxActivePrompts", 16], ["holdTimeoutMs", 1_800_000],
+    ["requestTimeoutMs", 3_600_000]] as const) {
+    it(`accepts providers.grok.${key} up to ${limit}`, () => {
+      assert.ok(loadUser({ providers: { grok: { [key]: limit } } }).ok);
+      const above = loadUser({ providers: { grok: { [key]: limit + 1 } } });
+      assert.ok(!above.ok);
+      assert.match(above.error.message, new RegExp(`providers\\.grok\\.${key}`));
+    });
+  }
+
+  it("is on only with a block, and enabled false turns it off", () => {
+    assert.equal(PROVIDER_ADMISSION.grok, "opt-in");
+    for (const [grok, on] of [[undefined, false], [{}, true], [{ enabled: true }, true], [{ enabled: false }, false]] as const) {
+      const loaded = loadUser({ providers: { grok } });
+      assert.ok(loaded.ok);
+      assert.equal(directRequestable(loaded.value.config, "grok"), on, JSON.stringify(grok));
+    }
+  });
+
+  for (const grok of [{ enabled: true }, { enabled: false }, {}, null]) {
+    it(`refuses project providers.grok: ${JSON.stringify(grok)}`, () => {
+      const result = loadConfig({ cwd: "/fixture/project", homeDir: "/fixture", globalConfigPath: false, env: {},
+        readFile: () => JSON.stringify({ providers: { grok } }) });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^providers\.grok not allowed in project configuration/);
+    });
+  }
+
+  it("loads a sign-in fallback row with a grok: name", () => {
+    for (const source of ["grok:grok", "grok:grok-4.5", "grok:bad/id"]) {
+      for (const grok of [undefined, { enabled: true }]) {
+        const loaded = loadUser({ providers: { grok }, authFallbacks: { [source]: { claudeModel: "claude-opus-5-5" } } });
+        assert.ok(loaded.ok, source);
+      }
+    }
   });
 });

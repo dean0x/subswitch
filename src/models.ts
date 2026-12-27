@@ -7,6 +7,8 @@ import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import { DEVIN_ERRORS } from "./devin-errors.js";
 import { DEVIN_MODEL_QUALIFIER, isDevinModelId } from "./devin-models.js";
+import { GROK_ERRORS } from "./grok-errors.js";
+import { GROK_MODEL_QUALIFIER, resolveGrokModelId } from "./grok-models.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
@@ -21,7 +23,7 @@ export { DEFAULT_REASONING_EFFORTS, compareGen };
 // ---------------------------------------------------------------------------
 
 /** Closed tuple of all supported provider identifiers. Codex stays first; a new id goes last. */
-export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama", "devin"] as const;
+export const PROVIDER_IDS = ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama", "devin", "grok"] as const;
 /**
  * Discriminator for provider-specific handler dispatch. A closed union ensures
  * `Record<ProviderId, ProviderHandler>` is a compile-time completeness proof
@@ -117,7 +119,7 @@ interface FamilyProviders {
 /** Result of buildRoutingTable — table plus diagnostic lists. */
 export interface RoutingTableBuild {
   readonly table: RoutingTable;
-  /** Aliases with a reserved key or target, a `devin:` or foreign closed prefix, or an unlisted Together target. */
+  /** Aliases with a reserved key or target, a `devin:`, `grok:` or foreign closed prefix, or an unlisted Together target. */
   readonly rejectedAliases: readonly { readonly alias: string; readonly target: string }[];
   readonly shadowedAliases: readonly AliasShadow[];
   /**
@@ -564,7 +566,8 @@ const collectAliasDeclarations = (
       // A target also creates a routable name and can cover a direct row in the text report.
       const reserved = [alias, target].some(name => {
         const qualifier = closedQualifierIn(closedQualifiers, name);
-        return isReservedAnthropicName(name) || name.startsWith(DEVIN_MODEL_QUALIFIER) || (qualifier !== undefined && qualifier !== provider);
+        return isReservedAnthropicName(name) || name.startsWith(DEVIN_MODEL_QUALIFIER) || name.startsWith(GROK_MODEL_QUALIFIER)
+          || (qualifier !== undefined && qualifier !== provider);
       });
       if (!reserved) {
         if (bound.has(alias)) continue; // first provider wins on duplicate keys
@@ -788,6 +791,7 @@ export const buildRoutingTable = (
 const INVALID_QUALIFIED_MODEL_ERRORS = {
   agy: AGY_ERRORS.bad_id,
   devin: DEVIN_ERRORS.bad_id,
+  grok: GROK_ERRORS.bad_id,
   cursor: CURSOR_ERRORS.bad_id,
   ollama: { ...OLLAMA_ERRORS.invalid_id, headers: {} },
   together: {
@@ -805,7 +809,8 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
     if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
     return INVALID_QUALIFIED_MODEL_ERRORS.together;
   }
-  if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama" || provider === "devin") {
+  if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama" || provider === "devin"
+    || provider === "grok") {
     return INVALID_QUALIFIED_MODEL_ERRORS[provider];
   }
   return { ...INVALID_QUALIFIED_MODEL_ERRORS.together, text: `Invalid model id after the ${provider}: qualifier.` };
@@ -820,6 +825,7 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
  * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
  * A Cursor family maps to its newest included version before the ID check.
  * The agy qualifier accepts only compiled tier IDs, family names and fixed-effort IDs.
+ * The Grok qualifier accepts the family name and names of the Grok form. It has no aliases.
  * The Ollama qualifier owns its namespace and does not consult the registry or aliases.
  * For all other model names, resolution follows these rules:
  *
@@ -852,6 +858,11 @@ export const resolveModel = (table: RoutingTable, name: string): ModelResolution
     const typed = name.slice(DEVIN_MODEL_QUALIFIER.length);
     if (!isDevinModelId(typed)) return { kind: "invalid_qualified", provider: "devin" };
     return { kind: "resolved", target: { provider: "devin", id: table.devinAliases.get(typed) ?? typed } };
+  }
+
+  if (name.startsWith(GROK_MODEL_QUALIFIER)) {
+    const id = resolveGrokModelId(name.slice(GROK_MODEL_QUALIFIER.length));
+    return id === undefined ? { kind: "invalid_qualified", provider: "grok" } : { kind: "resolved", target: { provider: "grok", id } };
   }
 
   const ollamaName = ollamaModelNameKind(name);

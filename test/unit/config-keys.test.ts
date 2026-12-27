@@ -8,13 +8,13 @@ it("refuses protected provider blocks as whole project keys", () => {
     const result = loadConfig({
       cwd: "/project", globalConfigPath: "/user/config.json", env: {},
       readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({
-        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai, agy: {}, ollama: {}, devin: {} },
+        providers: { codex: {}, together: null, kimi: {}, gemini: {}, cursor: {}, zai, agy: {}, ollama: {}, devin: {}, grok: null },
       }),
     });
 
     assert.ok(!result.ok);
     assert.match(result.error.message,
-      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai, providers\.agy, providers\.ollama, providers\.devin not allowed in project configuration/);
+      /^providers\.together, providers\.kimi, providers\.gemini, providers\.cursor, providers\.zai, providers\.agy, providers\.ollama, providers\.devin, providers\.grok not allowed in project configuration/);
   }
 });
 
@@ -176,6 +176,21 @@ it("TP-59 pins every fixed key in the on-disk config schema", () => {
     "providers.gemini.signatureCache.maxBytes",
     "providers.gemini.signatureCache.maxEntries",
     "providers.gemini.streamIdleTimeoutMs",
+    "providers.grok",
+    "providers.grok.binaryPath",
+    "providers.grok.conversationIdleMs",
+    "providers.grok.enabled",
+    "providers.grok.holdTimeoutMs",
+    "providers.grok.maxActivePrompts",
+    "providers.grok.maxConversations",
+    "providers.grok.maxHeldCalls",
+    "providers.grok.maxLiveProcesses",
+    "providers.grok.maxPromptBytes",
+    "providers.grok.maxRunOutputTokens",
+    "providers.grok.requestTimeoutMs",
+    "providers.grok.startTimeoutMs",
+    "providers.grok.streamIdleTimeoutMs",
+    "providers.grok.toolCallWindowMs",
     "providers.kimi",
     "providers.kimi.aliases",
     "providers.kimi.authFile",

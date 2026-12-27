@@ -206,7 +206,7 @@ On macOS, the owner check uses bounded `lsof` calls. On Linux, it reads local pr
 The probe never starts Ollama or sends a model details or chat request.
 
 The JSON line has `schema` (always `1`), `version` (Subswitch version), `checkedAt` (UTC time) and a `providers` array.
-The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), Z.ai (`zai`), `agy`, Ollama (`ollama`), and Devin (`devin`).
+The rows are in this order: Codex (`codex`), Together (`together`), Kimi (`kimi`), Gemini (`gemini`), Cursor (`cursor`), Z.ai (`zai`), `agy`, Ollama (`ollama`), Devin (`devin`), and Grok (`grok`).
 The Z.ai row checks the key also with no `providers.zai` block, and the route stays off.
 With `enabled: false`, the row reports `not_checked`. It checks only the environment key or Keychain item presence.
 

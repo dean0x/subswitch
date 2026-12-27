@@ -214,6 +214,7 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     apiKeyProbe("zai", false)(config, deps, config.providers.zai.enabled !== false, budget),
   gemini: async () => signIn("removed"),
   agy: async () => signIn("not_checked"),
+  grok: async () => signIn("not_checked"),
   devin: async (config, deps, _enabled, { signal }) => {
     if (!directProviderState(config, "devin").requestable) return signIn("not_checked");
     if (deps.home === undefined || !isAbsolute(deps.home)) return signIn("unknown");

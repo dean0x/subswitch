@@ -7,9 +7,10 @@ import { respondJson } from "./provider-transport.js";
 export const GEMINI_ROUTE_REMOVED_TEXT = "The Gemini route was removed. Subswitch no longer sends the agy sign-in. Use an agy: model with the agy route.";
 
 /** Send the same local 400 for both endpoints. Read no request data. */
-const localBadRequestHandler = (text: string): ProviderHandler & { readonly reply: (res: ServerResponse) => void } => {
+export const localBadRequestHandler = (text: string,
+  headers?: Readonly<Record<string, string>>): ProviderHandler & { readonly reply: (res: ServerResponse) => void } => {
   const body = toAnthropicErrorBody("invalid_request_error", text);
-  const reply = (res: ServerResponse): void => respondJson(res, 400, body);
+  const reply = (res: ServerResponse): void => respondJson(res, 400, body, headers);
   return {
     reply,
     handleMessages: async (_req, res) => { reply(res); return undefined; },

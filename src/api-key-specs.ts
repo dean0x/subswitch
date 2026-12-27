@@ -16,6 +16,7 @@ export const PROVIDER_KEY_SPECS = {
   agy: NO_KEY,
   ollama: NO_KEY,
   devin: NO_KEY,
+  grok: NO_KEY,
 } as const satisfies { readonly [K in ProviderId]: ApiKeySpec | typeof NO_KEY };
 
 export type KeyProviderId = {

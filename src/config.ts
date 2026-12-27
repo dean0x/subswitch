@@ -3,6 +3,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { type Result, ok, err } from "./result.js";
 import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS } from "./devin-contract.js";
+import { GROK_DEFAULT_HOLD_MS, GROK_DEFAULT_MESSAGE_MS } from "./grok-contract.js";
+import { GROK_MODEL_QUALIFIER } from "./grok-models.js";
 import { isEnoent, readBoundedRegularFile, type BoundedFileReadError } from "./bounded-file.js";
 import type { ProxyError } from "./errors.js";
 import type { LogLevel } from "./logger.js";
@@ -578,6 +580,13 @@ const DevinProviderSchema = AgyProviderSchema.extend({
   termsNotice: z.string().min(1).max(200).optional(),
 }).prefault({});
 
+const GrokProviderSchema = AgyProviderSchema.extend({
+  requestTimeoutMs: AgyProviderSchema.shape.requestTimeoutMs.default(GROK_DEFAULT_MESSAGE_MS),
+  holdTimeoutMs: z.number().int().positive().max(GROK_DEFAULT_HOLD_MS).default(GROK_DEFAULT_HOLD_MS),
+  maxLiveProcesses: AgyProviderSchema.shape.maxLiveProcesses.default(8),
+  maxActivePrompts: AgyProviderSchema.shape.maxActivePrompts.default(8),
+}).prefault({});
+
 const GeminiProviderSchema = z.strictObject({
   enabled: z.boolean().optional(),
   baseUrl: CredentialUrlSchema.optional(),
@@ -622,6 +631,7 @@ const PROVIDER_SCHEMAS = {
   agy: AgyProviderSchema.prefault({}),
   ollama: OllamaProviderSchema,
   devin: DevinProviderSchema,
+  grok: GrokProviderSchema,
 } satisfies { readonly [K in ProviderId]: z.ZodType };
 
 const ProvidersSchema = z.object(PROVIDER_SCHEMAS).prefault({});
@@ -756,6 +766,7 @@ interface ProviderConfigShape {
   readonly agy: Readonly<FileConfig["providers"]["agy"]> & { readonly optedIn: boolean };
   readonly ollama: OllamaProviderConfig;
   readonly devin: Readonly<FileConfig["providers"]["devin"]> & { readonly optedIn: boolean };
+  readonly grok: Readonly<FileConfig["providers"]["grok"]> & { readonly optedIn: boolean };
 }
 
 export type TogetherProviderConfig = Readonly<Omit<z.infer<typeof TogetherProviderSchema>, "kind">> & {
@@ -927,6 +938,7 @@ export const PROVIDER_ADMISSION = {
   agy: "auto",
   ollama: "opt-in",
   devin: "auto",
+  grok: "opt-in",
 } as const satisfies Record<ProviderId, "auto" | "opt-in" | "removed">;
 
 const PROVIDER_STATES = {
@@ -1054,6 +1066,12 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     kind: "acp-cli",
     ...(devin.binaryPath === undefined ? {} : { binaryPath: devin.binaryPath }),
   }),
+  grok: ({ providers: { grok } }) => ({
+    displayName: "Grok",
+    active: providerState("grok", grok).kind === "configured",
+    kind: "acp-cli",
+    ...(grok.binaryPath === undefined ? {} : { binaryPath: grok.binaryPath }),
+  }),
 };
 
 /**
@@ -1075,7 +1093,7 @@ export const providerConfigFor = (config: Config, id: ProviderId): ProviderRunti
  * read the same function rather than each assembling the record at their call site.
  */
 const collectProviderAliases = (
-  read: (provider: Exclude<ProviderId, "agy" | "ollama">) => Readonly<Record<string, string>>,
+  read: (provider: Exclude<ProviderId, "agy" | "ollama" | "grok">) => Readonly<Record<string, string>>,
 ): AliasesByProvider => ({
   codex: read("codex"),
   together: read("together"),
@@ -1086,6 +1104,7 @@ const collectProviderAliases = (
   agy: {},
   ollama: {},
   devin: read("devin"),
+  grok: {},
 });
 
 export const aliasesByProvider = (config: Config): AliasesByProvider =>
@@ -1328,6 +1347,7 @@ const PROVIDER_RESOLVERS: {
   agy: (file, optedIn) => ({ ...file, optedIn }),
   ollama: (file, optedIn) => ({ ...file, optedIn }),
   devin: (file, optedIn) => ({ ...file, optedIn }),
+  grok: (file, optedIn) => ({ ...file, optedIn }),
 };
 
 /**
@@ -1369,6 +1389,7 @@ const resolveConfig = (file: FileConfig, configuredProviders: ReadonlySet<Provid
     agy: PROVIDER_RESOLVERS.agy(file.providers.agy, configuredProviders.has("agy")),
     ollama: PROVIDER_RESOLVERS.ollama(file.providers.ollama, configuredProviders.has("ollama")),
     devin: PROVIDER_RESOLVERS.devin(file.providers.devin, configuredProviders.has("devin")),
+    grok: PROVIDER_RESOLVERS.grok(file.providers.grok, configuredProviders.has("grok")),
   },
   limits: {
     maxBufferedBodyBytes: file.limits.maxBufferedBodyBytes,
@@ -1507,6 +1528,7 @@ const PROJECT_WHOLE_BLOCK = {
   agy: true,
   ollama: true,
   devin: true,
+  grok: true,
 } as const satisfies { readonly [K in ProviderId]: boolean };
 
 const PROJECT_REFUSED_KEYS: readonly string[] = [
@@ -1761,6 +1783,8 @@ export const authFallbackSourceErrors = (config: Config): readonly string[] => {
   if (config.authFallbackOrder.length === 0) return [];
   const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
   return config.authFallbackOrder.flatMap((name, index) => {
+    // A saved key with this prefix is no config error. The relay drops its row, because this route is no fallback source.
+    if (name.startsWith(GROK_MODEL_QUALIFIER)) return [];
     const resolution = resolveModel(table, name);
     const provider = resolution.kind === "resolved" ? resolution.target.provider
       : resolution.kind === "invalid_qualified" ? resolution.provider : undefined;

@@ -107,7 +107,9 @@ import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
 import { createDevinRunner, type DevinCommandDeps, type DevinRunnerIo } from "./devin-runner.js";
 import { checkDevinState } from "./devin-workspace.js";
 import { devinRouteReport } from "./devin-models.js";
-import { notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
+import { localBadRequestHandler, notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
+import { GROK_ERRORS } from "./grok-errors.js";
+import { grokRouteReport } from "./grok-models.js";
 import { codexRemovalBody, isRemovedCodexPath, rejectCodexUpgrade } from "./codex-client-removed.js";
 import type { CodexRepairResult } from "./codex-config-repair.js";
 import { claudeResolver } from "./claude-models.js";
@@ -224,7 +226,7 @@ export interface ProviderDepsById {
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
-export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini">]?: ProviderDepsById[K] };
+export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "grok">]?: ProviderDepsById[K] };
 
 const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";
 
@@ -991,8 +993,10 @@ function reuseFallback(current: HotDeps | undefined, rules: readonly PrimaryRedi
 const acpOff = {
   agy: notOptedInHandler("agy", "agy", "Set `providers.agy.enabled` to `true`."),
   devin: notOptedInHandler("Devin", "devin", "Set `providers.devin.enabled` to `true`."),
+  grok: localBadRequestHandler(GROK_ERRORS.route_off.text, GROK_ERRORS.route_off.headers),
 };
-const isAcpRoute = (id: ProviderId): id is keyof typeof acpOff => id === "agy" || id === "devin";
+const isAcpRoute = (id: ProviderId): id is keyof typeof acpOff => id === "agy" || id === "devin" || id === "grok";
+const acpRouteReports = { agy: agyRouteReport, devin: devinRouteReport, grok: grokRouteReport };
 
 function replyOllamaError(res: ServerResponse, code: OllamaErrorCode): void {
   const failure = renderOllamaError(code, "before_headers");
@@ -1098,6 +1102,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     agy: acpHandler("agy", lifecycle.agy),
     ollama: ollamaHandler,
     devin: acpHandler("devin", lifecycle.devin),
+    grok: acpOff.grok,
   } satisfies HotDeps["providers"];
   const signedIn = (id: ProviderId): boolean => {
     const input = signInInput(destinations, id);
@@ -1379,7 +1384,7 @@ const buildHealthBody = (
       const keyProvider = credentialKeyProvider(id, credential);
       if (!keyProvider.ok) return { id, configured: false, keySource: null, modelCount };
       if (isAcpRoute(id)) {
-        return { id, configured: d.active, ...(id === "agy" ? agyRouteReport(d.requestable) : devinRouteReport(d.requestable)) };
+        return { id, configured: d.active, ...acpRouteReports[id](d.requestable) };
       }
       // A provider without its block is not configured, and health does not stat its file.
       if (!d.active) return { id, configured: false, modelCount };

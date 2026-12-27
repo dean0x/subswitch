@@ -86,6 +86,7 @@ export type DoctorAuthInspection =
   | { readonly kind: "agy-off" }
   | { readonly kind: "agy-auto"; readonly layout: AgyLayout }
   | { readonly kind: "devin-off" }
+  | { readonly kind: "grok-off" }
   | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
   | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>> }
   | { readonly kind: "removed" }
@@ -289,6 +290,8 @@ export const PROVIDER_AUTH_INSPECTORS: {
     if (kind === "auto") return { kind: "devin-auto", layout: inspectDevinLayout(slice, io.devin) };
     return { kind: "devin", check: await inspectDevin(slice, io.devin) };
   },
+  // The route takes no request, so doctor reads nothing for it.
+  grok: async () => ({ kind: "grok-off" }),
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
@@ -712,6 +715,10 @@ export const runDoctor = async (
       }
       case "devin-off": return {
         lines: [row("devin auth:", pc.dim("not turned on") + " (set `providers.devin.enabled` to `true`)")],
+        failed: false, credentialUsable: false,
+      };
+      case "grok-off": return {
+        lines: [row("grok auth:", pc.dim("not turned on") + " (set `providers.grok.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
       case "devin-auto": {

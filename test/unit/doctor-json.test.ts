@@ -279,7 +279,7 @@ test("writes one schema 1 object with every provider and no file or account text
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
     expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "signed_out"),
     programRow("agy", false, "not_checked", "not_found"),
-    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"),
+    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"), expected("grok", false, "not_checked"),
   ] });
 });
 
@@ -602,7 +602,8 @@ test("deadlines cancel stalled credential probes in parallel and preserve Cursor
   assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
     expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "signed_out"),
-    programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found")]);
+    programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found"),
+    expected("grok", false, "not_checked")]);
 });
 
 test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {
