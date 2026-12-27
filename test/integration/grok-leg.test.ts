@@ -152,6 +152,12 @@ it("gives the blocked-message text for a prompt that the program cancels by itse
   assert.deepEqual(reply.content, []);
 });
 
+it("serves the selected model when the program confirms it in the reply metadata", async t => {
+  const f = await relay(t, [[{ do: "say", text: "Selected model reply" }]], { confirmModel: true });
+  const reply = await f.post({}, { id: "grok:grok-4.6" });
+  assert.deepEqual([reply.status, textOf(reply)], [200, "Selected model reply"]);
+});
+
 it("sends no prompt for a model that the program does not confirm, and names the other listed models", async t => {
   const f = await relay(t, [[{ do: "say", text: "no" }]]);
   const reply = await f.post({}, { id: "grok:grok-4.6" });

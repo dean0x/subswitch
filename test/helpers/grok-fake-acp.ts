@@ -61,6 +61,8 @@ export interface GrokFakeOptions {
   readonly listBeforeSession?: boolean;
   /** The current model of a new session. */
   readonly model?: string;
+  /** Confirm the selected model in the reply metadata. */
+  readonly confirmModel?: boolean;
   /** The steps of each prompt. The last entry serves all later prompts. */
   readonly turns?: readonly (readonly GrokFakeStep[])[];
   /** Ignore the end of the input and SIGTERM. */
@@ -174,7 +176,7 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
   let server: Server | undefined, connected: Promise<void> = Promise.resolve();
   let mcpSession: string | undefined, mcpId = 0, calls = 0, prompts = 0, requests = 0;
   let pending: unknown;
-  const model = options.model ?? "grok-4.7";
+  let model = options.model ?? "grok-4.7";
   const answers = new Map<unknown, () => void>();
 
   const mcp = async (method: string, params: object, notify = false): Promise<unknown> => {
@@ -321,7 +323,12 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
         connected = connect().catch(() => {}).then(() => { if (options.listBeforeSession !== true) sendList(); });
         return;
       }
-      case "session/set_model": send({ id, result: {} }); return;
+      case "session/set_model":
+        if (options.confirmModel === true && typeof params.modelId === "string") {
+          model = params.modelId;
+          send({ id, result: { _meta: { model: { Ok: model } } } });
+        } else send({ id, result: {} });
+        return;
       case "session/prompt": await prompt(id); return;
       default: send({ id, error: { code: -32_601, message: "Method not found" } });
     }

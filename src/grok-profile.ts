@@ -124,6 +124,17 @@ const namedModel = (frame: ObjectValue): string | undefined => {
   return typeof named === "string" ? named : undefined;
 };
 
+const modelReplyNames = (frame: ObjectValue): readonly string[] => {
+  const meta = ownValue(object(ownValue(frame, "_meta")), "model");
+  const result = object(meta);
+  const metaName = typeof meta === "string" ? meta : ownValue(result, "Ok");
+  return [
+    ownValue(object(ownValue(frame, "models")), "currentModelId"),
+    ownValue(frame, "currentModelId"),
+    ownValue(result, "Err") === undefined ? metaName : undefined,
+  ].filter((name): name is string => typeof name === "string");
+};
+
 /** Confirm the model of one chat. A model that nothing names must be the current model of the new session. */
 const modelCheck = (logger: Pick<Logger, "log">) => {
   let current: string | undefined, told: string | undefined, confirmed: string | undefined;
@@ -132,14 +143,17 @@ const modelCheck = (logger: Pick<Logger, "log">) => {
     confirmed: () => confirmed,
     check: (kind: "reply" | "model_reply" | "update", frame: ObjectValue, model: string, foreign: boolean):
     AcpProfileFault<GrokProfileError> | undefined => {
-      const named = namedModel(frame);
-      if (kind === "reply") { current = named; return undefined; }
       if (kind === "model_reply") {
-        if ((named ?? told ?? current) !== model || !isGrokModelId(model)) return unavailable;
+        const names = modelReplyNames(frame);
+        if (!isGrokModelId(model) || (names.length === 0 ? (told ?? current) !== model : names.some(name => name !== model))) {
+          return unavailable;
+        }
         confirmed = model;
         logger.log("info", GROK_EVENTS.modelConfirmed, { model });
         return undefined;
       }
+      const named = namedModel(frame);
+      if (kind === "reply") { current = named; return undefined; }
       if (named === undefined) return undefined;
       if (confirmed !== undefined) return named === confirmed ? undefined : unavailable;
       if (!foreign) told = named;

@@ -117,6 +117,20 @@ it("serves the current model when nothing else names the model", async t => {
 const unconfirmed: readonly (readonly [string, Script])[] = [
   ["the model is not the current one and the reply names none", { model: other }],
   ["the reply names another model", { modelReply: { models: { currentModelId: other } } }],
+  ["the reply reports an error instead of a model name", { model: other, modelReply: { _meta: { model: { Err: other } } } }],
+  ["the reply reports both success and error in the same result", {
+    model: other, modelReply: { _meta: { model: { Ok: other, Err: "Not available" } } },
+  }],
+  ["the reply names another model in its metadata", { modelReply: { _meta: { model: { Ok: other } } } }],
+  ["the reply names the model in its models but names another in its metadata", {
+    modelReply: { models: { currentModelId: wanted }, _meta: { model: other } },
+  }],
+  ["the reply names the model in its metadata but names another at the top", {
+    modelReply: { currentModelId: other, _meta: { model: wanted } },
+  }],
+  ["the reply names the model in its models but names another at the top", {
+    modelReply: { currentModelId: other, models: { currentModelId: wanted } },
+  }],
   ["an update before the reply names another model", { beforeModelReply: [update("config_option_update", { currentModelId: other })] }],
   ["the session names no current model and the reply names none", { current: null }],
   ["the current model is another one that no list shows", { current: "auto-smart" }],
@@ -136,6 +150,8 @@ for (const [label, script] of unconfirmed) {
 const confirmed: readonly (readonly [string, Script])[] = [
   ["the reply names it in the models", { model: other, modelReply: { models: { currentModelId: other } } }],
   ["the reply names it at the top", { model: other, modelReply: { currentModelId: other } }],
+  ["the reply names it as text in its metadata", { model: other, modelReply: { _meta: { model: other } } }],
+  ["the reply names it in a success result in its metadata", { model: other, modelReply: { _meta: { model: { Ok: other } } } }],
   ["an update before the reply names it", { model: other,
     beforeModelReply: [update("config_option_update", { currentModelId: other })] }],
 ];
