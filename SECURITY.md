@@ -28,10 +28,10 @@ update to the newest commit before reporting.
 subswitch is a **loopback-only development proxy**. Its intended clients are the developer's own tools on the same machine.
 It connects Claude Code to `api.anthropic.com` and the Codex backend.
 Direct Together AI requests require a `providers.together` block. An active metered redirect permits Together only for that rule.
-Global Kimi, Cursor and Grok Build can serve direct requests without provider blocks.
+Global Kimi and Grok Build can serve direct requests without provider blocks.
 See [Grok Build sign-in](#grok-build-sign-in).
 Direct Z.ai requests require [explicit opt-in](#zai-coding-plan-key).
-The relay's HTTP upstreams use TLS. Cursor uses the signed-in Cursor CLI.
+The relay's HTTP upstreams use TLS.
 
 Defense-in-depth controls built into the proxy:
 
@@ -39,7 +39,6 @@ Defense-in-depth controls built into the proxy:
   The relay requires a loopback `Host` and, if present, a loopback `Origin`.
   It checks both headers on HTTP and upgrade requests.
   Claude Code uses a plain HTTP local URL. Client traffic to subswitch stays on the machine.
-  The Cursor CLI connects to Cursor directly.
   Loopback is not authentication. The relay has no local token.
   Any local process that can reach the port can use the relay, including paid Together requests.
   See [Together AI API key](#together-ai-api-key).
@@ -95,7 +94,7 @@ process on the machine can send a Together request that spends your Together key
 
 ## Program write access
 
-Before Subswitch starts Grok Build, `agy`, the Devin CLI or the Cursor CLI, it checks the program and the folders above it.
+Before Subswitch starts Grok Build, `agy` or the Devin CLI, it checks the program and the folders above it.
 For `agy`, it also checks Node and the Subswitch hook file.
 You or root must own them, and other users must not have write access.
 A folder above them with the sticky bit is an exception.
@@ -247,11 +246,11 @@ A workspace file can name a Together model in a project `.claude/agents/*.md` fi
 or a project Claude Code settings file. The name can be a `together:` name, or the id or
 family name of a registered Together model. With the provider block and a usable key, those requests spend the user's Together balance.
 They also send the conversation to Together. Check the agent files and settings in a
-cloned repository for Together, Kimi, Cursor, Z.ai, `agy`, `ollama:` and `devin:` model names.
+cloned repository for Together, Kimi, Z.ai, `agy`, `ollama:` and `devin:` model names.
 An `ollama:` name sends the conversation only to the Ollama server on this computer.
 Subswitch refuses a model that Ollama marks as remote, but it cannot prove where Ollama processes a prompt. If the user config has the `providers.ollama` block,
 the request can start Ollama and load a model.
-Text `subswitch doctor` lists agent pins that use your Kimi, Cursor, `agy` or Devin sign-in in
+Text `subswitch doctor` lists agent pins that use your Kimi, `agy` or Devin sign-in in
 auto mode. It lists a Together agent pin only when it finds no usable key or when Together removes the model.
 The startup host check accepts `https://api.together.ai/v1` by default. With
 `providers.together.allowInsecureBaseUrl: true` it also accepts `api-inference.together.ai`
@@ -315,24 +314,6 @@ and they use the user's Kimi plan. Each Kimi request sends the conversation to K
 with tool results (which can hold file contents) and images. Kimi's terms and data
 policies apply. Kimi thinking stays in bounded process memory and is never sent to the
 client.
-
-## Cursor CLI sign-in
-
-Cursor uses auto mode without a block. The whole `providers.cursor` block loads only from
-user config or a file that `SUBSWITCH_CONFIG` names. Set `providers.cursor.enabled: false` to turn the route off.
-The relay starts Cursor only for a valid Cursor Messages request that passes the model and billing checks.
-Each turn checks sign-in status before the prompt. The CLI uses your sign-in. SubSwitch does not read or renew it.
-
-**Local access and data.** Any local process that can reach the relay can use the route.
-Paid models need `providers.cursor.allowPaidModels: true`. Subswitch always refuses unknown or unverified models.
-The CLI sends prompts, system text, tool definitions, and tool results to Cursor.
-The CLI controls which local files it sends to Cursor. SubSwitch cannot prevent the CLI
-from sending files that your account can read.
-
-**Local files.** SubSwitch removes the private config folder with its chat workspace.
-The CLI can keep chat data under the Cursor home. The `agent mcp enable` approval stays
-under your home, outside the workspace config. SubSwitch cannot remove either.
-See [Cursor data and local access](docs/providers/grok.md#cursor-data-and-local-access).
 
 ## Grok Build sign-in
 
@@ -441,7 +422,7 @@ Another admin user of the same Mac can replace the Devin CLI from Homebrew.
 **Local files.** Devin puts its session store at `sessions/cli/` in the private folder.
 The private chat folder is `<stateDir>/devin/<port>/<uuid>`.
 The relay writes token records to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [record fields](docs/providers/devin.md#devin-usage-records).
-See the [state folder location](docs/providers/grok.md#cursor-data-and-local-access).
+See the [state folder location](docs/providers/grok.md#grok-build-data-and-local-files).
 The CLI downloads a search tool and model, feature, team, and user data into the private home for each new conversation folder.
 See [start time and download size](docs/providers/devin.md#devin-models-and-message-limits).
 

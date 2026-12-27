@@ -17,6 +17,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `subswitch models`, its `--json` form, the start banner and the health reply of the relay show the three Grok Build models by default, also when the program is not installed. `models --json` then also has a top-level `grok` object. With no block, the health reply has `state: "on"` and `configured: false`.
 - `subswitch login grok` has no step to do. It prints one line that tells you where to sign in, and exits 0.
 
+### Removed
+
+- **BREAKING:** The route through the Cursor CLI. Composer goes away. The `providers.cursor` block has no effect, and Subswitch does not start the Cursor CLI.
+  If you have only the Cursor CLI, install Grok Build and sign in. See [Set up Grok Build](docs/providers/grok.md#set-up-grok-build).
+  - `providers.cursor.enabled: false` has no effect. To turn the Grok route off, set `providers.grok.enabled` to `false`.
+  - A saved Grok name still works and selects Grok Build, such as bare `grok` or `cursor:grok-4.7-high`. Its effort level and `-fast` have no effect.
+  - Bare `composer` and each other `cursor:` name get HTTP 400: "This name belongs to a route that was removed. Subswitch has only Grok models here. Select `grok:grok`." Subswitch sends nothing to Anthropic for them.
+  - An alias whose name starts with `grok:` does not work any more. Rename it.
+  - A saved redirect to a removed route loads and does nothing. A config that loaded before still loads.
+  - The relay drops a saved `authFallbacks` entry for bare `grok` or a saved Grok name, and logs the reason `source_not_allowed`.
+  - `subswitch models --json` has no `cursor` field.
+  - The old state folders stay on the disk: `cursor`, `cursor-config`, `cursor-cwd` and `cursor-usage` in `~/.cache/subswitch`, or in `subswitch` under `XDG_CACHE_HOME`. Stop the old relay first. You can delete them.
+
 ## [0.18.0] - 2026-12-26
 
 ### Changed

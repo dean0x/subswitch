@@ -214,7 +214,7 @@ With `enabled: false`, the row reports `not_checked`. It checks only the environ
 | Row field | Meaning |
 |-----------|---------|
 | `id` | Provider ID. |
-| `enabled` | Always `true` for Codex and `false` for Gemini. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi, Cursor, `agy`, Devin and Grok can serve direct requests in auto mode even when this field is `false`. |
+| `enabled` | Always `true` for Codex and `false` for Gemini and Cursor. For other providers, `true` only if their block is in the config file and not explicitly off. Kimi, `agy`, Devin and Grok can serve direct requests in auto mode even when this field is `false`. |
 | `state` | Result of the local check. See the states below. |
 | `expiresAt` | Access-token expiry in UTC, or `null`. It can be in the past even when the state is `signed_in`. |
 | `renewable` | Whether the local sign-in record has data for a renewal. |
@@ -236,7 +236,7 @@ The `program` check starts no program. The output has no path.
 | `expired` | The Kimi sign-in file marks the sign-in as ended. |
 | `unknown` | The command could not determine the sign-in state. |
 | `not_checked` | The command did not check the provider's sign-in store. |
-| `removed` | The Gemini route is not available. The command makes no Gemini check. |
+| `removed` | The Gemini or Cursor route is removed. The command makes no check for it. |
 
 For Ollama, `signed_in` means ready: the report has at least one checked local model.
 If the server is stopped and Subswitch can start Ollama, the saved snapshot can still give this result. It does not confirm the server is up.
@@ -246,11 +246,7 @@ The Ollama row has `expiresAt: null` and `renewable: false`.
 `doctor --json` reads and parses the Kimi sign-in file through the Kimi store, even without a Kimi block.
 It takes no Kimi lock, writes no file, does not renew the sign-in and prints no tokens.
 
-The command checks for a Cursor sign-in even without a Cursor block.
-On macOS, the command queries only Keychain item attributes for Cursor. It does not read the item value.
-For Cursor, it can also use one `lstat` to check for a regular sign-in file. It does not open the file.
-The text doctor uses `cursor-agent status` for a configured Cursor provider. The JSON doctor never runs the Cursor CLI.
-The two views use different evidence and can report different states.
+The text doctor and the JSON doctor use different evidence and can report different states.
 The Gemini, Cursor and `agy` JSON rows always have `expiresAt: null` and `renewable: false`.
 The `agy` row has `state: "not_checked"`. It does not check the sign-in.
 The Grok row also has `state: "not_checked"`, `expiresAt: null` and `renewable: false`.
@@ -266,11 +262,7 @@ A missing or old program, or a missing guard program, makes it fail.
 With no block, it looks only at the installation and starts no Grok program. It does not change the exit code.
 It warns about a missing guard program only when it finds Grok.
 When the route is on, it names each project agent file that uses a `grok:` model.
-Cursor `signed_out` can also mean that Cursor moved its sign-in store. Subswitch never turns a provider off because of a row state.
-
-In a test on macOS 27.2.1 with a locked keychain, the Cursor check showed no dialog and still gave a result.
-A locked keychain can still give `signed_in` because the lookup checks only if the item exists.
-This result is not a macOS guarantee.
+Subswitch never turns a provider off because of a row state.
 
 **Exit codes:**
 
@@ -339,9 +331,6 @@ If the new relay exits after it takes ownership, start a relay again.
 For a 0.14.0 relay, the command gives a hint only. Restart when no session is busy.
 For a relay that launchd manages, use the [service restart command](#macos-login-service).
 
-A restart does not move open Cursor chats. A Cursor tool result for the old chat gets HTTP 400 from the new relay.
-Start a new chat, or use `/compact`.
-
 ### macOS login service
 
 Use `subswitch service install` to install and start one service per user.
@@ -370,8 +359,6 @@ If it cannot find one of them, set `providers.agy.binaryPath` or `providers.devi
 to the absolute path of the program. Then restart the service.
 For Grok, it looks only in `~/.local/bin` and `~/.grok/bin`.
 If it cannot find Grok, set `providers.grok.binaryPath` to the absolute path of the program. Then restart the service.
-For Cursor, set `providers.cursor.binaryPath`
-to the absolute path of the CLI if the service cannot find it.
 
 `subswitch restart` does not restart the installed service. To restart it, run:
 

@@ -29,7 +29,7 @@ interface PickerRow {
   readonly billing: CatalogBilling;
 }
 
-type CatalogBilling = "included" | "paid" | "unknown";
+type CatalogBilling = "included" | "unknown";
 
 const MAX_CATALOG_ROWS = 1_024;
 const MAX_CATALOG_BYTES = 256 * 1024;

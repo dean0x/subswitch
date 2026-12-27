@@ -52,9 +52,9 @@ Check the file rules with `subswitch doctor`. Wait at least 1 s after the write.
   An `ollama:` target needs a `providers.ollama` block. Its model must pass the local checks at request time.
   If Ollama is off, the relay keeps the rule and `doctor` shows a `redirect warning:` row.
   A request that the rule sends to Ollama then gets a local 400 that names the rule.
-  A `cursor:` model cannot be a target.
+  A `grok:` model cannot be a target.
   Kimi needs a `providers.kimi` block. The relay refuses an invalid active rule at startup.
-- An enabled redirect to a removed Gemini model loads as a dead rule. It does not match requests.
+- An enabled redirect to a removed route, Gemini or Cursor, loads as a dead rule. It does not match requests.
   The banner and `doctor` mark the rule as dead. A disabled rule stays off.
 - The health reply includes `modelRedirects` only if the relay has rules.
   This list includes disabled and dead rules.
@@ -95,8 +95,8 @@ Replace `ORG/MODEL` with the exact model ID from Together.
 For each paid entry, set its own `"metered": true`. Do not set `metered` on the rule.
 Kimi requires `providers.kimi`. An `ollama:` fallback requires `providers.ollama` and must pass the same local checks as a direct Ollama request.
 If Ollama is off, a hop to that fallback gets a local 400 and the relay tries no later target.
-The relay refuses Anthropic and Cursor as fallback targets.
-An enabled rule with a removed Gemini fallback stops load with `target route was removed`.
+The relay refuses Anthropic and `grok:` models as fallback targets.
+An enabled rule with a fallback to a removed route stops load with `target route was removed`.
 Set `"enabled": false` to stop fallbacks for this rule.
 
 **Triggers.** The default is `["limit"]`. Set `triggers` on a `primary` rule to opt in to other Anthropic replies.
@@ -230,16 +230,17 @@ An older relay refuses a config file with this key.
 - The relay checks up to 64 entries in file order. The one-based position counts all entries, even ignored entries.
   A repeated source key rejects the config, even if one spelling uses JSON escapes.
 - The relay ignores an entry if the source does not resolve, its provider is off, or the Claude model is not valid.
-  A Kimi or Cursor source does not need a provider block. An explicit off setting excludes the source.
+  A Kimi source does not need a provider block. An explicit off setting excludes the source.
   Together needs its block for direct requests and for this table.
   Z.ai, `agy`, and Devin cannot be sources. A `zai:`, `agy:`, or `devin:` entry fails config load.
   The relay ignores an `ollama:` source, because a local model has no sign-in.
+  Grok Build cannot be a source. The relay ignores a `grok` or `grok:` entry, and a saved Grok name, with the reason `source_not_allowed`.
+  It ignores an entry for a removed route, such as `composer`, with the reason `provider_off`.
   A request for a removed Gemini model gets the removal reply, not a switch to Claude.
 
 | Provider | When the relay can switch to Claude |
 | --- | --- |
 | Codex, Kimi, Together | A final model call returns HTTP 401. |
-| Cursor | The relay does not switch on a Cursor failure. |
 
 A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.
 Run the command for your provider in your own terminal:
@@ -249,7 +250,6 @@ Run the command for your provider in your own terminal:
 | Codex | `codex login` |
 | Kimi (global) | `kimi login` |
 | Kimi (mainland China) | `kimi login --region mainland-cn` |
-| Cursor | `agent login` |
 
 After you sign in again, retry the request. The next request can use the new sign-in without a relay restart.
 An HTTP 401 from a setup call or a token service does not qualify.

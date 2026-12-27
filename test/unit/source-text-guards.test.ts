@@ -1272,7 +1272,7 @@ describe("source-text guards: the Grok Build route", () => {
       assert.ok(files.includes(name), `The search must find ${name}`);
     }
     assert.deepEqual(files.filter(file => namesOlderProduct(readSrc(file))), [], "Remove the older name from these files");
-    for (const [page, heading] of [["docs/providers/grok.md", "## Grok Build"], ["SECURITY.md", "## Grok Build sign-in"]] as const) {
+    for (const [page, heading] of [["docs/providers/grok.md", "## Set up Grok Build"], ["SECURITY.md", "## Grok Build sign-in"]] as const) {
       const text = readRepo(page).split(`\n${heading}\n`)[1]?.split("\n## ", 1)[0];
       assert.ok(text, `${page} must hold ${heading}`);
       assert.equal(namesOlderProduct(text), false, `${page}: ${heading} names the older product`);

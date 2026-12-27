@@ -77,7 +77,7 @@ how the request was dispatched. Valid values:
 | `codex:{endpoint}:{model}` | The relay sends the request to Codex, for example `codex:messages:gpt-6.2-sol` or `codex:count_tokens:gpt-6.2-sol`. |
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the full id of the registered row, or for an unlisted model the id after the `together:` prefix |
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
-| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
+| `cursor:{endpoint}:{model}` | A name of the removed Cursor route, for example `cursor:messages:composer`. The relay returns a local 400. |
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
 | `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests can use auto mode. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
@@ -156,8 +156,7 @@ This header is present on:
   translates Together Chat Completions → Anthropic Messages.
 - **Kimi-leg responses**: the same rule applies to the Kimi leg, which rebuilds the
   Kimi Messages stream before it reaches the client.
-- **Cursor-leg responses**: SubSwitch converts Cursor CLI output to Messages replies.
-  The header is present on these replies and on local Cursor errors.
+- **Removed routes**: the relay writes the reply for a name of a removed route, so the header is present.
 - **Relay management endpoints**: `/__subswitch/health` (200 OK), and any
   unrecognized `/__subswitch/*` path (404, fixed body, path not reflected).
 

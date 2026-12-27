@@ -15,8 +15,8 @@ and the qualified [Z.ai models](providers/zai.md#zai-glm-coding-plan).
 Routing follows the registry so a new model becomes available on upgrade with no config edit.
 An undeclared, non-reserved model ID that has no other route goes to Anthropic unchanged.
 The relay logs one `model_unresolved` warning for it.
-Cursor claims `composer`, `grok` and the `cursor:` qualifier. It sends the ID to the CLI after its
-[model checks](providers/grok.md#cursor-models). The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
+Bare `grok` selects Grok Build. Bare `composer` and the `cursor:` names belong to a [removed route](providers.md#removed-cursor-route).
+The registry itself is not configurable. To reach a Codex model before SubSwitch registers it, point a
 `providers.codex.aliases` entry at its id (`"sol-next": "gpt-future-sol"`, replacing
 the illustrative target with a real model ID available to your account). The alias
 routes to Codex, as do its declared full target ID and qualified spellings such as
@@ -30,8 +30,8 @@ the provider still determines model availability and account access. Run
 The proxy does not poll provider catalogs or guess future model IDs at startup.
 With default routing, each bare name selects its target in the table.
 A configured alias of the same name wins over a bare family. Exact model IDs stay pinned.
-The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare Cursor family.
-These collisions do not invalidate alias declarations. A bare Cursor family does not change an existing alias route.
+The relay logs `alias_shadowed` when an exact ID takes precedence over an alias or an existing alias takes precedence over a bare name such as `grok`.
+These collisions do not invalidate alias declarations. A bare name does not change an existing alias route.
 Text `subswitch doctor` warns if a user alias or its target starts with `devin:`.
 
 The Codex rows other than `astra` and `terra` match the
@@ -78,14 +78,14 @@ Both IDs completed a live request on 2026-12-06, but the registry marks both as 
 ### `subswitch models --json`
 
 `subswitch models --json` returns one JSON object. It reports the model registry,
-aliases, redirect rules, and Cursor policy for the current config.
-It makes no network calls, reads no credentials, and does not start the Cursor CLI.
+aliases and redirect rules for the current config.
+It makes no network calls, reads no credentials, and starts no provider program.
 
 ```
 subswitch models --json | jq .models[].id
 ```
 
-**Claude Code schema** (`schemaVersion: 1`, with abbreviated `models` and `basePool` arrays):
+**Claude Code schema** (`schemaVersion: 1`, with an abbreviated `models` array):
 
 ```json
 {
@@ -102,7 +102,7 @@ subswitch models --json | jq .models[].id
     { "id": "together", "displayName": "Together", "routing": "registry" },
     { "id": "kimi", "displayName": "Kimi", "routing": "registry" },
     { "id": "gemini", "displayName": "Gemini", "routing": "registry", "state": "removed" },
-    { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry" }
+    { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry", "state": "removed" }
   ],
   "models": [
     {
@@ -139,13 +139,7 @@ subswitch models --json | jq .models[].id
       "status": "on",
       "reason": "ok"
     }
-  ],
-  "cursor": {
-    "qualifier": "cursor:",
-    "active": false,
-    "allowPaidModels": false,
-    "basePool": ["composer-2.5", "grok-4.7-high", "cursor-grok-4.6-high"]
-  }
+  ]
 }
 ```
 
@@ -153,8 +147,9 @@ subswitch models --json | jq .models[].id
 
 - `schemaVersion` is an integer. A change that breaks compatibility increases it.
   For the default or `--client claude-code` output, check `schemaVersion === 1` first.
-- `modelRedirects` and `cursor` are new keys in schema 1. If either key is absent, the CLI is an older version.
-  Check for each key before use. Do not treat a missing `modelRedirects` key as an empty list.
+- `modelRedirects` is a newer key in schema 1. If it is absent, the CLI is an older version.
+  Check for the key before use. Do not treat a missing `modelRedirects` key as an empty list.
+- The report has no `cursor` field. Older versions have one.
 - `configPath` is a local path. Do not publish it.
 - `gen` is an integer tuple (`[5, 6]`), not a string (`"5.6"`). Use it to compare generations as numbers.
   The report omits `gen` when the registry does not give a generation.
@@ -166,7 +161,7 @@ subswitch models --json | jq .models[].id
   (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Absence means the
   full backend set applies. Every GPT-6 entry declares `low`, `medium`, `high`, `xhigh`, `max`.
 - Schema 1 `providers[].id` uses `anthropic`, `codex`, `together`, `kimi`, `gemini`, `cursor`, `agy`, `devin`, and `grok`.
-  The Gemini provider has `state: "removed"`. Its models have `routable: false`.
+  The Gemini and Cursor providers have `state: "removed"`. The Gemini models have `routable: false`. The report has no Cursor models.
   The `agy` provider reports route state, not sign-in or readiness.
   The Devin provider reports route state and family count. When on, the top-level `devin` object lists the compiled families.
   The `grok` provider reports route state and model count. When on, the top-level `grok` object lists the three model IDs.
@@ -212,15 +207,6 @@ Only the user can opt in to a metered target. Older releases can reject that con
 Do not write non-default `triggers` into a user config on the user's behalf. Older releases reject the `triggers` key.
 Omit `triggers` to keep the default and support those releases.
 
-**Cursor policy (`cursor`)**
-
-| Field | Value |
-| --- | --- |
-| `qualifier` | `"cursor:"`. |
-| `active` | `true` when the config has a `providers.cursor` block that is not explicitly off. It does not report sign-in or CLI availability. |
-| `allowPaidModels` | The boolean value of `providers.cursor.allowPaidModels`. The default is `false`. |
-| `basePool` | The model IDs compiled into subswitch. This list is not a live Cursor catalog. |
-
 **Explicit route report (schema 3)**
 
 Use `subswitch models --json --schema-version 3 --client claude-code` to discover explicit routes.
@@ -239,9 +225,8 @@ Schema 4 accepts only the Claude Code client, which is the default. It returns o
 It uses the compiled catalog, local config, and the saved Ollama snapshot for the configured address.
 It does not read sign-in data, start a provider, or make network calls. Schema 1 keeps its format.
 
-- `providers` lists the qualifiers and config enablement. Kimi and Cursor show `enabled: true` in auto mode.
-  Gemini shows `enabled: false` and `state: "removed"`. Its rows have `picker: false`.
-  Cursor also reports `allowPaidModels`.
+- `providers` lists the qualifiers and config enablement. Kimi shows `enabled: true` in auto mode.
+  Gemini and Cursor show `enabled: false` and `state: "removed"`. Gemini rows have `picker: false`. Cursor has no rows.
   Grok shows its state and model count. In auto mode, it is on. When on, `families` has its three models with a context window of 256000 and `unknown` billing.
   Ollama reports an opaque `endpointId` and a `snapshotRevision`. The revision is `null` if Ollama is off or no valid snapshot exists.
 - `families` includes family winners and models without a family, including all six Together models.
@@ -250,13 +235,12 @@ It does not read sign-in data, start a provider, or make network calls. Schema 1
   Use `picker` to select candidate rows. Not every row is a usable family alias.
   Kimi rows list the effort values the route accepts and report `defaultEffort: "high"`.
   Ollama lists only checked local models with their context limits and qualified names.
-  `billing` is `included`, `paid` or `unknown`.
-  Cursor plan pool families and local Ollama models say `included`. Cursor paid-only families say `paid`.
-  All other rows, including unverified Cursor versions, say `unknown`. Do not read `unknown` as included.
+  `billing` is `included` or `unknown`.
+  Local Ollama models say `included`. All other rows say `unknown`. Do not read `unknown` as included.
   Together requests use your Together balance.
 - `danglingAliases` lists configured aliases whose targets are not in the catalog. They do not add picker rows.
 
-The catalog does not check live access or your account. Your plan can differ from the Cursor billing record.
+The catalog does not check live access or your account.
 
 ## Effort control
 

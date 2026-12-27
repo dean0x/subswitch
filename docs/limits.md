@@ -1,6 +1,6 @@
 # Limits
 
-Each provider page also has the limits of its route. See [Providers](providers.md), [Grok Build limits](providers/grok.md#grok-build-config-keys-and-limits) and [Cursor limits](providers/grok.md#cursor-limits).
+Each provider page also has the limits of its route. See [Providers](providers.md) and [Grok Build limits](providers/grok.md#grok-build-config-keys-and-limits).
 
 ## Known limitations
 
