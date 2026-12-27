@@ -17,6 +17,7 @@ it("lists login and refuses unknown names, extra arguments and invalid flags wit
   assert.equal(help.code, 0);
   assert.ok(help.stdout.includes("  login zai [--accept-terms]\n"));
   for (const name of ["agy", "devin"]) assert.ok(help.stdout.includes(`  login ${name}\n`), name);
+  assert.ok(!help.stdout.includes("login grok"), "Grok has no login command");
   for (const args of [
     ["never-echo-name"], ["zai", "never-echo-extra"], ["zai", "--never-echo-flag"], ["agy", "--never-echo-flag"], ["devin", "--never-echo-flag"],
   ]) {
@@ -75,4 +76,13 @@ it("requires explicit terms consent on non-TTY input and saves only the opt-in",
   const log = await readExecLog(folders);
   assert.deepEqual(log, [...networkControl, "preload", "preload"]);
   assert.equal([saved.stdout, saved.stderr, refused.stdout, refused.stderr, config, ...log].some(text => text.includes(key)), false);
+});
+
+it("prints one line for a grok login and reads no config", async (t) => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, "not a config");
+  const result = await runCliChild(folders, ["login", "grok"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, "Subswitch has no sign-in command for Grok. Start `grok` in your terminal and sign in there.\n");
 });

@@ -22,6 +22,8 @@ interface LoginProvider {
   readonly flags: readonly string[];
   /** Flags that the command accepts and ignores, so that old scripts do not fail. The usage text does not list them. */
   readonly unlistedFlags?: readonly string[];
+  /** True when the usage text does not list the command. */
+  readonly unlisted?: boolean;
   run(flags: ReadonlySet<string>, deps: LoginDeps): Promise<number>;
 }
 
@@ -105,14 +107,24 @@ const autoRouteLogin = (name: "agy" | "devin") => ({
   },
 });
 
+/** Grok signs in with its own program. The command only says that. */
+const grokLogin = {
+  name: "grok", flags: [], unlistedFlags: [ACCEPT_TERMS], unlisted: true,
+  run: async (_flags: ReadonlySet<string>, deps: LoginDeps): Promise<number> => {
+    deps.write("Subswitch has no sign-in command for Grok. Start `grok` in your terminal and sign in there.");
+    return 0;
+  },
+};
+
 const LOGIN_PROVIDERS = [
   { name: "zai", flags: [ACCEPT_TERMS], run: runZaiLogin },
   autoRouteLogin("agy"),
   autoRouteLogin("devin"),
+  grokLogin,
 ] as const satisfies readonly LoginProvider[];
 
 export const loginUsage = (table: readonly LoginProvider[] = LOGIN_PROVIDERS): readonly string[] =>
-  table.map(row => [`subswitch login ${row.name}`, ...row.flags.map(flag => `[${flag}]`)].join(" "));
+  table.filter(row => row.unlisted !== true).map(row => [`subswitch login ${row.name}`, ...row.flags.map(flag => `[${flag}]`)].join(" "));
 
 export const parseLogin = (args: readonly string[], table: readonly LoginProvider[] = LOGIN_PROVIDERS): Result<LoginCommand, string> => {
   const [name, ...rest] = args;
