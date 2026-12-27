@@ -375,6 +375,7 @@ it("ends the chat at a report of a hosted tool in a channel of the agent's own",
   assert.ok((await f.open()).ok);
   const turn = f.prompt();
   f.send({ method: "sample/activity", params: { sessionUpdate: "tool_call", toolCallId: "hosted", name: "web_search" } });
+  f.finish();
   assert.deepEqual(await turn, err("builtin_tool_blocked"));
   assert.deepEqual(methods(f), ["initialize", "session/new", "session/prompt"]);
   assert.deepEqual([f.sources, f.stopped()], [["client_method"], true]);
