@@ -276,7 +276,7 @@ async function start(t: TestContext, way: Way, state: State) {
       together: { env: { [TOGETHER_API_KEY_ENV]: randomUUID() }, platform: "linux", setTimer: () => () => {},
         exec: async () => assert.fail("Unexpected Keychain call") },
       kimi: kimiDeps, zai: { transport: "fake", fetch, keyEnv: { [ZAI_KEY_SPEC.envName]: zaiKeys.primary } },
-      cursor: { prepare: startProgram("cursor") }, agy: { prepare: startProgram("agy") },
+      agy: { prepare: startProgram("agy") },
       devin: { prepare: startProgram("devin") }, grok: { prepare: startProgram("grok") }, ollama: createRuntime,
     },
   });

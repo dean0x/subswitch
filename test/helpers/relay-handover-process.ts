@@ -15,7 +15,7 @@ import { createRelayNonce, publishRelayRecord, readHandoverRequest, readRelayRec
   writeHandoverRequest } from "../../src/relay-record.js";
 import { actionControlPath, actionDirectory, publishActionControl } from "../../src/routing/action-control.js";
 import { err, ok } from "../../src/result.js";
-import { createProxyServer, listenServer, type ProviderDepsById } from "../../src/server.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { cleanUp } from "./clean-up.js";
 import { buildTestDeps } from "./server-deps.js";
@@ -248,18 +248,16 @@ function asHandoverChild(child: ChildProcess, pid: number, onMessage: (raw: unkn
   };
 }
 
-// Only the fake Cursor binary and the loopback HTTP fixture can handle test traffic.
+// Only the loopback HTTP fixture can handle test traffic.
 const FixtureConfig = z.strictObject({
   configVersion: z.literal(2).optional(),
   anthropic: z.strictObject({ baseUrl: z.string() }),
-  providers: z.strictObject({ cursor: z.strictObject({ enabled: z.literal(true), binaryPath: z.string() }).optional(),
-    ollama: z.strictObject({ address: z.string() }).optional() }).optional(),
+  providers: z.strictObject({ ollama: z.strictObject({ address: z.string() }).optional() }).optional(),
 });
 
 export async function handoverFixture(t: TestContext, options: {
   home: string;
   config: Record<string, unknown>;
-  cursor?: ProviderDepsById["cursor"];
   childEntry?: string;
   invalidChildConfig?: boolean;
   dropListening?: boolean;
@@ -274,8 +272,7 @@ export async function handoverFixture(t: TestContext, options: {
   const parsed = loadConfig({ globalConfigPath: false, configPath, env: {}, readFile: () => text });
   assert.ok(parsed.ok);
   await writeFile(configPath, options.invalidChildConfig ? "not JSON" : text, { mode: 0o600 });
-  const deps = buildTestDeps(parsed.value.config, undefined,
-    options.cursor === undefined ? {} : { providerDeps: { cursor: options.cursor } });
+  const deps = buildTestDeps(parsed.value.config);
   assert.ok(deps.ok);
   const nonce = createRelayNonce();
   const server = createProxyServer({ ...deps.value, identity: { pid: process.pid, nonce } });
@@ -319,7 +316,7 @@ export async function handoverFixture(t: TestContext, options: {
         return true;
       }));
     },
-    disableCursorSweep: deps.value.disableCursorSweep,
+    disableSweep: deps.value.disableSweep,
     stage: async (next, nextCapability) => {
       if (options.holdCommit) {
         // The stop test aborts before commit. Never stage a late write after the home is gone.

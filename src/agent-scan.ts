@@ -2,7 +2,6 @@
 // No external dependencies — a parser for one `model:` line does not warrant one.
 
 import { MODEL_REGISTRY, isReservedAnthropicName, type RoutingTable, type ModelEntry, type ProviderId, resolveModel } from "./models.js";
-import { cursorBilling, cursorBillingState, cursorDefaultId } from "./cursor-models.js";
 import { isRemovedProvider } from "./config.js";
 import { ollamaModelNameKind } from "./ollama-models.js";
 
@@ -86,8 +85,6 @@ export type AgentFinding =
       readonly provider: ProviderId;
     })
   | (AgentFindingBase & { readonly kind: "plan_pin_project"; readonly severity: "info"; readonly provider: ProviderId })
-  | (AgentFindingBase & { readonly kind: "cursor_paid_model"; readonly severity: "info";
-      readonly billing: "paid-only" | "unverified" })
   /** Resolves to a preview model — excluded from family alias derivation. */
   | (AgentFindingBase & {
       readonly kind: "preview_only";
@@ -181,7 +178,6 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * @param files              Agent file path + text pairs to inspect.
  * @param table              Pre-built routing table (built once at startup by doctor).
  * @param configuredProviders Set of provider ids that have credentials available.
- * @param cursorPaidModels Whether Cursor is opted in and permits models outside its base pool.
  * @param registry           Model registry — injectable for testing retired/preview kinds.
  * @param keyRequiredProviders Providers whose pin fails without a credential.
  * @param namedSources      Configured named redirect sources, enabled or disabled.
@@ -194,7 +190,6 @@ export const parseFrontmatterModel = (text: string): string | undefined => {
  * - unknown_provider (info): resolveModel returns "unknown_qualifier". Informational because
  *   subswitch forwards the request to Anthropic unchanged — the qualifier does not block
  *   the request; only `ambiguous` stays "fail" because that conflict is subswitch-derived.
- * - cursor_paid_model (info): a Cursor pin is outside the base pool and paid models are allowed.
  * - provider_auto (info): resolves to a provider that uses the user's sign-in in auto mode.
  * - retired       (info): resolves to a registry entry marked retired. For a provider in
  *   keyRequiredProviders, a missing credential also gives provider_unconfigured.
@@ -206,7 +201,6 @@ export const checkAgentModels = (
   files: ReadonlyArray<{ readonly path: string; readonly text: string }>,
   table: RoutingTable,
   configuredProviders: ReadonlySet<string>,
-  cursorPaidModels: boolean,
   registry: readonly ModelEntry[] = MODEL_REGISTRY,
   keyRequiredProviders: ReadonlySet<string> = new Set(),
   namedSources: ReadonlySet<string> = new Set(),
@@ -255,13 +249,6 @@ export const checkAgentModels = (
         const { target } = resolution;
         if (projectPaths.has(path) && planNoticeProviders.has(target.provider)) {
           findings.push({ file: path, model, kind: "plan_pin_project", severity: "info", provider: target.provider });
-        }
-        if (target.provider === "cursor" && cursorPaidModels) {
-          const billing = cursorBillingState(cursorBilling(cursorDefaultId(target.id)));
-          if (billing !== "pool") {
-            findings.push({ file: path, model, kind: "cursor_paid_model", severity: "info", billing });
-            break;
-          }
         }
         const auto = autoProviders.has(target.provider);
         if (auto) {

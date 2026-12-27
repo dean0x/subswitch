@@ -15,7 +15,6 @@ import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollam
 import { connectRefused, detectOllamaInstall } from "./ollama-install.js";
 import { ollamaSnapshotLocation, readOllamaSnapshot, type OllamaSnapshot } from "./ollama-snapshot.js";
 import type { ProveOllamaOwner } from "./ollama-owner.js";
-import type { KeychainItem, KeychainReadError } from "./keychain-read.js";
 import type { KimiErrorCode } from "./kimi-errors.js";
 import type { KeyProviderId } from "./api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId } from "./models.js";
@@ -58,12 +57,6 @@ export interface DoctorJsonDeps {
   readonly readBoundedFile: (path: string, cap: number, signal: AbortSignal) => Promise<Result<Buffer | undefined, BoundedFileReadError>>;
   /** Read the validated store record only. Stop the read on abort. */
   readonly readKimi: (path: string, signal: AbortSignal) => Promise<Result<{ readonly expires_at: number }, KimiErrorCode>>;
-  /**
-   * Query only attributes at the fixed login Keychain path. Omit `-w` and `-g`.
-   * Apply a deadline and use `SIGKILL` on timeout or abort.
-   * One test with a locked Keychain showed no dialog. This result is not a platform guarantee.
-   */
-  readonly probeKeychain: (item: KeychainItem, signal: AbortSignal) => Promise<Result<{ readonly modifiedAtMs: number }, KeychainReadError>>;
   /** Check the directory entry once. Do not open or follow the file. */
   readonly lstat: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
   /** For the layout check only. The type gives no way to start the program. */

@@ -16,21 +16,9 @@ import { ollamaModelNameKind } from "./ollama-models.js";
 import { createLsofRunner, createOllamaOwnerProver } from "./ollama-owner.js";
 import { createOllamaRuntime, type OllamaRuntime, type OllamaRuntimeDeps, type OllamaSpawn } from "./ollama-runtime.js";
 import { stageOllamaSnapshot } from "./ollama-snapshot.js";
-import { CursorConversations } from "./cursor-conversations.js";
 import { isTrustedBinaryFile, livePrivateGroup, type AppBundleTrustFs, type LinkedBinaryTrustFs } from "./binary-trust.js";
-import { CURSOR_ERRORS, CURSOR_START_RETRY_DELAY_MS, cursorStartupReply, isRetryableCursorStart, type CursorErrorCode } from "./cursor-errors.js";
-import { countCursorTokens, prepareCursorRequest, type CursorLegLimits } from "./cursor-handler.js";
-import { createCursorLegCore, replyCursorFailure } from "./cursor-leg.js";
-import type { CursorModelLookups } from "./cursor-models.js";
-import { createCursorMcpPreflight } from "./cursor-mcp-list.js";
-import { CursorRegistry, registeredRunner } from "./cursor-registry.js";
-import {
-  createCursorRunner, prepareCursorFolders, resolveCursorBinary, type CursorFolders, type CursorRunner,
-} from "./cursor-runner.js";
-import { createCliGroupOwner, type CliSpawn, type SignalGroup } from "./cli-process.js";
+import { createCliGroupOwner, type CliSpawn } from "./cli-process.js";
 import { cliInstallFolders } from "./cli-binary.js";
-import { CursorUsageRecorder } from "./cursor-usage.js";
-import { prepareCursorWorkspaces } from "./cursor-workspace.js";
 import { isPrivateFolder, subswitchStateDir, subswitchStatePath } from "./routing/state-dir.js";
 import { apiKeyEnvPresence, createApiKeyReader, type ApiKeyReaderDeps, type ApiKeySpec } from "./api-key-reader.js";
 import { storeKeychainKey, type KeychainWriteExec } from "./api-key-store.js";
@@ -46,7 +34,6 @@ import { createKimiNativeStore } from "./kimi-native-store.js";
 import { readDoctorFile } from "./doctor-file-read.js";
 import type { DoctorJsonDeps } from "./doctor-json.js";
 import { createKimiHandler } from "./kimi-handler.js";
-import { createKeychainReader } from "./keychain-read.js";
 import http from "node:http";
 import { join } from "node:path";
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
@@ -69,7 +56,7 @@ import {
   aliasesByProvider, enumerateDestinations, withCredential, codexCredentialFor, explicitAliasConflicts, isLoopbackHost, kimiCredentialFor,
   authFallbackSourceAllowed, authFallbackSourceErrors, credentialKeyProvider, directRequestable, parseCredentialUrl,
   routingNameCollisions, isRemovedProvider, providerConfigFor, providerState, PROJECT_ALIAS_REJECTED, PROVIDER_ADMISSION,
-  type Config, type CredentialKindTable, type CursorProviderConfig, type LoadConfigResult, type RoutingDestination,
+  type Config, type CredentialKindTable, type LoadConfigResult, type RoutingDestination,
 } from "./config.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { createConsoleLogger, isAuthFallbackLogTarget, noopLogger, type Logger } from "./logger.js";
@@ -99,7 +86,7 @@ import {
 } from "./models.js";
 import { SUBSWITCH_NAME, SUBSWITCH_VERSION } from "./version.js";
 import type { HandOff, ProviderHandler } from "./provider-handler.js";
-import { createProviderLifecycle, PROVIDER_SHUTDOWN_MS, waitForProviderCloses } from "./provider-lifecycle.js";
+import { createProviderLifecycle, waitForProviderCloses } from "./provider-lifecycle.js";
 import type { PreparedConfigReload } from "./config-reload.js";
 import { systemClock, type RoutingClock } from "./routing/clock.js";
 import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
@@ -140,7 +127,7 @@ interface ServerStaticDeps {
   readonly codexRepairResults?: () => readonly CodexRepairResult[];
   /** Privileged default leg — handles everything that is not POST /v1/messages*. */
   readonly forwardAnthropic: AnthropicForwarder;
-  /** Record the TCP port before any request can start Cursor workspace recovery. */
+  /** Record the TCP port before any request can start a program route. */
   readonly recordBoundPort?: (ownedPort: number) => void;
 }
 
@@ -170,7 +157,7 @@ export interface ServerDeps extends ServerStaticDeps, HotDeps {
   ) => Result<HotDeps, "host" | "schema" | "deferred">;
   readonly shutdownProviders: () => Promise<void>;
   readonly activateOllama: (recordAvailable?: boolean) => void;
-  readonly disableCursorSweep: () => void;
+  readonly disableSweep: () => void;
 }
 
 /**
@@ -215,13 +202,6 @@ export interface ProviderDepsById {
   readonly codex: { readonly fetch: typeof fetch } | undefined;
   readonly together: TogetherKeyReaderDeps;
   readonly kimi: KimiStoreDeps;
-  readonly cursor: {
-    readonly prepare: (port: number) => Promise<Result<CursorStartup, CursorErrorCode>>;
-    readonly prepareWorkspaces?: typeof prepareCursorWorkspaces;
-    readonly now?: () => number;
-    readonly onStart?: (port: number) => void;
-    readonly onClose?: () => void;
-  };
   readonly zai: ApiKeyLegDeps;
   readonly agy: {
     readonly prepare: (port: number, binaryPath: string | undefined, sweep: () => boolean) =>
@@ -235,7 +215,7 @@ export interface ProviderDepsById {
 }
 
 /** Injected provider deps, by provider id. buildDeps uses the live deps for a missing entry. */
-export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini">]?: ProviderDepsById[K] };
+export type ProviderDeps = { readonly [K in Exclude<ProviderId, "gemini" | "cursor">]?: ProviderDepsById[K] };
 
 const zaiTransport = (deps: ProviderDeps | undefined) => deps?.zai?.transport === "fake" ? deps.zai.transport : "live";
 
@@ -391,11 +371,6 @@ export function liveOllamaDeps({ env = process.env, home = homedir(), childSpawn
   };
 }
 
-const loginKeychainDeps = () => ({
-  env: process.env, platform: process.platform, loginKeychainPath: join(homedir(), "Library", "Keychains", "login.keychain-db"),
-  exec: promisify(execFile), setTimer: scheduleTimer,
-});
-
 /** Give JSON doctor only local reads and presence probes. */
 export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
   const readers = liveApiKeyReaderDeps();
@@ -407,7 +382,6 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
     return { env: () => apiKeyEnvPresence(keyEnv, spec), probe: reader.keychainItemPresence };
   });
   const { openStore } = liveKimiStoreDeps();
-  const { probe } = createKeychainReader(loginKeychainDeps());
   return {
     now: Date.now, platform, home: env.HOME, env, apiKeys,
     ollama: liveOllamaDoctorDeps(),
@@ -420,7 +394,6 @@ export const liveDoctorJsonDeps = (): DoctorJsonDeps => {
         return err(cause instanceof KimiNativeError ? cause.code : "unavailable");
       }
     },
-    probeKeychain: probe,
     lstat: (path) => lstat(path),
     agyRunner: (binaryPath) => resolveLiveAgy(binaryPath, env),
     devin: liveDevinCommandDeps(homedir(), env),
@@ -439,12 +412,6 @@ const createKimiProvider = (provider: Config["providers"]["kimi"], logger: Logge
     cache: new ReasoningCache(maxEntries, maxBytes, true),
   });
 };
-
-export interface LiveCursorDeps extends CursorFolders {
-  readonly stateDir: string;
-  readonly binaryPath: string;
-  readonly runner: CursorRunner;
-}
 
 const liveCliBinaryFs = () => ({
   realpath: realpathSync.native, lstat: (path) => lstatSync(path), readlink: readlinkSync,
@@ -494,15 +461,6 @@ const signalAcpGroup = (pid: number, signal: NodeJS.Signals | 0): "sent" | "gone
   catch (error) { return error instanceof Error && "code" in error && error.code === "ESRCH" ? "gone" : "unknown"; }
 };
 
-const signalCliGroup: SignalGroup = (pid, signal) => {
-  try {
-    return process.kill(-pid, signal);
-  } catch {
-    // A group can exit before a signal reaches it.
-    return false;
-  }
-};
-
 const acpProcessIdentity = { startTime: readAcpProcessStartTime, gone: (pid: number) => signalAcpGroup(pid, 0) === "gone" };
 const liveAcpBinaryFs = (): DevinRunnerIo["fs"] => {
   const fs = liveCliBinaryFs();
@@ -531,166 +489,6 @@ export const resolveLiveAgy = (
   installFolders: cliInstallFolders(env["HOME"] ?? homedir()),
   signalGroup: (pid, signal) => signalAcpGroup(pid, signal) === "sent", processIdentity: acpProcessIdentity,
   ...(groups === undefined ? {} : { groups }), ...(admitSpawn === undefined ? {} : { admitSpawn }), fs: liveAcpBinaryFs() });
-
-/** Resolve the executable before any CLI start. Call only from Cursor startup or explicit diagnostics. */
-const resolveLiveCursor = async (
-  binaryPath: string | undefined, env: Readonly<NodeJS.ProcessEnv>, home: string,
-): Promise<Result<CursorStartup & { readonly binaryPath: string }, "binary_missing" | "state_folder">> => {
-  const binary = resolveCursorBinary(binaryPath, env["PATH"], liveCliBinaryFs());
-  if (!binary.ok) return binary;
-  const stateDir = await subswitchStateDir(env, home);
-  if (!stateDir.ok) return err("state_folder");
-  return ok({ stateDir: stateDir.value, binaryPath: binary.value, runnerFor: (folders) =>
-    createCursorRunner(binary.value, folders, { env, spawn: spawnCli, signalGroup: signalCliGroup }),
-  });
-};
-
-export const liveCursorDeps = async (
-  { binaryPath, port }: { readonly binaryPath?: string | undefined; readonly port: number },
-  env: Readonly<NodeJS.ProcessEnv> = process.env, home: string = homedir(),
-): Promise<Result<LiveCursorDeps, "binary_missing" | "state_folder">> => {
-  const resolved = await resolveLiveCursor(binaryPath, env, home);
-  if (!resolved.ok) return resolved;
-  const { stateDir, binaryPath: resolvedPath, runnerFor } = resolved.value;
-  const folders = await prepareCursorFolders(stateDir, port);
-  if (!folders.ok) return folders;
-  return ok({ stateDir, binaryPath: resolvedPath, ...folders.value, runner: runnerFor(folders.value) });
-};
-
-/** The standalone commands own no conversations, workspaces or usage records. */
-export const liveCursorCommandDeps = async (options: Parameters<typeof liveCursorDeps>[0]) => {
-  const ready = await liveCursorDeps(options);
-  if (!ready.ok) return ready;
-  const registry = new CursorRegistry({ maxConcurrentRuns: 1, removeWorkspace: () => {},
-    conversations: { closeAll: () => {} }, usage: { flush: () => {} } });
-  return ok({ binaryPath: ready.value.binaryPath, runner: registeredRunner(ready.value.runner, registry) });
-};
-
-interface CursorStartup {
-  readonly stateDir: string;
-  readonly runnerFor: (folders: CursorFolders) => CursorRunner;
-  readonly entryPath?: string;
-  readonly probe?: Parameters<typeof createCursorLegCore>[0]["probe"];
-}
-
-type CursorCore = ReturnType<typeof createCursorLegCore>;
-type CursorReady = Result<CursorCore, CursorErrorCode>;
-
-interface CursorViewState {
-  readonly startup: () => Promise<CursorReady> | undefined;
-  readonly isClosing: () => boolean;
-  readonly close: () => Promise<void>;
-}
-
-export const createCursorHandlerView = (state: CursorViewState, limits: CursorLegLimits,
-  logger: Pick<Logger, "log">, modelLookups?: CursorModelLookups): ProviderHandler => {
-  const canReply = (res: ServerResponse): boolean => {
-    if (res.destroyed || res.writableEnded) return false;
-    if (!state.isClosing()) return true;
-    replyCursorFailure(res, logger, CURSOR_ERRORS.relay_shutting_down);
-    return false;
-  };
-  return {
-    async handleMessages(_req, res, _raw, parsed, model, options) {
-      if (!canReply(res)) return;
-      const request = prepareCursorRequest(parsed, model, limits, modelLookups);
-      if (!request.ok) { replyCursorFailure(res, logger, request.error); return; }
-
-      let onClose = (): void => {};
-      const disconnected = new Promise<null>((resolve) => {
-        onClose = () => resolve(null);
-        res.once("close", onClose);
-      });
-      const ready = await Promise.race([state.startup(), disconnected]).finally(() => res.off("close", onClose));
-      if (ready === null || !canReply(res)) return;
-      if (!ready?.ok) { replyCursorFailure(res, logger, cursorStartupReply(ready?.error ?? "state_folder")); return; }
-      return ready.value.handlePrepared(res, request.value, options);
-    },
-    handleCountTokens(_req, res, raw) {
-      if (canReply(res)) respondJson(res, 200, JSON.stringify(countCursorTokens(raw)));
-    },
-    close: state.close,
-  };
-};
-
-function cursorRestartSettings(cursor: CursorProviderConfig) {
-  const { binaryPath, requestTimeoutMs, streamIdleTimeoutMs, maxConversationTokens, toolCallWindowMs,
-    maxConversations, conversationIdleMs, maxConcurrentRuns } = cursor;
-  return { ...(binaryPath === undefined ? {} : { binaryPath }), requestTimeoutMs, streamIdleTimeoutMs,
-    maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
-}
-
-type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
-
-const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
-  logger: Logger, deps?: ProviderDepsById["cursor"]) => {
-  let restartOnly: CursorRestartSettings | undefined;
-  let stopPreparing: ((code: "startup_timeout" | "relay_shutting_down") => void) | undefined;
-  let startup: Promise<CursorReady> | undefined;
-  let retryAt: number | undefined;
-  let closing: Promise<void> | undefined;
-  let registry: CursorRegistry | undefined;
-  const now = deps?.now ?? systemClock.monotonic;
-  const prepare = async (port: number, settings: CursorRestartSettings, signal: AbortSignal): Promise<CursorReady> => {
-    const inputs = await (deps?.prepare(port) ?? resolveLiveCursor(settings.binaryPath, process.env, homedir()));
-    if (!inputs.ok) return inputs;
-    if (signal.aborted) return err("startup_timeout");
-    const { stateDir, runnerFor, entryPath, probe } = inputs.value;
-    const workspaces = await (deps?.prepareWorkspaces ?? prepareCursorWorkspaces)(stateDir, port, {
-      ...(entryPath === undefined ? {} : { entryPath }),
-      onCleanupFault: () => logger.log("warn", CURSOR_ERRORS.state_folder.event),
-      sweep,
-    });
-    if (!workspaces.ok) return workspaces;
-    if (signal.aborted) return err("startup_timeout");
-    const usage = new CursorUsageRecorder(stateDir, port, logger);
-    const conversations = new CursorConversations({ maxConversations: settings.maxConversations,
-      conversationIdleMs: settings.conversationIdleMs, now, onEvict: workspaces.value.remove });
-    const nextRegistry = new CursorRegistry({ maxConcurrentRuns: settings.maxConcurrentRuns,
-      removeWorkspace: workspaces.value.remove, conversations, usage });
-    const runner = registeredRunner(runnerFor(workspaces.value.folders), nextRegistry);
-    const core = createCursorLegCore({ provider: settings, runner, registry: nextRegistry, workspaces: workspaces.value, conversations,
-      preflight: createCursorMcpPreflight(runner, now), usage, logger, probe });
-    registry = nextRegistry;
-    return ok(core);
-  };
-  const startCursor = (settings: CursorProviderConfig): Promise<CursorReady> | undefined => {
-    if (closing !== undefined || stopPreparing !== undefined ||
-        (startup !== undefined && (retryAt === undefined || now() < retryAt))) return startup;
-    const port = ownedPort();
-    if (port === undefined) return;
-    deps?.onStart?.(port);
-    restartOnly ??= cursorRestartSettings(settings);
-    retryAt = undefined;
-    const abort = new AbortController();
-    let stop = (_code: "startup_timeout" | "relay_shutting_down"): void => {};
-    const stopped = new Promise<CursorReady>((resolve) => {
-      stop = (code) => { abort.abort(); resolve(err(code)); };
-    });
-    stopPreparing = stop;
-    const timer = setTimeout(() => stop("startup_timeout"), restartOnly.requestTimeoutMs).unref();
-    // A deadline ends the reply wait. The workspace sweep can still have work to do.
-    const prepared = prepare(port, restartOnly, abort.signal)
-      .catch((): CursorReady => err("state_folder"))
-      .finally(() => { stopPreparing = undefined; });
-    startup = Promise.race([prepared, stopped]).then((ready) => {
-      if (!ready.ok && isRetryableCursorStart(ready.error) && closing === undefined) retryAt = now() + CURSOR_START_RETRY_DELAY_MS;
-      return ready;
-    }).finally(() => clearTimeout(timer));
-    return startup;
-  };
-  const close = (): Promise<void> => {
-    deps?.onClose?.();
-    closing ??= registry?.closeAll(PROVIDER_SHUTDOWN_MS) ?? Promise.resolve();
-    stopPreparing?.("relay_shutting_down");
-    return closing;
-  };
-  const viewFor = (settings: CursorProviderConfig, limits: CursorLegLimits): ProviderHandler => createCursorHandlerView({
-    startup: () => startCursor(settings),
-    isClosing: () => closing !== undefined, close,
-  }, limits, logger);
-  return { get restartOnly() { return restartOnly; }, close, viewFor };
-};
 
 const acpSweepProcesses = { groupId: readRelayGroupId, startTime: readAcpProcessStartTime, signalGroup: signalAcpGroup };
 
@@ -1027,7 +825,7 @@ interface HotBuildDeps {
   readonly pins: PinMap;
   readonly forwardAnthropic: AnthropicForwarder;
   readonly codex: ProviderHandler;
-  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof createCursorProvider>, ReturnType<typeof bindAgyProvider>, ReturnType<typeof bindDevinProvider>,
+  readonly lifecycle: ReturnType<typeof createProviderLifecycle<ReturnType<typeof bindAgyProvider>, ReturnType<typeof bindDevinProvider>,
     ReturnType<typeof bindGrokProvider>>>;
   readonly keyReaders: KeyProviderTable<ApiKeyReaderDeps>;
   readonly zaiAuth: ReturnType<typeof createZaiAuth>;
@@ -1087,7 +885,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     ...(directRequestable(config, "kimi") ? { kimi: { config: kimi, deps: kimiDeps, create: () => createKimiProvider(kimi, logger, kimiDeps) } } : {}),
     ...(directRequestable(config, "zai") ? { zai: { config: zai, deps: zaiAuth,
       create: () => createZaiProvider(zai, logger, zaiAuth, routingOptions.providerDeps?.zai?.fetch) } } : {}),
-  }, directRequestable(config, "cursor"), directRequestable(config, "agy"),
+  }, directRequestable(config, "agy"),
   { enabled: ollamaEnabled, startTimeoutMs: ollama.startTimeoutMs }, directRequestable(config, "devin"),
   directRequestable(config, "grok"));
   if (!generation.ok) return generation;
@@ -1305,7 +1103,6 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const grokMcp = createGrokBridge();
   const grokGuard = createGrokGuard({ logger });
   const lifecycle = createProviderLifecycle(
-    (ownedPort, sweep) => createCursorProvider(ownedPort, sweep, logger, routingOptions.providerDeps?.cursor),
     (ownedPort, sweep) => bindAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),
     ollamaRuntime.value,
     (ownedPort, sweep) => bindDevinProvider(ownedPort, sweep, logger, devinMcp, routingOptions.providerDeps?.devin),
@@ -1363,7 +1160,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
     sharedRouting,
     forwardAnthropic,
     recordBoundPort: lifecycle.recordBoundPort,
-    disableCursorSweep: lifecycle.disableSweep,
+    disableSweep: lifecycle.disableSweep,
     activateOllama: lifecycle.activateOllama,
     shutdownProviders() {
       stopping = true;

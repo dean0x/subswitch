@@ -630,7 +630,6 @@ describe("Kimi leg: local sign-in stops", () => {
           return err(kimiErrorCodeOf(cause));
         }
       },
-      probeKeychain: async () => refuse("Keychain probe"),
       lstat: async () => refuse("lstat"),
     });
     assert.deepEqual(refused, [], "JSON doctor must use only fixture data");

@@ -15,12 +15,11 @@ import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import { loadConfig, MAX_CONFIG_BYTES } from "../../src/config.js";
 import { readDoctorFile } from "../../src/doctor-file-read.js";
 import { runDoctorJson, type DoctorJsonDeps } from "../../src/doctor-json.js";
-import { createKeychainReader, type KeychainReaderDeps } from "../../src/keychain-read.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { PROVIDER_IDS, type ProviderId } from "../../src/models.js";
 import { err, ok } from "../../src/result.js";
 import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
-import { createApiKeyReader } from "../../src/api-key-reader.js";
+import { createApiKeyReader, type ApiKeyReaderDeps } from "../../src/api-key-reader.js";
 import { ZAI_KEY_SPEC } from "../../src/zai-auth.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { parseOllamaAddress } from "../../src/ollama-address.js";
@@ -30,8 +29,7 @@ import { doctorEndpoint, doctorEvidence, doctorInstall, doctorOwner, doctorTag, 
 const now = Date.UTC(2026, 0, 1);
 const expiresAt = "2025-12-31T23:59:59.000Z";
 const home = join(tmpdir(), "doctor-json-fixture");
-const keychain = join(home, "Library/Keychains/login.keychain-db");
-const cursorPath = join(home, ".cursor/auth.json");
+const privatePath = join(home, ".private/auth.json");
 const codexPath = join(home, ".codex/auth.json");
 const kimiPath = join(home, ".kimi", "credentials", KIMI_REGION_TABLE.global.credentialFile);
 const account = "fixture-account-9d37c6";
@@ -40,8 +38,8 @@ const codexRaw = JSON.stringify({ tokens: {
   access_token: `fixture.${payload}.fixture`, refresh_token: "fixture-renewal", account_id: account,
 } });
 const present = { stdout: '    "mdat"<timedate>=0x32303234303232393132333435365A00  "20240229123456Z\\000"\n' };
-const fileError = (code: string) => Object.assign(new Error(cursorPath), { code });
-const setTimer: KeychainReaderDeps["setTimer"] = (expire, ms) => {
+const fileError = (code: string) => Object.assign(new Error(privatePath), { code });
+const setTimer: ApiKeyReaderDeps["setTimer"] = (expire, ms) => {
   const timer = setTimeout(expire, ms);
   return () => clearTimeout(timer);
 };
@@ -97,7 +95,6 @@ const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
   ...layouts(notInstalled, notInstalled),
   readBoundedFile: async () => ok(undefined), readKimi: async () => err("credential_missing"),
   lstat: async () => { throw fileError("ENOENT"); },
-  probeKeychain: async () => err("missing"),
   ollama: noOllama,
   ...overrides,
 });
@@ -115,19 +112,6 @@ const decode = async (deps: DoctorJsonDeps, loaded = config()) => {
 };
 const row = async (id: ProviderId, deps: DoctorJsonDeps, loaded = config()) =>
   (await decode(deps, loaded)).providers.find((value) => value.id === id);
-
-const fakeKeychain = (result: KeychainReaderDeps["exec"]) => {
-  const calls: { file: string; args: readonly string[] }[] = [];
-  const { probe } = createKeychainReader({ platform: "darwin", env: { HOME: home }, loginKeychainPath: keychain, setTimer,
-    exec: (file, args, options) => {
-      calls.push({ file, args });
-      assert.equal(options.shell, false);
-      assert.ok(options.signal instanceof AbortSignal);
-      return result(file, args, options);
-    },
-  });
-  return { probe, calls };
-};
 
 test("checks the Z.ai key with a block or with none, and never when the config says off", async () => {
   const calls: string[] = [];
@@ -173,7 +157,7 @@ test("reports the program of agy, Devin and Grok from the layout check, and star
     [installed, "found"],
     [notInstalled, "not_found"],
     [() => "launcher_unverified" as const, "unknown"],
-    [() => { throw new Error(cursorPath); }, "unknown"],
+    [() => { throw new Error(privatePath); }, "unknown"],
   ] as const;
   for (const [layout, program] of cases) {
     const calls: string[] = [];
@@ -277,11 +261,10 @@ test("writes one schema 1 object with every provider and no file or account text
       return ok(Buffer.from(codexRaw));
     },
     readKimi: async (path) => { assert.equal(path, kimiPath); return err("reauthorization_required"); },
-    probeKeychain: async (item) => err(item.service === "cursor-access-token" ? "denied" : "missing"),
   });
   const result = await report(deps, config({ codex: { authFile: codexPath }, kimi: { authFile: kimiPath } }));
   assert.ok(result.ok);
-  for (const marker of [home, account, "fixture-renewal", payload, "cursor-access-token", "cursor-user"]) {
+  for (const marker of [home, account, "fixture-renewal", payload]) {
     assert.equal(result.value.includes(marker), false, `The report must omit ${marker}`);
   }
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
@@ -384,17 +367,17 @@ test("Together uses attribute-only lookup and treats only exit 44 as absent", as
   }
 });
 
-test("reports each removed provider with no Keychain call and no file read, for every block form", async () => {
+test("reports each removed provider with no file read, for every block form", async () => {
   for (const block of [undefined, {}, { enabled: true }, { enabled: false }]) {
-    const { probe, calls } = fakeKeychain(async () => present);
     const paths: string[] = [];
-    const deps = defaults({ probeKeychain: probe, lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); } });
+    const deps = defaults({ lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); },
+      readBoundedFile: async (path) => { if (!path.endsWith(join(".codex", "auth.json"))) paths.push(path); return ok(undefined); } });
     // Devin is off, so no lstat belongs to a route that is on.
     const result = await decode(deps, config({ devin: { enabled: false }, gemini: block, cursor: block }));
     for (const id of ["gemini", "cursor"] as const) {
       assert.deepEqual(result.providers.find((value) => value.id === id), expected(id, false, "removed"));
     }
-    assert.deepEqual({ calls, paths }, { calls: [], paths: [] });
+    assert.deepEqual(paths, []);
   }
 });
 

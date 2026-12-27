@@ -864,7 +864,6 @@ export const runDoctor = async (
     removed: () => false, local: () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
-  const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
   const autoProviders = new Set(PROVIDER_IDS.filter(id => directProviderState(config, id).kind === "auto"));
@@ -875,7 +874,7 @@ export const runDoctor = async (
   const planProviders = new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id));
   if (directProviderState(config, "grok").requestable) planProviders.add("grok");
   const agentFindings = checkAgentModels(fileTexts, table, pinProviders,
-    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
+    MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
     new Set(projectFiles), planProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
@@ -940,13 +939,6 @@ export const runDoctor = async (
         const { displayName } = providerConfigFor(config, finding.provider);
         const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
         io.write(redactCredentials(row(label, `${tag} ${pin} can send workspace content to your ${displayName} plan.`)));
-        break;
-      }
-
-      case "cursor_paid_model": {
-        const note = finding.billing === "paid-only" ? "is outside the Cursor base pool and can incur charges on your Cursor account"
-          : "has no verified Cursor billing and cannot run";
-        io.write(row(label, `${tag} ${where} ${note}`));
         break;
       }
 

@@ -11,7 +11,6 @@ interface ProviderSlot {
   close(): Promise<void>;
 }
 type SlotFactory<T extends ProviderSlot> = (ownedPort: () => number | undefined, sweep: () => boolean) => T;
-type StartSlotClose = (close: () => Promise<void>) => Promise<void>;
 
 function startNeededSlots<K extends string>(
   slots: Record<K, { start(needed: boolean): void }>, needs: Readonly<Record<K, boolean>>,
@@ -52,9 +51,9 @@ export async function waitForProviderCloses(closes: readonly Promise<void>[]): P
   finally { clearTimeout(timer); }
 }
 
-export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends ProviderSlot = ProviderSlot,
+export function createProviderLifecycle<Agy extends ProviderSlot = ProviderSlot,
   Devin extends ProviderSlot = ProviderSlot, Grok extends ProviderSlot = ProviderSlot>(
-  createCursor: SlotFactory<Cursor>, createAgy?: SlotFactory<Agy>,
+  createAgy?: SlotFactory<Agy>,
   ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">, createDevin?: SlotFactory<Devin>,
   createGrok?: SlotFactory<Grok>,
 ) {
@@ -64,7 +63,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   let closing: Promise<void> | undefined;
   let sweepEnabled = true;
 
-  const makeSlot = <T extends ProviderSlot>(create: SlotFactory<T> | undefined, startClose: StartSlotClose) => {
+  const makeSlot = <T extends ProviderSlot>(create: SlotFactory<T> | undefined) => {
     let slot: T | undefined;
     return {
       get slot() { return slot; },
@@ -73,7 +72,8 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
       },
       close(): Promise<void> | undefined {
         const instance = slot;
-        return instance === undefined ? undefined : startClose(() => instance.close());
+        // A close that throws becomes a rejected close.
+        return instance === undefined ? undefined : (async () => instance.close())();
       },
       /** Close the instance of a route that is now off. A later start makes a new one. */
       stop(): Promise<void> | undefined {
@@ -84,10 +84,9 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     };
   };
   const slots = {
-    cursor: makeSlot(createCursor, (close) => Promise.resolve().then(close)),
-    agy: makeSlot(createAgy, async (close) => close()),
-    devin: makeSlot(createDevin, async (close) => close()),
-    grok: makeSlot(createGrok, async (close) => close()),
+    agy: makeSlot(createAgy),
+    devin: makeSlot(createDevin),
+    grok: makeSlot(createGrok),
   };
 
   /** Closes of stopped routes that shutdown still has to wait for. */
@@ -110,7 +109,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     return instance.closing;
   };
 
-  const replace = (inputs: ProviderInputs, needsCursor = false, needsAgy = false,
+  const replace = (inputs: ProviderInputs, needsAgy = false,
     ollamaConfig?: { readonly enabled: boolean; readonly startTimeoutMs: number }, needsDevin = false, needsGrok = false,
   ): Result<ProviderGeneration, "deferred"> => {
     if (closing !== undefined) return err("deferred");
@@ -148,7 +147,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     }
     // Grok holds a live process for each chat, so a reload that turns the route off ends them.
     if (!needsGrok) stopRoute(slots.grok.stop());
-    startNeededSlots(slots, { cursor: needsCursor, agy: needsAgy, devin: needsDevin, grok: needsGrok });
+    startNeededSlots(slots, { agy: needsAgy, devin: needsDevin, grok: needsGrok });
 
     const instances = [...next.values()];
     return ok({ providers, ...(accepted === undefined ? {} : { ollama: accepted.value }), acquire: () => {
@@ -166,7 +165,6 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   };
 
   return {
-    get cursor(): Cursor | undefined { return slots.cursor.slot; },
     get agy(): Agy | undefined { return slots.agy.slot; },
     get devin(): Devin | undefined { return slots.devin.slot; },
     get grok(): Grok | undefined { return slots.grok.slot; },

@@ -31,7 +31,7 @@ function fixture(ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">) {
       close: async () => { events.push(`close ${revision}`); },
     }),
   });
-  const lifecycle = createProviderLifecycle((): never => assert.fail("No test makes this slot"), undefined, ollama,
+  const lifecycle = createProviderLifecycle((): never => assert.fail("No test makes this slot"), ollama,
     ownedPort => ({ ownedPort, close: async () => { events.push("close Devin"); } }));
   const together = { config: {}, deps: upstream, create: (): ProviderHandler => ({
     handleMessages: async () => undefined, handleCountTokens: () => {},
@@ -86,7 +86,7 @@ it("keeps a Z.ai instance until the last holder releases it after the route turn
 it("keeps a program route outside the cap and defers a replacement until a retired instance closes", async () => {
   const { events, lifecycle, spec, together } = fixture();
   const replace = (revision: number, devin = false) =>
-    lifecycle.replace({ kimi: spec(revision), together }, false, false, undefined, devin);
+    lifecycle.replace({ kimi: spec(revision), together }, false, undefined, devin);
   const releases = Array.from({ length: 33 }, (_, i) => value(replace(i)).acquire());
   assert.deepEqual(replace(33, true), err("deferred"));
   assert.deepEqual({ devin: lifecycle.devin }, { devin: undefined });
@@ -119,7 +119,7 @@ it("keeps a program route outside the cap and defers a replacement until a retir
 it("does not apply Ollama off on a deferred replacement", async () => {
   const runtime = value(refusingProviderDeps([]).ollama("127.0.0.1:20449"));
   const { lifecycle, spec, together } = fixture(runtime);
-  const replace = (revision: number, enabled: boolean) => lifecycle.replace({ kimi: spec(revision), together }, false, false,
+  const replace = (revision: number, enabled: boolean) => lifecycle.replace({ kimi: spec(revision), together }, false,
     { enabled, startTimeoutMs: 30_000 });
   const releases = Array.from({ length: 33 }, (_, revision) => value(replace(revision, true)).acquire());
   assert.equal(runtime.enabled, true);
@@ -193,7 +193,7 @@ for (const pending of [false, true]) {
     const prepared = pending ? once(input, "prepare", { signal: AbortSignal.timeout(3000) }) : undefined;
     const reply = pending ? send() : undefined;
     await prepared;
-    deps.disableCursorSweep();
+    deps.disableSweep();
     if (pending) input.emit("resume");
     else snapshot = value(deps.buildReloadSnapshot(parsed({ providers: { devin: {} } }), config, snapshot));
     const response = await (reply ?? send());

@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { createCliGroupOwner, readCliCommandOutput, trackCliProcess } from "../../src/cli-process.js";
+import { cliChildEnv, createCliGroupOwner, readCliCommandOutput, trackCliProcess } from "../../src/cli-process.js";
 import { err, ok } from "../../src/result.js";
 
 class SampleChild extends EventEmitter {
@@ -44,6 +44,43 @@ it("keeps the first error output, drops the rest and does not stop the child", a
   assert.deepEqual(await tracked.value.stderr, ok(Buffer.from("1234")));
   assert.deepEqual(await tracked.value.exited, ok({ code: 0, signal: null }));
 });
+
+it("gives a child only the allowed env names and a PATH with its own folder first", () => {
+  const allowed = { HOME: "/h", USER: "u", LOGNAME: "u", LANG: "C", LC_ALL: "C", LC_CTYPE: "C", TMPDIR: "/t" };
+  assert.deepEqual(cliChildEnv({ ...allowed, PATH: "/ignored", LCALL: "x", NODE_OPTIONS: "x", SAMPLE_TOKEN: "x",
+    SAMPLE_KEY: "x", SUBSWITCH_CONFIG: "x", XDG_CONFIG_HOME: "x" }, "/install/bin/sample"),
+    { ...allowed, PATH: "/install/bin:/usr/bin:/bin:/usr/sbin:/sbin" });
+});
+
+it("stops the group of a child that has a PID and no pipes, and closes the pipe that it has", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const stdout = new PassThrough();
+  const child = Object.assign(new EventEmitter(), { pid: process.pid + 1, stdin: undefined, stdout, stderr: undefined });
+  const signals: (NodeJS.Signals | 0)[] = [];
+  const tracked = trackCliProcess(child, {
+    signalGroup: (_pid, signal) => { signals.push(signal); return signal === "SIGTERM"; },
+    maxStderrBytes: 4, stderrError: "stderr_limit", closeError: "pipe_timeout", spawnError: () => "spawn_failed",
+  });
+  assert.deepEqual(tracked, err("spawn_failed"));
+  assert.equal(stdout.destroyed, true);
+  assert.doesNotThrow(() => child.emit("error", Object.assign(new Error("Sample spawn error"), { code: "EMFILE" })));
+  t.mock.timers.tick(2_000);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+});
+
+for (const event of ["close", "error"] as const) {
+  it(`cancels the pipe deadline on a child ${event}`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const sample = new SampleChild();
+    const { child } = track(sample, false);
+    child.killGroup();
+    if (event === "close") sample.finish("");
+    else sample.emit("error", new Error("Sample child error"));
+    assert.deepEqual(await child.exited, event === "close" ? ok({ code: 0, signal: null }) : err("spawn_failed"));
+    t.mock.timers.tick(500);
+    assert.equal(sample.stdout.destroyed, false);
+  });
+}
 
 const command = { timeoutMs: 100, maxBytes: 4, failed: "command_failed", aborted: "cancelled", timeout: "command_timeout",
   waitForStop: false };

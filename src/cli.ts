@@ -452,7 +452,7 @@ const serve = async (
     return;
   }
   const deps = depsResult.value;
-  if (takeover) deps.disableCursorSweep();
+  if (takeover) deps.disableSweep();
   const runRepair = await prepareCodexRepair(codexRepairInput(effectivePort)).catch(() => () => repairUnavailable);
   let repairResults: readonly CodexRepairResult[] = [];
   let ready = false;
@@ -560,7 +560,7 @@ const serve = async (
     owner, clock, listener: server, drain,
     readRequest: () => readHandoverRequest(effectivePort, home, pid, nonce),
     spawn: (request) => spawnHandoverChild(request, effectivePort, home, process),
-    disableCursorSweep: deps.disableCursorSweep,
+    disableSweep: deps.disableSweep,
     log: (event) => deps.logger.log("warn", event),
     stage: (next, childCapability) => stageHandoverPublication(home, owner, next,
       capability === undefined ? undefined : { pid, capability }, childCapability),

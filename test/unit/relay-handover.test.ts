@@ -87,7 +87,7 @@ function fixture({ fault, owner = old, disableSweep, finishDrain, readRequest = 
       if (spawned.ok) connected = true;
       return spawned;
     },
-    disableCursorSweep() { disableSweep?.(); events.push("disable sweep"); },
+    disableSweep() { disableSweep?.(); events.push("disable sweep"); },
     stage: async (next): Promise<ReturnType<typeof ok<HandoverPublication>>> => {
       events.push("stage");
       return ok({
@@ -464,7 +464,7 @@ for (const pending of [false, true]) {
     const reply = pending ? send() : undefined;
     void reply?.catch(() => undefined);
     await ready;
-    const rig = fixture({ disableSweep: deps.disableCursorSweep });
+    const rig = fixture({ disableSweep: deps.disableSweep });
     rig.parent.start();
     const workspace = join(stateDir, "devin", String(address.port), "11111111-1111-4111-8111-111111111111");
     await mkdir(workspace, { mode: 0o700, recursive: true });

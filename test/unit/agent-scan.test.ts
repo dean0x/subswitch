@@ -128,7 +128,7 @@ describe("checkAgentModels", () => {
       { path: "/a.md", text: "# Just markdown" },
       { path: "/b.md", text: "---\nname: agent\n---\nNo model key." },
     ];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0);
   });
 
@@ -138,7 +138,7 @@ describe("checkAgentModels", () => {
 
   it("returns 'unresolvable' finding when the model is not known at all", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: my-unknown-model\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "unresolvable");
     assert.equal(findings[0]!.severity, "fail", "unresolvable finding must have severity 'fail' (drives doctor exit 1)");
@@ -151,7 +151,7 @@ describe("checkAgentModels", () => {
       { path: "/review.md", text: "---\nmodel: review-agent\n---\n" },
       { path: "/typo.md", text: "---\nmodel: review-agent-typo\n---\n" },
     ];
-    const findings = checkAgentModels(files, table, configuredProviders, false, MODEL_REGISTRY, new Set(),
+    const findings = checkAgentModels(files, table, configuredProviders, MODEL_REGISTRY, new Set(),
       new Set(["review-agent"]));
     assert.deepEqual(findings, [
       { file: "/typo.md", model: "review-agent-typo", kind: "unresolvable", severity: "fail" },
@@ -163,7 +163,7 @@ describe("checkAgentModels", () => {
       { path: "/valid.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
       { path: "/bad.md", text: "---\nmodel: together:#bad\n---\n" },
     ];
-    assert.deepEqual(checkAgentModels(files, table, new Set(["together"]), false), [
+    assert.deepEqual(checkAgentModels(files, table, new Set(["together"])), [
       { file: "/bad.md", model: "together:#bad", kind: "unresolvable", severity: "fail" },
     ]);
   });
@@ -174,7 +174,7 @@ describe("checkAgentModels", () => {
     it(`reports the removed route for a pin to ${model}`, () => {
       const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), gemini: { legacy: "gemini-4-neon" } }, { bareNames: true });
       const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
-      assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders, false), [
+      assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders), [
         { file: "/agent.md", model, kind: "provider_removed", severity: "fail", provider },
       ]);
     });
@@ -184,7 +184,7 @@ describe("checkAgentModels", () => {
     it(`gives a pin to ${model} the findings of the Grok route`, () => {
       const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { bareNames: true });
       const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
-      assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, new Set(), new Set(), new Set(["grok"])), [
+      assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders, MODEL_REGISTRY, new Set(), new Set(), new Set(["grok"])), [
         { file: "/agent.md", model, kind: "provider_auto", severity: "info", provider: "grok" },
       ]);
     });
@@ -195,7 +195,7 @@ describe("checkAgentModels", () => {
     const canonical = "Qwen/Qwen3.8-Flash";
     const retired = { file: "/agent.md", model: "qwen3.8-flash", kind: "retired", severity: "info", canonical };
     const scan = (configured: ReadonlySet<string>) =>
-      checkAgentModels(files, table, configured, false, MODEL_REGISTRY, new Set(["together"]));
+      checkAgentModels(files, table, configured, MODEL_REGISTRY, new Set(["together"]));
     assert.deepEqual({ noKey: scan(noConfiguredProviders), key: scan(new Set(["together"])) }, {
       noKey: [retired, { file: "/agent.md", model: "qwen3.8-flash", kind: "provider_unconfigured", severity: "fail", canonical }],
       key: [retired],
@@ -210,9 +210,9 @@ describe("checkAgentModels", () => {
       { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
     ];
     const keyRequired = new Set(["together"]);
-    const auto = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
+    const auto = checkAgentModels(files, table, noConfiguredProviders, MODEL_REGISTRY, keyRequired,
       new Set(), new Set(["devin", "kimi"]));
-    const configured = checkAgentModels([kimiPin], table, new Set(["kimi"]), false, MODEL_REGISTRY, keyRequired);
+    const configured = checkAgentModels([kimiPin], table, new Set(["kimi"]), MODEL_REGISTRY, keyRequired);
     assert.deepEqual({ auto, configured }, {
       auto: [
         { file: "/devin.md", model: "devin:swe", kind: "provider_auto", severity: "info", provider: "devin" },
@@ -229,7 +229,7 @@ describe("checkAgentModels", () => {
       { path: "/paid.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
       { path: "/codex.md", text: "---\nmodel: gpt-6.2-sol\n---\n" },
     ];
-    const findings = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, new Set(["together"]));
+    const findings = checkAgentModels(files, table, noConfiguredProviders, MODEL_REGISTRY, new Set(["together"]));
     assert.deepEqual(findings.map(({ file, kind, severity }) => ({ file, kind, severity })), [
       { file: "/paid.md", kind: "provider_unconfigured", severity: "fail" },
       { file: "/codex.md", kind: "provider_unconfigured", severity: "info" },
@@ -244,7 +244,7 @@ describe("checkAgentModels", () => {
     const byQualified = new Map(table.byQualified);
     const lookup = t.mock.method(byQualified, "get");
 
-    checkAgentModels(files, { ...table, byQualified }, new Set(["zai"]), false, MODEL_REGISTRY,
+    checkAgentModels(files, { ...table, byQualified }, new Set(["zai"]), MODEL_REGISTRY,
       new Set(["zai"]), new Set(), new Set(), new Set(["/project/agent.md"]), new Set(["zai"]));
 
     assert.deepEqual(lookup.mock.calls.map(({ arguments: args }) => args), [["zai:glm"], ["zai:glm-flash"]]);
@@ -261,7 +261,7 @@ describe("checkAgentModels", () => {
       closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
-    const findings = checkAgentModels(files, ambiguousTable, configuredProviders, false);
+    const findings = checkAgentModels(files, ambiguousTable, configuredProviders);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "ambiguous");
     assert.equal(findings[0]!.severity, "fail", "ambiguous finding must have severity 'fail' — must not be demoted to 'info' (ambiguous is a subswitch-derived routing conflict, not an informational note)");
@@ -272,7 +272,7 @@ describe("checkAgentModels", () => {
     // Non-vacuity: this test would fail if kind were changed to any other value, and the
     // severity assertion below ensures the test fails if severity is changed back to "fail".
     const files = [{ path: "/agent.md", text: "---\nmodel: not-a-provider:other-model\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "unknown_provider");
     assert.equal(findings[0]!.qualifier, "not-a-provider");
@@ -296,7 +296,7 @@ describe("checkAgentModels", () => {
     ];
     const { table: regTable } = buildRoutingTable(reg, emptyAliases());
     const files = [{ path: "/agent.md", text: "---\nmodel: gpt-retired\n---\n" }];
-    const findings = checkAgentModels(files, regTable, configuredProviders, false, reg);
+    const findings = checkAgentModels(files, regTable, configuredProviders, reg);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "retired");
     assert.equal(findings[0]!.canonical, "gpt-retired");
@@ -304,7 +304,7 @@ describe("checkAgentModels", () => {
 
   it("returns 'provider_unconfigured' finding when the provider is not in configuredProviders", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: gpt-6.2-sol\n---\n" }];
-    const findings = checkAgentModels(files, table, noConfiguredProviders, false);
+    const findings = checkAgentModels(files, table, noConfiguredProviders);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "provider_unconfigured");
     assert.equal(findings[0]!.canonical, "gpt-6.2-sol");
@@ -312,7 +312,7 @@ describe("checkAgentModels", () => {
 
   it("reports an informational 'retired' finding for an agent pinned to gpt-5.6-sol", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: gpt-5.6-sol\n---\n" }];
-    assert.deepEqual(checkAgentModels(files, table, configuredProviders, false), [
+    assert.deepEqual(checkAgentModels(files, table, configuredProviders), [
       { file: "/agent.md", model: "gpt-5.6-sol", canonical: "gpt-5.6-sol", kind: "retired", severity: "info" },
     ]);
   });
@@ -324,7 +324,7 @@ describe("checkAgentModels", () => {
     ];
     const { table: regTable } = buildRoutingTable(reg, emptyAliases());
     const files = [{ path: "/agent.md", text: "---\nmodel: gpt-preview\n---\n" }];
-    const findings = checkAgentModels(files, regTable, configuredProviders, false, reg);
+    const findings = checkAgentModels(files, regTable, configuredProviders, reg);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "preview_only");
     assert.equal(findings[0]!.canonical, "gpt-preview");
@@ -336,31 +336,31 @@ describe("checkAgentModels", () => {
 
   it("produces no finding for Anthropic tier name 'sonnet'", () => {
     const files = [{ path: "/main.md", text: "---\nmodel: sonnet\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0, "sonnet should be silently skipped");
   });
 
   it("produces no finding for Anthropic tier name 'opus'", () => {
     const files = [{ path: "/main.md", text: "---\nmodel: opus\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0, "opus should be silently skipped");
   });
 
   it("produces no finding for Anthropic tier name 'haiku'", () => {
     const files = [{ path: "/main.md", text: "---\nmodel: haiku\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0, "haiku should be silently skipped");
   });
 
   it("produces no finding for 'inherit' sentinel", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: inherit\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0, "inherit should be silently skipped");
   });
 
   it("produces no finding for a claude-* model id", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: claude-3-7-sonnet-20250219\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0, "claude-* models should be silently skipped");
   });
 
@@ -370,7 +370,6 @@ describe("checkAgentModels", () => {
         [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }],
         table,
         configuredProviders,
-        false,
       );
       assert.equal(findings.length, 0, `${model} should be silently skipped, not flagged unresolvable`);
     }
@@ -382,7 +381,6 @@ describe("checkAgentModels", () => {
         [{ path: "/main.md", text: `---\nmodel: ${model}\n---\n` }],
         table,
         configuredProviders,
-        false,
       );
       assert.equal(findings.length, 0, `${model} should be silently skipped`);
     }
@@ -394,13 +392,13 @@ describe("checkAgentModels", () => {
 
   it("returns no finding when the model is a known family alias (e.g. sol)", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0, "known alias should produce no finding");
   });
 
   it("returns no finding when the model is a live canonical id in the registry", () => {
     const files = [{ path: "/agent.md", text: "---\nmodel: gpt-6.2-sol\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 0);
   });
 
@@ -408,7 +406,7 @@ describe("checkAgentModels", () => {
     // gpt-5.5 is retired in the live registry: the pin still routes, but doctor tells the
     // user to move off it before the backend stops serving it.
     const files = [{ path: "/agent.md", text: "---\nmodel: gpt-5.5\n---\n" }];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "retired");
     assert.equal(findings[0]!.severity, "info");
@@ -425,7 +423,7 @@ describe("checkAgentModels", () => {
       { path: "/bad.md", text: "---\nmodel: totally-unknown\n---\n" },
       { path: "/also-bad.md", text: "---\nmodel: another-unknown\n---\n" },
     ];
-    const findings = checkAgentModels(files, table, configuredProviders, false);
+    const findings = checkAgentModels(files, table, configuredProviders);
     assert.equal(findings.length, 2);
     assert.equal(findings.find((f) => f.file === "/bad.md")?.kind, "unresolvable");
     assert.equal(findings.find((f) => f.file === "/also-bad.md")?.kind, "unresolvable");
@@ -453,7 +451,6 @@ describe("checkAgentModels", () => {
         [{ path: "/agent.md", text: "---\nmodel: gpt-6.2-sol\n---\n" }],
         table,
         noConfiguredProviders,
-        false,
       ),
     });
 
@@ -468,7 +465,6 @@ describe("checkAgentModels", () => {
         [{ path: "/agent.md", text: "---\nmodel: gpt-retired\n---\n" }],
         buildRoutingTable(retiredReg, emptyAliases()).table,
         configuredProviders,
-        false,
         retiredReg,
       ),
     });
@@ -484,7 +480,6 @@ describe("checkAgentModels", () => {
         [{ path: "/agent.md", text: "---\nmodel: gpt-preview\n---\n" }],
         buildRoutingTable(previewReg, emptyAliases()).table,
         configuredProviders,
-        false,
         previewReg,
       ),
     });
@@ -497,7 +492,6 @@ describe("checkAgentModels", () => {
         [{ path: "/agent.md", text: "---\nmodel: kimee:k2\n---\n" }],
         table,
         configuredProviders,
-        false,
       ),
     });
 
@@ -514,7 +508,7 @@ describe("checkAgentModels", () => {
 
   it("gives a project pin to a Grok model the auto row and the project row", () => {
     const findings = checkAgentModels([{ path: "/repo/agent.md", text: "---\nmodel: grok:grok-4.6\n---\n" }], table,
-      noConfiguredProviders, false, MODEL_REGISTRY, new Set(), new Set(), new Set(["grok"]),
+      noConfiguredProviders, MODEL_REGISTRY, new Set(), new Set(), new Set(["grok"]),
       new Set(["/repo/agent.md"]), new Set(["grok"]));
     assert.deepEqual(findings.map(({ kind, severity }) => [kind, severity]),
       [["plan_pin_project", "info"], ["provider_auto", "info"]]);

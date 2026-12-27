@@ -1309,7 +1309,7 @@ describe("runDoctor — agent model scan", () => {
       closedQualifiers: new Set(),
     };
     const files = [{ path: "/agent.md", text: "---\nmodel: sol\n---\n" }];
-    const findings = checkAgentModels(files, ambiguousTable, new Set(), false);
+    const findings = checkAgentModels(files, ambiguousTable, new Set());
     assert.equal(findings.length, 1);
     assert.equal(findings[0]!.kind, "ambiguous");
     assert.equal(

@@ -104,7 +104,7 @@ interface HandoverDeps {
   readonly listener: Server;
   readonly readRequest: () => Result<HandoverRequest | undefined, "unsafe_path">;
   readonly spawn: (request: HandoverRequest) => Result<HandoverChild, "unsafe_path" | "child_exited">;
-  readonly disableCursorSweep: () => void;
+  readonly disableSweep: () => void;
   readonly stage: (next: RelayRecord, capability: string | null) => Promise<Result<HandoverPublication, "unsafe_path">>;
   readonly drain: () => void;
   readonly log: (event: string) => void;
@@ -233,7 +233,7 @@ export function createRelayHandover(d: HandoverDeps) {
       if (d.owner.managedBy === "launchd") { d.log("handover_refused"); return; }
       const request = d.readRequest();
       if (!request.ok || request.value === undefined) { d.log("handover_refused"); return; }
-      d.disableCursorSweep();
+      d.disableSweep();
       const spawned = d.spawn(request.value);
       if (!spawned.ok) { d.log("handover_spawn_failed"); return; }
       const a: Attempt = { child: spawned.value, request: request.value,

@@ -64,12 +64,6 @@ export const refusingProviderDeps = (refused: string[]) => ({
       throw new Error("Unexpected Z.ai fetch: inject the Z.ai deps");
     },
   },
-  cursor: {
-    prepare: async (_port: number) => {
-      refused.push("cursor.prepare");
-      throw new Error("Unexpected Cursor start: inject the Cursor deps");
-    },
-  },
   agy: {
     prepare: async () => {
       refused.push("agy.prepare");
@@ -92,10 +86,6 @@ export const preparedDevin = (stateDir: string, sweep: () => boolean) => ok({
   stateDir, workspaceOptions: { sweep }, runner: { start: async () => err({ code: "binary_missing" as const }) },
   processIdentity: { startTime: async () => err("query_failed" as const), gone: () => true },
 });
-
-export const missingCursorBinaryDeps = {
-  prepare: async () => err("binary_missing"),
-} satisfies ProviderDepsById["cursor"];
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 

@@ -97,7 +97,7 @@ export async function devinRelay(t: TestContext, opts: { auto?: boolean; enabled
       body: JSON.stringify({ model: id, stream: false, max_tokens: 64, messages: [{ role: "user", content: "hello" }], ...extra }) });
   return { state, port, commands, logs, order, send, writeUser, load, project, check,
     binary: join(fake.path, "devin"), link: () => symlink(fake.path, path), advance, post, signIn: () => { signedIn = true; },
-    handover: deps.disableCursorSweep, shutdown: deps.shutdownProviders,
+    handover: deps.disableSweep, shutdown: deps.shutdownProviders,
     health: () => send("/__subswitch/health"),
     /** Post after the time at which the relay reads the config files again. */
     later: (...args: Parameters<typeof post>) => { advance(1000); return post(...args); },
