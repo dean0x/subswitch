@@ -62,7 +62,7 @@ const PROVIDERS = {
   together: { model: "together:fixture/privacy", kind: "server", block: url => ({ baseUrl: `${url}/v1` }) },
   kimi: { model: "kimi:k3", kind: "server", block: url => ({ baseUrl: url, oauthTokenUrl: url }) },
   gemini: { model: "gemini:gemini-4-neon", kind: "refused", block: url => ({ baseUrl: url }) },
-  cursor: { model: "cursor:composer-2.5", kind: "program", block: () => ({}) },
+  cursor: { model: "cursor:composer-2.5", kind: "refused", block: () => ({}) },
   zai: { model: "zai:glm-5.4", kind: "server", block: url => ({ baseUrl: url }) },
   agy: { model: "agy:gemini-4-neon-high", kind: "program", block: () => ({}) },
   devin: { model: "devin:swe", kind: "program", block: () => ({ enabled: true }) },
@@ -295,7 +295,7 @@ async function start(t: TestContext, way: Way, state: State) {
       ...[...servers].map(([id, server]) => [id, server.bytesReceived - (id === "anthropic" ? userRuleBytes : 0)] as const),
       ...[...servers].map(([id, server]) => [`${id} connections`,
         server.connectionCount - (id === "anthropic" && userRuleBytes > 0 ? 1 : 0)] as const),
-      ...PROVIDER_FAKES.filter(([, fake]) => fake.kind === "program").map(([id]) => [id, programs.get(id) ?? 0] as const),
+      ...programs,
     ].filter(([, count]) => count !== 0)),
   };
 }

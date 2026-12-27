@@ -260,16 +260,16 @@ describe("Together qualified resolution", () => {
 });
 
 describe("alias upgrade compatibility", () => {
-  it("keeps legacy aliases with bare Cursor families active (TP-112)", () => {
+  it("keeps legacy aliases ahead of the bare names (TP-112)", () => {
     const { table, rejectedAliases, shadowedAliases } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(),
       codex: { worker: "k3.1-pro", "kimi:x": "gpt-5.5", grok: "gpt-5.5" },
-    }, { cursorFamilies: true });
+    }, { bareNames: true });
     assert.deepEqual(rejectedAliases, []);
-    assert.deepEqual(shadowedAliases, [{ alias: "grok", target: "gpt-5.5", provider: "codex", reason: "cursor_family" }]);
-    assert.deepEqual(table.byFamily.get("grok"), { kind: "unique", model: { id: "grok-4.7", provider: "cursor" } });
+    assert.deepEqual(shadowedAliases, [{ alias: "grok", target: "gpt-5.5", provider: "codex", reason: "bare_name" }]);
+    assert.deepEqual(table.byFamily.get("grok"), { kind: "unique", model: { id: "grok-4.7", provider: "grok" } });
     for (const [name, provider, id] of [
       ["worker", "kimi", "k3.1-pro"], ["kimi:x", "codex", "gpt-5.5"],
-      ["grok", "codex", "gpt-5.5"], ["cursor:grok", "cursor", "grok-4.7"],
+      ["grok", "codex", "gpt-5.5"], ["cursor:grok", "grok", "grok-4.7"],
     ] as const) {
       const result = resolveModel(table, name);
       assert.equal(result.kind, "resolved");
@@ -295,19 +295,17 @@ describe("alias upgrade compatibility", () => {
   });
 });
 
-describe("Bare Cursor families", () => {
-  const options = { cursorFamilies: true };
-  const build = (registry = MODEL_REGISTRY) => buildRoutingTable(registry, emptyAliases(), options);
-  const cursor = (id: string) => ({ kind: "resolved", target: { id, provider: "cursor" } });
+describe("Bare names", () => {
+  const build = (registry = MODEL_REGISTRY) => buildRoutingTable(registry, emptyAliases(), { bareNames: true });
+  const removed = (id: string) => ({ kind: "resolved", target: { id, provider: "cursor" } });
 
-  it("claims the two unique families only when requested (TP-103)", () => {
+  it("claims grok and composer only when requested (TP-103)", () => {
     const { table } = build();
     const defaults = buildRoutingTable(MODEL_REGISTRY, emptyAliases()).table;
-    for (const [family, id] of [["grok", "grok-4.7"], ["composer", "composer-2.5"]] as const) {
-      assert.deepEqual(resolveModel(table, family), cursor(id));
-      assert.deepEqual(resolveModel(table, `cursor:${family}`), cursor(id));
-      assert.deepEqual(resolveModel(defaults, family), { kind: "unresolved" });
-      assert.deepEqual(resolveModel(table, id), { kind: "unresolved" });
+    assert.deepEqual(resolveModel(table, "grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "grok" } });
+    assert.deepEqual(resolveModel(table, "composer"), removed("composer"));
+    for (const name of ["grok", "composer", "grok-4.7", "composer-2.5"]) {
+      assert.deepEqual(resolveModel(defaults, name), { kind: "unresolved" }, name);
     }
   });
 
@@ -318,12 +316,12 @@ describe("Bare Cursor families", () => {
       assert.equal(native.kind, "resolved");
       assert.equal(native.target.provider, provider);
       assert.deepEqual(native, resolveModel(table, `${provider}:${family}`));
-      assert.deepEqual(resolveModel(table, `cursor:${family}`), cursor(family));
+      assert.deepEqual(resolveModel(table, `cursor:${family}`), removed(family));
     }
   });
 
-  it("reports collisions without adding Cursor to native family claims (TP-106)", () => {
-    const { table, shadowedCursorFamilies } = build([
+  it("gives a native family its bare name (TP-106)", () => {
+    const { table } = build([
       entry("kimi-fixture", { provider: "kimi", family: "grok" }),
       entry("codex-fixture", { family: "composer" }),
     ]);
@@ -333,9 +331,6 @@ describe("Bare Cursor families", () => {
     assert.deepEqual(resolveModel(table, "composer"), {
       kind: "resolved", target: { id: "codex-fixture", provider: "codex", family: "composer" },
     });
-    assert.deepEqual(shadowedCursorFamilies, [
-      { family: "composer", providers: ["codex"] }, { family: "grok", providers: ["kimi"] },
-    ]);
 
     const { table: contested } = build([
       entry("codex-fixture", { family: "grok" }),
@@ -343,30 +338,27 @@ describe("Bare Cursor families", () => {
     ]);
     assert.deepEqual(resolveModel(contested, "grok"), { kind: "ambiguous", name: "grok", providers: ["codex", "kimi"] });
   });
-
-  it("reports only Astra, Carbon and Neon as shared in the full registry (TP-108)", () => {
-    const { shadowedCursorFamilies, ambiguousFamilies } = build();
-    assert.ok(MODEL_REGISTRY.filter(({ provider }) => provider === "together").length >= 6);
-    assert.deepEqual(shadowedCursorFamilies, [
-      { family: "astra", providers: ["codex"] },
-      { family: "carbon", providers: ["gemini"] },
-      { family: "neon", providers: ["gemini"] },
-    ]);
-    assert.deepEqual(ambiguousFamilies, []);
-  });
 });
 
-describe("Cursor qualified routing", () => {
-  it("excludes Cursor rows and aliases by provider without hiding a shared native ID", () => {
+describe("The cursor: qualifier", () => {
+  it("excludes rows and aliases of that provider without hiding a shared native ID", () => {
     const shared = "gpt-6.3-astra";
     const { table } = buildRoutingTable([
       { id: shared, provider: "cursor", gen: [6, 3] },
       { id: shared, provider: "codex", gen: [6, 3] },
       { id: "cursor-only-fixture", provider: "cursor", gen: [1] },
-    ], { ...emptyAliases(), cursor: { "fixture-alias": shared } }, { cursorFamilies: true });
+    ], { ...emptyAliases(), cursor: { "fixture-alias": shared } }, { bareNames: true });
     assert.deepEqual([...table.byId], [[shared, "codex"]]);
     assert.equal(table.byAlias.has("fixture-alias"), false);
     assert.ok([...table.byAlias.values()].every(({ provider }) => provider !== "cursor"));
+  });
+
+  it("gives no user alias the right to move a saved name of the removed route", () => {
+    const { table } = buildTable(MODEL_REGISTRY, { "cursor:composer": "gpt-6.2-sol", "cursor:grok": "gpt-6.2-sol" });
+    for (const [name, provider] of [["cursor:composer", "cursor"], ["cursor:grok", "grok"]] as const) {
+      const resolution = resolveModel(table, name);
+      assert.ok(resolution.kind === "resolved" && resolution.target.provider === provider, name);
+    }
   });
 
   it("keeps bare Claude names on Anthropic but permits their Cursor-qualified spelling", () => {
@@ -406,7 +398,7 @@ describe("Cursor qualified routing", () => {
   ]) {
     it(`refuses a Cursor id with ${label} before any provider route`, () => {
       const decision = decideRoute("POST", "/v1/messages", resolveModel(table, `cursor:${id}`));
-      assert.deepEqual(decision, { kind: "invalid_qualified" });
+      assert.deepEqual(decision, { kind: "invalid_qualified", provider: "cursor" });
     });
   }
 });

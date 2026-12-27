@@ -1,6 +1,4 @@
 import { aliasesByProvider, directProviderState, enumerateDestinations, isRemovedProvider, type Config } from "./config.js";
-import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState,
-  resolveCursorModelId, type CursorVersion } from "./cursor-models.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { EFFORTS, type Effort } from "./effort.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
@@ -36,11 +34,6 @@ type CatalogBilling = "included" | "paid" | "unknown";
 const MAX_CATALOG_ROWS = 1_024;
 const MAX_CATALOG_BYTES = 256 * 1024;
 
-// The Cursor billing record also selects the pool winners.
-const CURSOR_CATALOG_BILLING = {
-  pool: "included", "paid-only": "paid", unverified: "unknown",
-} as const satisfies Record<ReturnType<typeof cursorBillingState>, CatalogBilling>;
-
 const { byProvider } = selectFamilyWinners(MODEL_REGISTRY);
 const registryRows = MODEL_REGISTRY.filter(({ provider, family, id }) =>
   family === undefined || (byProvider.get(provider)?.get(family)?.id ?? id) === id,
@@ -48,16 +41,6 @@ const registryRows = MODEL_REGISTRY.filter(({ provider, family, id }) =>
 const registryIds = new Set(MODEL_REGISTRY.map(({ provider, id }) => `${provider}:${id}`));
 const togetherWindows = new Map(TOGETHER_MODELS.map(({ id, contextWindow }) => [id, contextWindow]));
 const geminiTiers = new Map(GEMINI_TIERS.map(tier => [tier.id, tier]));
-const cursorIds = new Set(CURSOR_FAMILIES.map(({ id }) => id));
-
-const cursorRows = new Map<string, CursorVersion>();
-for (const row of CURSOR_FAMILIES) {
-  // A family with no pool winner stays visible, but it has no routable family alias.
-  if (!cursorRows.has(row.family)) cursorRows.set(row.family, CURSOR_FAMILY_WINNERS.get(row.family) ?? row);
-}
-
-const knownCursorId = (id: string): boolean => cursorIds.has(id) || cursorBilling(id) !== undefined;
-
 const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly AliasEntry[], agyOn: boolean): PickerRow => {
   const { provider, id } = entry;
   const family = provider === "agy" ? geminiTiers.get(id)?.family : entry.family;
@@ -83,19 +66,15 @@ const registryRow = (entry: ModelEntry, table: RoutingTable, aliases: readonly A
   };
 };
 
-const cursorRow = (entry: CursorVersion, table: RoutingTable, configAliases: readonly AliasEntry[]): PickerRow => {
-  const { family, id } = entry;
-  const bare = resolveModel(table, family);
-  const bareName = bare.kind === "resolved" && bare.target.provider === "cursor" ? family : null;
-  const routedName = `${CURSOR_MODEL_QUALIFIER}${family}`;
-  const routable = CURSOR_FAMILY_WINNERS.has(family);
-  const aliases: readonly AliasEntry[] = bareName === null ? configAliases : [...configAliases, { name: bareName, source: "derived" }];
-  return {
-    provider: "cursor", family, bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
-    efforts: EFFORTS.filter(effort => entry.efforts[effort] !== undefined), defaultEffort: entry.defaultEffort,
-    contextWindow: entry.contextWindow, aliases, routable, retired: false, picker: routable,
-    billing: CURSOR_CATALOG_BILLING[cursorBillingState(entry)],
-  };
+/** The row of the bare name `grok`, which selects the default model of the route. */
+const grokFamilyRow = (table: RoutingTable): PickerRow => {
+  const [{ id, contextWindow, efforts }] = GROK_MODELS;
+  const bare = resolveModel(table, "grok");
+  const bareName = bare.kind === "resolved" && bare.target.provider === "grok" ? "grok" : null;
+  const routedName = `${GROK_MODEL_QUALIFIER}grok`;
+  return { provider: "grok", family: "grok", bareName, routedName, modelLine: bareName ?? routedName, resolvedId: id,
+    efforts, defaultEffort: null, contextWindow, aliases: bareName === null ? [] : [{ name: bareName, source: "derived" }],
+    routable: true, retired: false, picker: true, billing: "unknown" };
 };
 
 export const routableOllamaModels = (snapshot?: ReturnType<typeof readOllamaSnapshot>) =>
@@ -105,21 +84,8 @@ export const routableOllamaModels = (snapshot?: ReturnType<typeof readOllamaSnap
 /** Report compiled and saved capabilities without probes or credentials. */
 export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof readOllamaSnapshot>) => {
   const aliases = aliasesByProvider(config);
-  const { table, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
+  const { table, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { bareNames: true });
   const byId = new Map(buildModelRows(MODEL_REGISTRY, aliases).map(row => [`${row.provider}:${row.id}`, row.aliases]));
-  const cursorAliases = new Map<string, AliasEntry[]>();
-  const danglingCursorAliases: (typeof danglingAliases)[number][] = [];
-  for (const [alias, target] of table.cursorAliases) {
-    const id = resolveCursorModelId(target);
-    if (!knownCursorId(id)) {
-      danglingCursorAliases.push({ alias, target, provider: "cursor" });
-      continue;
-    }
-    const entry: AliasEntry = { name: alias, source: "config" };
-    const list = cursorAliases.get(id);
-    if (list === undefined) cursorAliases.set(id, [entry]);
-    else list.push(entry);
-  }
   const agyOn = directProviderState(config, "agy").requestable;
   const devinOn = directProviderState(config, "devin").requestable;
   const grokOn = directProviderState(config, "grok").requestable;
@@ -131,28 +97,26 @@ export const buildPickerCatalog = (config: Config, snapshot?: ReturnType<typeof 
     if (id === "agy") return { ...row, ...agyRouteReport(agyOn) };
     if (id === "devin") return { ...row, ...devinRouteReport(devinOn) };
     if (id === "grok") return { ...row, ...grokRouteReport(grokOn) };
-    if (id === "cursor") return { ...row, allowPaidModels: config.providers.cursor.allowPaidModels };
     if (id === "ollama") return { ...row, ...ollamaSnapshotState(formatOllamaAddress(config.providers.ollama.address), ollama ?? err("absent")) };
     return row;
   });
   const families = [
     ...registryRows.map(row => registryRow(row, table, byId.get(`${row.provider}:${row.id}`) ?? [], agyOn)),
-    ...[...cursorRows.values()].map(row => cursorRow(row, table, cursorAliases.get(row.id) ?? [])),
     ...(devinOn ? DEVIN_FAMILIES.map(({ id, billing }): PickerRow => {
       const routedName = `${DEVIN_MODEL_QUALIFIER}${id}`;
       return { provider: "devin", family: id, bareName: null, routedName, modelLine: routedName,
         resolvedId: table.devinAliases.get(id) ?? id, efforts: [], defaultEffort: null, contextWindow: null,
         aliases: [], routable: true, retired: false, picker: true, billing };
     }) : []),
-    ...(grokOn ? GROK_MODELS.map(({ id, contextWindow, efforts }): PickerRow => {
+    ...(grokOn ? [grokFamilyRow(table), ...GROK_MODELS.map(({ id, contextWindow, efforts }): PickerRow => {
       const routedName = `${GROK_MODEL_QUALIFIER}${id}`;
       return { provider: "grok", family: id, bareName: null, routedName, modelLine: routedName, resolvedId: id,
         efforts, defaultEffort: null, contextWindow, aliases: [], routable: true, retired: false, picker: true, billing: "unknown" };
-    }) : []),
+    })] : []),
   ];
   const catalog = {
     kind: "models", schemaVersion: 4, subswitchVersion: SUBSWITCH_VERSION, client: "claude-code", providers,
-    families, danglingAliases: [...danglingAliases, ...danglingCursorAliases],
+    families, danglingAliases,
   } as const;
   const local = routableOllamaModels(ollama);
   if (local.length === 0) return catalog;

@@ -107,7 +107,7 @@ import { createDevinBridge, createDevinLeg, DEVIN_MCP_PATH, replyDevinFailure,
 import { createDevinRunner, type DevinCommandDeps, type DevinRunnerIo } from "./devin-runner.js";
 import { checkDevinState } from "./devin-workspace.js";
 import { devinRouteReport } from "./devin-models.js";
-import { localBadRequestHandler, notOptedInHandler, removedRouteHandler, replyOllamaRuleOff } from "./provider-opt-in.js";
+import { isRemovedRoute, localBadRequestHandler, notOptedInHandler, removedRouteHandlers, replyOllamaRuleOff } from "./provider-opt-in.js";
 import { GROK_GUARD_PATH } from "./grok-contract.js";
 import { GROK_ERRORS } from "./grok-errors.js";
 import { createGrokGuard, type GrokGuard } from "./grok-guard.js";
@@ -149,7 +149,6 @@ export interface HotDeps {
   readonly destinations: readonly RoutingDestination[];
   readonly providers: Readonly<Record<ProviderId, ProviderHandler>>;
   readonly acquireProviders: () => () => void;
-  readonly replyCursorNotOptedIn: (res: ServerResponse) => void;
   readonly replyZaiNotOptedIn: (res: ServerResponse) => void;
   readonly replyOllamaNotOptedIn: (res: ServerResponse) => void;
   readonly togetherRedirect: ProviderHandler;
@@ -614,6 +613,15 @@ export const createCursorHandlerView = (state: CursorViewState, limits: CursorLe
   };
 };
 
+function cursorRestartSettings(cursor: CursorProviderConfig) {
+  const { binaryPath, requestTimeoutMs, streamIdleTimeoutMs, maxConversationTokens, toolCallWindowMs,
+    maxConversations, conversationIdleMs, maxConcurrentRuns } = cursor;
+  return { ...(binaryPath === undefined ? {} : { binaryPath }), requestTimeoutMs, streamIdleTimeoutMs,
+    maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
+}
+
+type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
+
 const createCursorProvider = (ownedPort: () => number | undefined, sweep: () => boolean,
   logger: Logger, deps?: ProviderDepsById["cursor"]) => {
   let restartOnly: CursorRestartSettings | undefined;
@@ -1071,7 +1079,7 @@ function replyOllamaError(res: ServerResponse, code: OllamaErrorCode): void {
 
 function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBuildDeps, current?: HotDeps): Result<HotDeps, "deferred"> {
   const { logger, quota, pins, forwardAnthropic, codex, lifecycle, keyReaders, zaiAuth, kimiDeps, ollamaRuntime, routingOptions } = deps;
-  const { together, kimi, cursor: cursorConfig, zai, ollama } = config.providers;
+  const { together, kimi, zai, ollama } = config.providers;
   const ollamaEnabled = directRequestable(config, "ollama");
   // These factories read only their provider slices. Global limits act at ingress or on the static Codex leg.
   const generation = lifecycle.replace({
@@ -1088,7 +1096,7 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   // Each snapshot closes over its own routing table.
   const {
     table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, reservedNameEntries, unknownReasoningEfforts,
-  } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
+  } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { bareNames: true });
 
   for (const alias of config.rejectedProjectAliases ?? []) {
     logger.log("warn", "alias_rejected", { model: `${alias} (${PROJECT_ALIAS_REJECTED})`, provider: "codex" });
@@ -1133,14 +1141,6 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
   }
   for (const model of modelRedirects.uncatalogued) logger.log("warn", "model_redirect_source_not_catalog", { model });
   const hint = config.hints?.notEnabled;
-  const cursorNotOptedInHandler = notOptedInHandler("Cursor", "cursor", hint);
-  const cursor = lifecycle.cursor;
-  const { allowPaidModels, maxRunOutputTokens } = cursorConfig;
-  let cursorHandler: ProviderHandler = cursorNotOptedInHandler;
-  if (directRequestable(config, "cursor") && cursor !== undefined) {
-    cursorHandler = current !== undefined && isDeepStrictEqual(current.config.providers.cursor, cursorConfig)
-      ? current.providers.cursor : cursor.viewFor(cursorConfig, { allowPaidModels, maxRunOutputTokens });
-  }
   const acpHandler = <K extends keyof typeof acpOff>(id: K,
     slot: { viewFor: (settings: Config["providers"][K], pingIntervalMs: number) => ProviderHandler } | undefined): ProviderHandler => {
     if (!directRequestable(config, id) || slot === undefined) return acpOff[id];
@@ -1161,8 +1161,8 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
     together: directRequestable(config, "together") ? hot.together : togetherOff,
     // A local off reply makes no credential, file or network call.
     kimi: hot.kimi ?? notOptedInHandler("Kimi", "kimi", hint),
-    gemini: removedRouteHandler,
-    cursor: cursorHandler,
+    gemini: removedRouteHandlers.gemini,
+    cursor: removedRouteHandlers.cursor,
     zai: hot.zai ?? zaiOff,
     agy: acpHandler("agy", lifecycle.agy),
     ollama: ollamaHandler,
@@ -1191,7 +1191,6 @@ function buildHotDeps(config: Config, modelRedirects: RedirectTable, deps: HotBu
       return destinations.some(destination => destination.id === id && destination.active);
     }, logger),
     acquireProviders: generation.value.acquire,
-    replyCursorNotOptedIn: cursorNotOptedInHandler.reply,
     replyZaiNotOptedIn: zaiOff.reply,
     replyOllamaNotOptedIn: ollamaOff.reply,
     togetherRedirect: hot.together,
@@ -1214,14 +1213,6 @@ function restartSettings({ configVersion, accessProfiles, routes, logLevel, anth
   };
 }
 
-function cursorRestartSettings(cursor: CursorProviderConfig) {
-  const { binaryPath, requestTimeoutMs, streamIdleTimeoutMs, maxConversationTokens, toolCallWindowMs,
-    maxConversations, conversationIdleMs, maxConcurrentRuns } = cursor;
-  return { ...(binaryPath === undefined ? {} : { binaryPath }), requestTimeoutMs, streamIdleTimeoutMs,
-    maxConversationTokens, toolCallWindowMs, maxConversations, conversationIdleMs, maxConcurrentRuns };
-}
-
-type CursorRestartSettings = ReturnType<typeof cursorRestartSettings>;
 type AgyRestartSettings = Omit<Config["providers"]["agy"], "optedIn" | "enabled">;
 
 function agyRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings }: Config["providers"]["agy"]): AgyRestartSettings {
@@ -1233,13 +1224,12 @@ function devinRestartSettings({ optedIn: _optedIn, enabled: _enabled, aliases: _
 
 function grokRestartSettings({ optedIn: _optedIn, enabled: _enabled, ...settings }: Config["providers"]["grok"]) { return settings; }
 
-type StartedSettings = { readonly cursor: CursorRestartSettings | undefined; readonly agy: AgyRestartSettings | undefined;
+type StartedSettings = { readonly agy: AgyRestartSettings | undefined;
   readonly devin: ReturnType<typeof devinRestartSettings> | undefined;
   readonly grok: ReturnType<typeof grokRestartSettings> | undefined };
 
 function effectiveConfig(start: Config, candidate: Config, started: StartedSettings): Config {
   const { codex, ollamaAddress, pingIntervalMs, ...kept } = restartSettings(start);
-  const { optedIn, enabled, aliases, allowPaidModels, maxRunOutputTokens } = candidate.providers.cursor;
   const { devin, grok } = candidate.providers;
   const { configVersion: _version, accessProfiles: _profiles, routes: _routes, ...hot } = candidate;
   return {
@@ -1250,9 +1240,6 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
     providers: {
       ...candidate.providers,
       codex: { ...codex, aliases: candidate.providers.codex.aliases },
-      cursor: providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined
-        ? { ...started.cursor, optedIn, ...(enabled === undefined ? {} : { enabled }), aliases, allowPaidModels, maxRunOutputTokens }
-        : candidate.providers.cursor,
       agy: providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined
         ? { ...started.agy, optedIn: candidate.providers.agy.optedIn,
           ...(candidate.providers.agy.enabled === undefined ? {} : { enabled: candidate.providers.agy.enabled }) }
@@ -1272,8 +1259,6 @@ function effectiveConfig(start: Config, candidate: Config, started: StartedSetti
 function restartRequired(start: Config, candidate: Config, previousFile: Config, started: StartedSettings): boolean {
   return candidate.port !== previousFile.port ||
     !isDeepStrictEqual(restartSettings(candidate), restartSettings(start)) ||
-    (providerState("cursor", candidate.providers.cursor).requestable && started.cursor !== undefined &&
-      !isDeepStrictEqual(cursorRestartSettings(candidate.providers.cursor), started.cursor)) ||
     (providerState("agy", candidate.providers.agy).requestable && started.agy !== undefined &&
       !isDeepStrictEqual(agyRestartSettings(candidate.providers.agy), started.agy)) ||
     (directRequestable(candidate, "devin") && started.devin !== undefined &&
@@ -1342,7 +1327,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   const reloadBuilder = (startFile: Config): ServerDeps["buildReloadSnapshot"] => ({ config: raw }, previousFile, current) => {
     if (stopping) return err("deferred");
     if (!vetCredentialHosts(raw, noopLogger, vetOptions(raw)).ok) return err("host");
-    const started = { cursor: lifecycle.cursor?.restartOnly, agy: lifecycle.agy?.restartOnly, devin: lifecycle.devin?.restartOnly,
+    const started = { agy: lifecycle.agy?.restartOnly, devin: lifecycle.devin?.restartOnly,
       grok: lifecycle.grok?.restartOnly };
     const effective = effectiveConfig(config, raw, started);
     // The overlay must neither hide a file conflict nor introduce a live one.
@@ -1952,10 +1937,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
           // Fold canonical id into route log field: "codex:messages:gpt-5.6-sol"
           route = `${decision.provider}:${decision.endpoint}:${decision.model}`;
           if (ingest.value.kind === "over_window") {
-            if (decision.provider === "gemini") {
-              removedRouteHandler.reply(res);
-            } else if (decision.provider === "cursor" && !providerState("cursor", config.providers.cursor).requestable) {
-              snapshot.replyCursorNotOptedIn(res);
+            if (isRemovedRoute(decision.provider)) {
+              removedRouteHandlers[decision.provider].reply(res);
             } else if (decision.provider === "zai" && !directRequestable(config, "zai")) {
               snapshot.replyZaiNotOptedIn(res);
             } else if (isAcpRoute(decision.provider) && !directRequestable(config, decision.provider)) {
@@ -2020,8 +2003,8 @@ export const createProxyServer = (deps: ServerDeps, getSnapshot?: () => HotDeps)
 
         case "invalid_qualified": {
           route = "invalid_qualified";
-          if (decision.provider === "gemini") {
-            removedRouteHandler.reply(res);
+          if (decision.provider !== undefined && isRemovedRoute(decision.provider)) {
+            removedRouteHandlers[decision.provider].reply(res);
           } else {
             const { status, type, text, headers } = invalidQualifiedModelError(model, decision.provider);
             respondJson(res, status, toAnthropicErrorBody(type, text), headers);

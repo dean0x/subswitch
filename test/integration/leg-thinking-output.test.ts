@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +12,7 @@ import { messageFrames, nativeEvents } from "../fixtures/native-messages.js";
 import { chatChunk, chatSse } from "../helpers/chat-sse.js";
 import { cleanUp } from "../helpers/clean-up.js";
 import { writeFakeGrok } from "../helpers/grok-fake-acp.js";
+import { testGrokIo } from "../helpers/grok-relay-fixture.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 const TEXT = "Visible reply sentinel";
@@ -86,14 +86,7 @@ const grok = async (t: TestContext): Promise<LegFixture> => {
   const bin = join(home, "programs");
   await mkdir(bin, { mode: 0o700 });
   await writeFakeGrok(bin, { turns: [[{ do: "think", text: THOUGHT }, { do: "say", text: TEXT }]] });
-  return { model: "grok:grok", providers: {}, providerDeps: { grok: { io: {
-    home, env: { PATH: bin, HOME: home, XDG_CACHE_HOME: home },
-    spawn: (file, args, { cwd, env }) => {
-      assert.ok(file === "/bin/sh" || file.startsWith(`${home}/`), `A test must not start ${file}`);
-      return spawn(file, args, { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
-        timeout: 15_000, killSignal: "SIGKILL" });
-    },
-  } } } };
+  return { model: "grok:grok", providers: {}, providerDeps: { grok: { io: testGrokIo(home, bin) } } };
 };
 
 const Block = z.object({ type: z.string(), text: z.string().optional() });

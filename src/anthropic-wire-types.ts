@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
-import { CURSOR_MODEL_QUALIFIER } from "./cursor-models.js";
+import { CURSOR_MODEL_QUALIFIER } from "./models.js";
 import { DEVIN_MODEL_QUALIFIER } from "./devin-models.js";
 import { GROK_MODEL_QUALIFIER } from "./grok-models.js";
 import type { ProxyError } from "./errors.js";

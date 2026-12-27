@@ -45,20 +45,15 @@ const fixture = async (t: TestContext) => {
 const fakeAccess = randomUUID();
 const fakeRefresh = randomUUID();
 const fakeAccount = "fixture-account-marker";
-const cursorService = "cursor-access-token";
-const cursorAccount = "cursor-user";
 const zaiService = "Subswitch Z.ai Coding Plan key";
 const keychainLookup = (...item: readonly string[]) => `keychain ${JSON.stringify(["find-generic-password", ...item])}`;
 // Attribute lookups only: no `-w` and no `-g`.
-const bothLookups = (home: string) => [
-  keychainLookup("-s", cursorService, "-a", cursorAccount, join(home, "Library", "Keychains", "login.keychain-db")),
-  keychainLookup("-s", zaiService, "-a", "subswitch"),
-].sort();
+const lookups = [keychainLookup("-s", zaiService, "-a", "subswitch")];
 const starts = /^(?:exec|spawn|fork)\w* |^(?:network |tls\.)/;
 
 for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"], [true, undefined, "not_checked"],
   [false, "relative", "signed_in"], [false, "absolute", "signed_out"]] as const) {
-  it(`${devinData === undefined ? "" : "TP-20 TP-35 TP-36: "}reports local presence without a CLI (Cursor: ${enabled}, Devin data: ${devinData})`, async (t) => {
+  it(`${devinData === undefined ? "" : "TP-20 TP-35 TP-36: "}reports local presence without a CLI (old block: ${enabled}, Devin data: ${devinData})`, async (t) => {
     const { folders, configure, opts } = await fixture(t);
     const marker = join(folders.home, ".cursor");
     const pathDir = join(marker, "fixture-path-marker");
@@ -88,7 +83,7 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
       WINDSURF_API_KEY: fakeAccess, XDG_DATA_HOME: devinData === "absolute" ? pathDir : ".relative" } });
     assert.deepEqual(report(result).providers, [
       row("codex", true, "signed_in", null, true), row("together", false, "not_checked"),
-      row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", enabled, "signed_in"),
+      row("kimi", true, "signed_in", new Date(expires_at * 1000).toISOString(), true), row("gemini", false, "removed"), row("cursor", false, "removed"),
       row("zai", false, "unknown"),
       programRow("agy", enabled, "not_checked", "not_found"),
       row("ollama", enabled, enabled ? "signed_out" : "not_checked"),
@@ -96,16 +91,16 @@ for (const [enabled, devinData, devinState] of [[false, undefined, "signed_out"]
       programRow("grok", false, "not_checked", "not_found"),
     ]);
     const calls = await readExecLog(folders);
-    assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(), bothLookups(folders.home));
-    // No provider program starts. The Keychain lookups show that the recorder logs a start.
+    assert.deepEqual(calls.filter(line => line.startsWith("keychain ")).sort(), lookups);
+    // No provider program starts. The Keychain lookup shows that the recorder logs a start.
     assert.deepEqual(calls.filter(line => starts.test(line)).sort(),
-      ["execFile /usr/bin/security", "execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
-    if (devinData !== "relative") assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), [`fs/promises.lstat ${cursor}`]);
+      ["execFile /usr/bin/security", ...(enabled ? ["network Ollama refused"] : [])]);
+    if (devinData !== "relative") assert.deepEqual(calls.filter(line => line.endsWith(` ${cursor}`)), []);
     assert.deepEqual(calls.filter(line => line.endsWith(` ${devinFile}`)),
       devinData === undefined ? [] : [`fs/promises.lstat ${devinFile}`]);
     if (devinData !== "relative") assert.ok(calls.includes(`fs/promises.open ${kimi}`), "Record the Kimi read");
     assert.ok(!calls.some(line => line.includes(binaryPath) || line.endsWith(` ${join(pathDir, "agent")}`) || line.includes(".mkdir")));
-    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, cursorService, cursorAccount, zaiService]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
+    for (const text of [folders.home, "fixture-path-marker", fakeAccess, fakeRefresh, fakeAccount, zaiService]) assert.ok(!(result.stdout + result.stderr).includes(text), `Do not print ${text}`);
   });
 }
 
@@ -165,7 +160,7 @@ it("reads the default Kimi record with no provider blocks and makes no Keychain 
   assert.deepEqual(await storeState(), before, "The report must leave the Kimi store unchanged");
   assert.deepEqual(report(result).providers, [row("codex", true, "signed_out"), row("together", false, "not_checked"),
     row("kimi", false, "signed_in", new Date(expires_at * 1000).toISOString(), true),
-    row("gemini", false, "removed"), row("cursor", false, "unknown"), row("zai", false, "unknown"),
+    row("gemini", false, "removed"), row("cursor", false, "removed"), row("zai", false, "unknown"),
     programRow("agy", false, "not_checked", "not_found"), row("ollama", false, "not_checked"),
     programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", "not_found")]);
   const calls = await readExecLog(folders);

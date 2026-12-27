@@ -1,5 +1,5 @@
 import { claudeModel, claudeResolver } from "./claude-models.js";
-import { authFallbackSource, type Config } from "./config.js";
+import { authFallbackSource, isRemovedProvider, type Config } from "./config.js";
 import { authFallbackCatalogId, type Logger } from "./logger.js";
 import type { ModelResolution, ProviderId } from "./models.js";
 
@@ -49,11 +49,17 @@ export function buildAuthFallbackTable(config: Config,
     const { id, provider } = resolution.target;
     const model = authFallbackCatalogId(id, provider);
     const identity: AuthFallbackIdentity = model === undefined ? { entry } : { model };
-    if (authFallbackSource(config, provider) === "ignored") {
+    const source = authFallbackSource(config, provider);
+    if (source === "ignored") {
       logger.log("warn", "auth_fallback_ignored", { ...identity, reason: "local_provider" });
       continue;
     }
-    if (!active(provider)) {
+    // The loader accepts a saved key of such a route. A removed route has the off reason below.
+    if (source === "refused" && !isRemovedProvider(provider)) {
+      logger.log("warn", "auth_fallback_ignored", { ...identity, reason: "source_not_allowed" });
+      continue;
+    }
+    if (isRemovedProvider(provider) || !active(provider)) {
       logger.log("warn", "auth_fallback_ignored", { ...identity, reason: "provider_off" });
       continue;
     }

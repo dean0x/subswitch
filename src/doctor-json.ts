@@ -26,7 +26,6 @@ const PROBE_MS = 1_000;
 const TOTAL_MS = 3_000;
 const MAX_PROVIDERS = 16;
 const MAX_OUTPUT_BYTES = 16 * 1024;
-const CURSOR_ITEM = { service: "cursor-access-token", account: "cursor-user" } as const;
 
 type Presence = "present" | "absent" | "unknown";
 type State = "signed_in" | "signed_out" | "expired" | "unknown" | "not_checked" | "removed";
@@ -155,13 +154,6 @@ const observe = async <T>(run: () => Promise<T>, signal: AbortSignal): Promise<T
   }
 };
 
-const keychainPresence = async (deps: DoctorJsonDeps, item: KeychainItem, signal: AbortSignal): Promise<Presence> => {
-  if (deps.platform !== "darwin") return "unknown";
-  const result = await observe(() => deps.probeKeychain(item, signal), signal);
-  if (result?.ok) return "present";
-  return result?.error === "missing" ? "absent" : "unknown";
-};
-
 const filePresence = async (path: string, deps: DoctorJsonDeps, signal: AbortSignal): Promise<Presence> => {
   const presence = await observe(async () => {
     try {
@@ -224,14 +216,7 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     const presence = await filePresence(join(devinDataHome(deps.env ?? {}, deps.home), "devin", "credentials.toml"), deps, signal);
     return signIn(presenceState[presence]);
   },
-  cursor: async (_config, deps, _enabled, { signal }) => {
-    const { home } = deps;
-    const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal),
-      home === undefined || !isAbsolute(home) ? "unknown" : filePresence(join(home, ".cursor", "auth.json"), deps, signal)]);
-    if (keychain === "present" || file === "present") return signIn("signed_in");
-    if (keychain === "absent" && file === "absent") return signIn("signed_out");
-    return signIn("unknown");
-  },
+  cursor: async () => signIn("removed"),
   ollama: async (config, deps, enabled, budget) => signIn((await inspectOllama(config.providers.ollama, deps.ollama, enabled, budget)).state),
 };
 

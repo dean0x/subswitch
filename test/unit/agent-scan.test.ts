@@ -158,16 +158,6 @@ describe("checkAgentModels", () => {
     ]);
   });
 
-  it("reports a paid Cursor pin as info only when the effective paid flag is true (TP-100)", () => {
-    const model = "cursor:claude-opus-5-5-high";
-    const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
-    const providers = new Set(["cursor"]);
-    assert.deepEqual(checkAgentModels(files, table, providers, true), [
-      { file: "/agent.md", model, kind: "cursor_paid_model", severity: "info", billing: "paid-only" },
-    ]);
-    assert.deepEqual(checkAgentModels(files, table, providers, false), []);
-  });
-
   it("accepts a valid Together pin and fails a malformed Together pin", () => {
     const files = [
       { path: "/valid.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
@@ -178,12 +168,24 @@ describe("checkAgentModels", () => {
     ]);
   });
 
-  for (const model of ["gemini:carbon", "gemini:no-such-model", "gemini-4-neon", "neon", "legacy"]) {
+  for (const [model, provider] of [["gemini:carbon", "gemini"], ["gemini:no-such-model", "gemini"], ["gemini-4-neon", "gemini"],
+    ["neon", "gemini"], ["legacy", "gemini"], ["composer", "cursor"], ["cursor:composer", "cursor"],
+    ["cursor:composer-2.5", "cursor"], ["cursor:claude-opus-5-5-high", "cursor"], ["cursor:bad/id", "cursor"]] as const) {
     it(`reports the removed route for a pin to ${model}`, () => {
-      const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), gemini: { legacy: "gemini-4-neon" } });
+      const { table } = buildRoutingTable(MODEL_REGISTRY, { ...emptyAliases(), gemini: { legacy: "gemini-4-neon" } }, { bareNames: true });
       const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
       assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders, false), [
-        { file: "/agent.md", model, kind: "provider_removed", severity: "fail" },
+        { file: "/agent.md", model, kind: "provider_removed", severity: "fail", provider },
+      ]);
+    });
+  }
+
+  for (const model of ["grok", "cursor:grok", "cursor:grok-4.7-high"]) {
+    it(`gives a pin to ${model} the findings of the Grok route`, () => {
+      const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { bareNames: true });
+      const files = [{ path: "/agent.md", text: `---\nmodel: ${model}\n---\n` }];
+      assert.deepEqual(checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, new Set(), new Set(), new Set(["grok"])), [
+        { file: "/agent.md", model, kind: "provider_auto", severity: "info", provider: "grok" },
       ]);
     });
   }
@@ -203,17 +205,17 @@ describe("checkAgentModels", () => {
   it("reports auto provider pins as info and leaves a pin with a usable sign-in alone", () => {
     const kimiPin = { path: "/kimi.md", text: "---\nmodel: k3.1-pro\n---\n" };
     const files = [
-      { path: "/cursor.md", text: "---\nmodel: cursor:composer\n---\n" },
+      { path: "/devin.md", text: "---\nmodel: devin:swe\n---\n" },
       kimiPin,
       { path: "/together.md", text: "---\nmodel: together:fixture/unlisted\n---\n" },
     ];
     const keyRequired = new Set(["together"]);
     const auto = checkAgentModels(files, table, noConfiguredProviders, false, MODEL_REGISTRY, keyRequired,
-      new Set(), new Set(["cursor", "kimi"]));
+      new Set(), new Set(["devin", "kimi"]));
     const configured = checkAgentModels([kimiPin], table, new Set(["kimi"]), false, MODEL_REGISTRY, keyRequired);
     assert.deepEqual({ auto, configured }, {
       auto: [
-        { file: "/cursor.md", model: "cursor:composer", kind: "provider_auto", severity: "info", provider: "cursor" },
+        { file: "/devin.md", model: "devin:swe", kind: "provider_auto", severity: "info", provider: "devin" },
         { file: "/kimi.md", model: "k3.1-pro", kind: "provider_auto", severity: "info", provider: "kimi" },
         { file: "/together.md", model: "together:fixture/unlisted", kind: "provider_unconfigured",
           severity: "fail", canonical: "fixture/unlisted" },
@@ -255,7 +257,6 @@ describe("checkAgentModels", () => {
       byFamily: new Map([["sol", { kind: "ambiguous", providers: ["codex", "codex"] as readonly ["codex", "codex"] }]]),
       byQualified: new Map(),
       byAlias: new Map(),
-      cursorAliases: new Map(),
       devinAliases: new Map(),
       closedQualifiers: new Set(),
     };

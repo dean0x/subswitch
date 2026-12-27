@@ -16,7 +16,7 @@ const load = (raw: object) =>
 const routing = (codex: Record<string, string> = {}) => {
   const loaded = load({});
   assert.ok(loaded.ok);
-  return buildRoutingTable(MODEL_REGISTRY, { ...aliasesByProvider(loaded.value.config), codex }, { cursorFamilies: true });
+  return buildRoutingTable(MODEL_REGISTRY, { ...aliasesByProvider(loaded.value.config), codex }, { bareNames: true });
 };
 
 const notGrokNames = ["composer-2.5", "gpt-6.2-sol", "claude-opus-5-5", "Grok-4.7", "GROK", "", `grok-4${"a".repeat(300)}`];
@@ -38,9 +38,9 @@ it("a name of another form after grok: gets one local 400 text", () => {
     [400, "invalid_request_error", "This route has only Grok models.", { "x-should-retry": "false" }]);
 });
 
-it("bare Grok names keep their earlier destination", () => {
+it("bare grok selects the Grok route, and no bare version name does", () => {
   const { table } = routing();
-  assert.deepEqual(resolveModel(table, "grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "cursor" } });
+  assert.deepEqual(resolveModel(table, "grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "grok" } });
   for (const name of ["grok-4.7", "grok-4.6", "grok-4.5"]) assert.deepEqual(resolveModel(table, name), { kind: "unresolved" }, name);
 });
 
@@ -88,7 +88,7 @@ for (const [state, grok] of [["no block", undefined], ["a block", {}]] as const)
     assert.ok(built.ok);
     t.after(() => built.value.shutdownProviders());
     assert.deepEqual([...built.value.authFallbacks.keys()], ["terra"]);
-    assert.deepEqual(logged, [["warn", { model: "grok-4.5", reason: "provider_off" }]]);
+    assert.deepEqual(logged, [["warn", { model: "grok-4.5", reason: "source_not_allowed" }]]);
   });
 }
 

@@ -11,7 +11,6 @@ import { ok } from "../../src/result.js";
 import { doctorEvidence } from "../helpers/ollama-doctor.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild, type CliChildFolders } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 const configResult = loadConfig({ configPath: "fixture.json", globalConfigPath: false, env: {}, readFile: () => '{"providers":{"ollama":{}}}' });
 assert.ok(configResult.ok);
@@ -78,7 +77,7 @@ const catalog = async (folders?: CliChildFolders) => {
   return schema.parse(JSON.parse(result.stdout));
 };
 
-it("TP-49 reads no credential, makes no network call and starts no Cursor process", async t => {
+it("TP-49 reads no credential, makes no network call and starts no program of a removed route", async t => {
   const folders = await cliChildFolders();
   t.after(() => rm(folders.home, { recursive: true, force: true }));
   const watch = folders.configHome;
@@ -88,13 +87,14 @@ it("TP-49 reads no credential, makes no network call and starts no Cursor proces
   const kimiFile = join(watch, "credentials", "kimi-code.json");
   await writeFile(authFile, "{}", { mode: 0o600 });
   await writeFile(kimiFile, "{}", { mode: 0o600 });
-  const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: "grok-4.7-high - Fixture\n" } });
+  const binaryPath = join(watch, "older-program");
+  await writeFile(binaryPath, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
   await writeFile(configPath, JSON.stringify({ providers: {
     codex: { authFile }, kimi: { authFile: kimiFile, region: "mainland-cn" }, gemini: {}, cursor: { binaryPath },
     ollama: { enabled: false },
   } }));
   const options = { env: { SUBSWITCH_CONFIG: configPath, SUBSWITCH_TEST_FS_SYNC_READS: "1",
-    SUBSWITCH_TEST_DOCTOR_JSON: "darwin", SUBSWITCH_TEST_CURSOR_FAKE: "1" }, recordFsUnder: watch, offlineDarwin: true };
+    SUBSWITCH_TEST_DOCTOR_JSON: "darwin" }, recordFsUnder: watch, offlineDarwin: true };
 
   const result = await runCliChild(folders, args, options);
   assert.equal(result.code, 0, result.stderr);
@@ -107,7 +107,8 @@ it("TP-49 reads no credential, makes no network call and starts no Cursor proces
   assert.ok(control.includes(`fs/promises.readFile ${authFile}`));
   assert.ok(control.includes(`fs/promises.open ${kimiFile}`));
   assert.ok(control.some(call => call === "tls.connect" || call === "network connect"));
-  assert.ok(control.includes(`allowed spawn ${binaryPath}`));
+  assert.ok(control.includes("execFile /usr/bin/security"), "The recorder must log a start");
+  assert.ok(!control.some(call => call.includes(binaryPath)), "Doctor must not read or start the older program");
 });
 
 it("TP-51 keeps an unknown project alias only in danglingAliases and preserves compiled capabilities", async t => {
@@ -147,13 +148,19 @@ it("TP-31 reports the Kimi wire efforts and default in schema 4", async () => {
   }
 });
 
-it("TP-52 exposes bare Cursor pool families", async () => {
-  const { families } = await catalog();
-  const cursor = families.filter(entry => entry.provider === "cursor");
-  assert.deepEqual(cursor.map(({ family, bareName }) => [family, bareName]), [
-    ["composer", "composer"], ["grok", "grok"], ["opus", null], ["sonnet", null], ["fable", null], ["haiku", null],
-    ["astra", null], ["carbon", null], ["neon", null],
-  ]);
+it("gives the family grok to the Grok route and reports the removed route without paid models", async t => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { allowPaidModels: true, aliases: { quick: "composer" } } } }));
+  const result = await runCliChild(folders, args);
+  assert.equal(result.code, 0, result.stderr);
+  const report = schema.parse(JSON.parse(result.stdout));
+  assert.deepEqual(report.providers.find(({ id }) => id === "cursor"),
+    { id: "cursor", qualifier: "cursor:", enabled: false, state: "removed" });
+  assert.deepEqual(report.families.filter(entry => entry.provider === "cursor"), []);
+  assert.deepEqual(report.danglingAliases, []);
+  assert.deepEqual(report.families.filter(entry => entry.family === "grok").map(({ provider, bareName, routedName, modelLine, resolvedId }) =>
+    [provider, bareName, routedName, modelLine, resolvedId]), [["grok", "grok", "grok:grok", "grok", "grok-4.7"]]);
 });
 
 it("TP-54 lists all six Together models, two of them retired, with unknown billing and no verification field", async () => {
@@ -173,29 +180,12 @@ it("TP-54 lists all six Together models, two of them retired, with unknown billi
   ]);
 });
 
-it("#169 reports Cursor billing from the verified record that selects picker rows", async () => {
-  const { families } = await catalog();
-  const cursor = families.filter(entry => entry.provider === "cursor");
-  assert.deepEqual(cursor.map(({ family, billing, picker }) => [family, billing, picker]), [
-    ["composer", "included", true], ["grok", "included", true], ["opus", "paid", false], ["sonnet", "paid", false],
-    ["fable", "paid", false], ["haiku", "paid", false], ["astra", "paid", false], ["carbon", "paid", false],
-    ["neon", "paid", false],
-  ]);
-  const others = families.filter(entry => entry.provider !== "cursor");
-  assert.ok(others.length > 0);
-  for (const entry of others) assert.equal(entry.billing, "unknown", `${entry.provider}:${entry.resolvedId}`);
-});
-
 it("TP-118 selects model lines without moving reserved or shared bare names", async () => {
   const { families } = await catalog();
   const line = (provider: string, family: string) => families.find(entry => entry.provider === provider && entry.family === family)?.modelLine;
-  assert.deepEqual([
-    line("cursor", "opus"), line("cursor", "grok"), line("cursor", "astra"), line("codex", "astra"),
-    line("cursor", "carbon"), line("gemini", "carbon"), line("cursor", "neon"), line("gemini", "neon"),
-  ], ["cursor:opus", "grok", "cursor:astra", "astra", "cursor:carbon", "carbon", "cursor:neon", "neon"]);
+  assert.deepEqual([line("grok", "grok"), line("codex", "astra"), line("gemini", "carbon"), line("gemini", "neon")],
+    ["grok", "astra", "carbon", "neon"]);
   for (const entry of families) assert.equal(entry.modelLine, entry.bareName ?? entry.routedName);
-  const opus = families.find(entry => entry.provider === "cursor" && entry.family === "opus");
-  assert.deepEqual([opus?.routable, opus?.picker], [false, false], "A paid-only version cannot win a family alias");
 });
 
 it("reports only qualified Z.ai picker rows and opt-in state in schema 4", async t => {
@@ -226,11 +216,12 @@ it("lists the three Grok models in the picker only when the route is on", () => 
     const report = buildPickerCatalog(loaded.value.config);
     assert.deepEqual(report.providers.find(row => row.id === "grok"),
       { id: "grok", qualifier: "grok:", enabled, state: enabled ? "on" : "off", modelCount: enabled ? 3 : 0 });
-    assert.deepEqual(report.families.filter(row => row.provider === "grok"),
-      (enabled ? ["grok-4.7", "grok-4.6", "grok-4.5"] : []).map(id => ({
-        provider: "grok", family: id, bareName: null, routedName: `grok:${id}`, modelLine: `grok:${id}`, resolvedId: id,
-        efforts: [], defaultEffort: null, contextWindow: 256_000, aliases: [],
-        routable: true, retired: false, picker: true, billing: "unknown",
-      })));
+    const common = { provider: "grok", efforts: [], defaultEffort: null, contextWindow: 256_000,
+      routable: true, retired: false, picker: true, billing: "unknown" };
+    const family = { ...common, family: "grok", bareName: "grok", routedName: "grok:grok", modelLine: "grok",
+      resolvedId: "grok-4.7", aliases: [{ name: "grok", source: "derived" }] };
+    const models = ["grok-4.7", "grok-4.6", "grok-4.5"].map(id => ({ ...common, family: id, bareName: null,
+      routedName: `grok:${id}`, modelLine: `grok:${id}`, resolvedId: id, aliases: [] }));
+    assert.deepEqual(report.families.filter(row => row.provider === "grok"), enabled ? [family, ...models] : []);
   }
 });

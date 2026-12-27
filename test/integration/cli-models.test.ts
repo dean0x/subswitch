@@ -9,7 +9,6 @@ import { z } from "zod";
 import { DEVIN_FAMILIES } from "../../src/devin-models.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 
 const devinReport = { qualifier: "devin:", state: "on", modelCount: DEVIN_FAMILIES.length,
   families: DEVIN_FAMILIES.map(({ id }) => id) };
@@ -217,7 +216,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.equal(parsed["schemaVersion"], 1);
     assert.deepEqual(Object.keys(parsed).sort(), [
-      "configFileFound", "configPath", "cursor", "devin", "fallbackProvider", "grok", "kind", "modelRedirects",
+      "configFileFound", "configPath", "devin", "fallbackProvider", "grok", "kind", "modelRedirects",
       "models", "name", "providers", "schemaVersion", "subswitchVersion",
     ]);
     assert.deepEqual(parsed["modelRedirects"], []);
@@ -494,20 +493,6 @@ describe("CLI models --json", { concurrency: 3 }, () => {
         status: "on", reason: "ok" },
     ]);
     assert.deepEqual(parsed["devin"], devinReport);
-  });
-
-  it("displays only verified Cursor CLI IDs under the correct billing group", async (t) => {
-    const folders = await cliChildFolders();
-    t.after(() => rm(folders.home, { recursive: true, force: true }));
-    const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: [
-      "Available models", "", "grok-4.7-high - Included", "claude-opus-5-5-high - Paid", "grok-4.7 - Version", "unknown-id - Unknown",
-      "", "Tip: Fixture catalog", "",
-    ].join("\n") } });
-    await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { binaryPath, allowPaidModels: true } } }));
-    const run = await runCliChild(folders, ["models"], { env: { NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1" } });
-    assert.equal(run.code, 0);
-    assert.match(run.stdout, /base pool: cursor:grok-4\.7-high; paid: cursor:claude-opus-5-5-high \(can incur charges\)/);
-    assert.doesNotMatch(run.stdout, /cursor:(?:unknown-id|grok-4\.7\b(?!-high))/);
   });
 
   it("P5 — reports the static Devin facts without a process, credential read or network probe", async (t) => {

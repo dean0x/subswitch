@@ -52,7 +52,7 @@ export interface LogFields extends AcpStopRecord {
   readonly entry?: number;
   readonly reason?: "parse" | "schema" | "size" | "host" | "read" | "ollama_alias" |
     "upstream_auth" |
-    "unknown_model" | "not_claude" | "provider_off" | "local_provider" | "history_thinking";
+    "unknown_model" | "not_claude" | "provider_off" | "source_not_allowed" | "local_provider" | "history_thinking";
   /** Trigger list from the built rule; never request content. */
   readonly triggers?: readonly (typeof MODEL_FALLBACK_TRIGGERS)[number][];
   readonly cooldownUntil?: number;

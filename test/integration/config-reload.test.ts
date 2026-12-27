@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
-import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdtemp, readFile, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { PassThrough, Readable, Writable } from "node:stream";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { cleanUp } from "../helpers/clean-up.js";
-import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
+import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
 import { startRelayChild } from "../helpers/relay-child.js";
 import { log as relayLog } from "../helpers/relay-lifecycle.js";
 import { resolveConfigCandidates, type LoadConfigOptions } from "../../src/config.js";
@@ -23,15 +22,10 @@ import { GROK_ERRORS } from "../../src/grok-errors.js";
 import { TOGETHER_API_KEY_ENV } from "../../src/together-auth.js";
 import { textTurn } from "../fixtures/together/streams.js";
 import { makeAccessToken, makeAuthFileContent, sseHandler, startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
-import { err, ok } from "../../src/result.js";
-import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
-import type { CursorArgv, CursorRunner } from "../../src/cursor-runner.js";
-import { assistant, CHAT_ID, init, result } from "../fixtures/cursor-events.js";
-import { signedInProcess } from "../helpers/cursor-fake-agent.js";
+import { err } from "../../src/result.js";
 import keys from "../fixtures/zai/keys.json" with { type: "json" };
 
 const healthPath = "/__subswitch/health";
-const cursorModel = "cursor:composer-2.5";
 const kimiModel = "kimi:k3";
 const kimiDisabled = { providers: { kimi: { enabled: false } } };
 const kimiOff = (hint: string) => `Kimi is not turned on. ${hint}`;
@@ -143,12 +137,6 @@ async function watched(t: TestContext, source: ConfigReloadSource, options: NonN
 const reloaded = "level=info event=config_reloaded";
 const restart = "level=info event=config_restart_required";
 const rejected = (reason: string) => `level=warn event=config_reload_rejected reason=${reason}`;
-const cursorOff = (hint: string) => `Cursor is not turned on. ${hint}`;
-const cursorRetry = "Subswitch tries the start again on the next valid request after 30 seconds.";
-const cursorBinaryMissing = `Subswitch could not find a usable Cursor CLI binary. ${cursorRetry}`;
-const cursorStateFolder = `Subswitch could not use a private Cursor state folder. ${cursorRetry}`;
-const cursorStartTimeout = `Subswitch timed out while it prepared Cursor. ${cursorRetry}`;
-
 test("rejects a project alias to Ollama at reload and reports the correction in doctor", async t => {
   const anthropic = await startFakeUpstream((_req, res) => res.end("Anthropic fixture"));
   const codex = await startFakeUpstream((_req, res) => res.end("Codex fixture"));
@@ -380,6 +368,31 @@ test("TP-94 and TP-95: keeps auto source rows and excludes off and removed sourc
   const autoSnapshot = { sources: ["k3.1-pro", "kimi:k3"], warnings: [geminiWarning] };
   assert.deepEqual([initial, ...edits, restored], [offSnapshot, ...geminiBlockForms.map(() => autoSnapshot), offSnapshot]);
   assert.deepEqual(refusedStoreCalls, []);
+});
+
+test("reloads a config with saved sign-in fallbacks for Grok and removed names and drops each row", async t => {
+  const files = await configFiles(t);
+  await files.write({});
+  const prepared = prepareConfigReload(files.source);
+  assert.ok(prepared.ok);
+  const logs: string[] = [];
+  const deps = buildTestDeps(prepared.value.initial.config, createConsoleLogger("info", line => logs.push(line)));
+  assert.ok(deps.ok);
+  t.after(deps.value.shutdownProviders);
+  let now = 0;
+  const check = deps.value.watchConfig(prepared.value, { monotonic: () => now });
+  const row = { claudeModel: "opus" };
+  await files.write({ authFallbacks: { grok: row, "cursor:grok": row, composer: row, "grok:grok": row, "k3.1-pro": row },
+    providers: { cursor: { aliases: { quick: "composer" } } } });
+  now += 1000;
+
+  assert.deepEqual([...check().authFallbacks.keys()], ["k3.1-pro"]);
+  assert.deepEqual(logs.filter(line => /event=(?:auth_fallback_ignored|config_)/.test(line)), [
+    ...["model=grok-4.7 reason=source_not_allowed", "model=grok-4.7 reason=source_not_allowed",
+      "entry=3 reason=provider_off", "model=grok-4.7 reason=source_not_allowed"]
+      .map(end => `level=warn event=auth_fallback_ignored ${end}`),
+    reloaded,
+  ]);
 });
 
 test("TP-95 and TP-101: reloads an auto source without a sign-in read until a valid request", async t => {
@@ -729,14 +742,6 @@ test("the next request after the gate can turn Kimi on without a restart", async
   assert.deepEqual(relay.events(), [reloaded]);
 });
 
-const paidModel = "cursor:claude-opus-5-5-high";
-const paidRefusal = "This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true.";
-const concurrencyRefusal = "Cursor CLI has reached the providers.cursor.maxConcurrentRuns limit.";
-const chunkA = "a".repeat(200);
-const chunkB = "b".repeat(200);
-const outputSchema = z.object({ stop_reason: z.string(), content: z.array(z.object({ type: z.string(), text: z.string() })),
-  usage: z.object({ output_tokens: z.number() }) });
-
 function barrier<T = void>() {
   let release = (_value: T) => {};
   const promise = new Promise<T>(resolve => { release = resolve; });
@@ -747,72 +752,6 @@ function barrier<T = void>() {
         .then(() => assert.fail("The fixture barrier did not open"))]);
     } finally { timer.abort(); }
   } };
-}
-
-function cursorProcess(stdout: Readable, killGroup = () => {}) {
-  return ok({ stdout, stdin: new Writable({ write(_chunk, _encoding, done) { done(); } }),
-    stderr: Promise.resolve(ok(Buffer.alloc(0))), exited: Promise.resolve(ok({ code: 0, signal: null })), killGroup });
-}
-
-const frames = (...events: unknown[]) => events.map(event => `${JSON.stringify(event)}\n`);
-const cursorReply = (text: string) => Readable.from(frames(init, assistant(text), result));
-
-async function cursorRig(t: TestContext, initial?: Record<string, unknown>, options: {
-  readonly firstPrepare?: () => Promise<void>;
-  readonly firstWorkspace?: () => Promise<void>;
-  readonly firstRun?: () => Readable;
-  readonly firstMissing?: boolean;
-  readonly window?: number;
-  readonly run?: (form: Extract<CursorArgv, { kind: "run" }>) => ReturnType<CursorRunner["start"]>;
-} = {}) {
-  const files = await configFiles(t);
-  const entryPath = join(files.root, "entry.js");
-  const stateDir = join(files.root, "state");
-  await mkdir(stateDir, { mode: 0o700 });
-  await writeFile(entryPath, "// Fixture entry.\n");
-  const calls = { starts: [] as number[], prepare: 0, workspaces: 0, runners: 0, closes: 0, stops: 0, runs: [] as CursorArgv[] };
-  let onSnapshot = () => {};
-  let now = 0;
-  const runner: CursorRunner = { start: form => {
-    if (form.kind === "status") return ok(signedInProcess());
-    if (form.kind !== "run") return cursorProcess(Readable.from([]));
-    calls.runs.push(form);
-    if (options.run !== undefined) return options.run(form);
-    return cursorProcess(calls.runs.length === 1 && options.firstRun !== undefined ? options.firstRun() : cursorReply("Full fixture reply."),
-      () => { calls.stops++; });
-  } };
-  const offHint = "Ask about {id}.";
-  const write = (cursor?: Record<string, unknown>) => files.write({ limits: { maxBufferedBodyBytes: options.window },
-    hints: { notEnabled: offHint }, providers: { cursor } });
-  await write(initial);
-  const relay = await watched(t, files.source, { providerDeps: { cursor: {
-    now: () => now,
-    onStart: port => calls.starts.push(port), onClose: () => { calls.closes++; },
-    prepare: async () => {
-      calls.prepare++;
-      if (calls.prepare === 1) {
-        await options.firstPrepare?.();
-        if (options.firstMissing) return err("binary_missing");
-      }
-      return ok({ stateDir, entryPath, runnerFor: () => { calls.runners++; return runner; } });
-    },
-    prepareWorkspaces: async (...args) => {
-      calls.workspaces++;
-      const result = await prepareCursorWorkspaces(...args);
-      if (calls.workspaces === 1) await options.firstWorkspace?.();
-      return result;
-    },
-  } } }, () => onSnapshot());
-  const apply = async (cursor?: Record<string, unknown>) => { await write(cursor); relay.nextGate(); await relay.ready(); };
-  return { ...relay, calls, apply, files, write, advanceCursorClock: (ms: number) => { now += ms; },
-    expired: () => { now += 2000; }, off: cursorOff("Ask about cursor."),
-    send: (model = cursorModel, path = "/v1/messages", extra?: Record<string, unknown>) => post(relay.url, model, path, extra),
-    onCapture: (fn: () => void) => { onSnapshot = fn; } };
-}
-
-async function expectCursorText(response: Response, text: string) {
-  assert.equal(response.status, 200);
-  assert.deepEqual(outputSchema.parse(await response.json()).content, [{ type: "text", text }]);
 }
 
 function holdUpload(url: string, model: string) {
@@ -829,19 +768,6 @@ function holdUpload(url: string, model: string) {
   void reply.catch(() => {});
   return { reply, release, close: () => abort.abort() };
 }
-
-test("reloads Cursor aliases, but keeps the first Cursor restart settings (TP-47)", async t => {
-  const relay = await cursorRig(t, { aliases: { quick: "composer" }, maxConcurrentRuns: 1 });
-  await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
-
-  await relay.apply({ aliases: { quick: "grok-4.6", new: "composer" }, maxConcurrentRuns: 2 });
-
-  assert.deepEqual(relay.events(), [restart, reloaded]);
-  await expectCursorText(await relay.send("cursor:quick"), "Full fixture reply.");
-  await expectCursorText(await relay.send("cursor:new"), "Full fixture reply.");
-  assert.deepEqual(relay.calls.runs.flatMap(form => form.kind === "run" ? [form.model] : []),
-    ["composer-2.5", "cursor-grok-4.6-high", "composer-2.5"]);
-});
 
 test("reports a restart when a return to auto mode keeps the first Devin binary path", async t => {
   const files = await configFiles(t);
@@ -889,236 +815,6 @@ test("a held upload keeps the old snapshot while a new request uses the new one"
     await held.text();
     assert.deepEqual([first.requests.length, next.requests.length], [1, 1]);
   } finally { old.close(); }
-});
-
-const cursorLimits = { allowPaidModels: false, maxConcurrentRuns: 1 };
-
-test("the first Cursor reload owns one record through rejection, removal, re-add, and shutdown", async t => {
-  const entered = barrier();
-  const pipe = new PassThrough();
-  t.after(() => { pipe.destroy(); });
-  const relay = await cursorRig(t, { enabled: false }, { window: 256, firstRun: () => { entered.release(); return pipe; } });
-  await expectError(await relay.send(), 400, relay.off);
-  await relay.apply(cursorLimits);
-  const old = relay.send();
-  try {
-    await entered.wait();
-    assert.deepEqual(relay.calls.starts, [Number(new URL(relay.url).port)]);
-    assert.equal(relay.calls.prepare, 1);
-    assert.equal(relay.calls.workspaces, 1);
-    await relay.apply({ ...cursorLimits, maxRunOutputTokens: -1 });
-    const countPath = "/v1/messages/count_tokens";
-    const count = await relay.send(cursorModel, countPath);
-    assert.equal(count.status, 200);
-    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    await relay.apply({ enabled: false });
-    const long = { messages: [{ role: "user", content: "x".repeat(1024) }] };
-    for (const path of ["/v1/messages", countPath]) {
-      await expectError(await relay.send(cursorModel, path), 400, relay.off);
-      await expectError(await relay.send(cursorModel, path, long), 400, relay.off);
-    }
-    assert.equal(relay.calls.closes, 0);
-    assert.equal(relay.calls.stops, 0);
-    assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded]);
-
-    await relay.apply({ ...cursorLimits, maxConcurrentRuns: 2 });
-    await expectError(await relay.send(), 429, concurrencyRefusal);
-    for (const path of ["/v1/messages", countPath]) {
-      await expectError(await relay.send(cursorModel, path, long), 413, "request body exceeds 256 bytes");
-    }
-    assert.deepEqual(relay.events(), [reloaded, rejected("schema"), reloaded, restart, reloaded]);
-    pipe.end(frames(init, assistant("Old run finished."), result).join(""));
-    await expectCursorText(await old, "Old run finished.");
-    await expectCursorText(await relay.send(), "Full fixture reply.");
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.prepare, 1);
-    assert.equal(relay.calls.workspaces, 1);
-    await relay.apply({ enabled: false });
-    await relay.shutdownProviders();
-    await relay.shutdownProviders();
-    assert.equal(relay.calls.closes, 1);
-  } finally {
-    pipe.destroy();
-    await old.catch(() => {});
-  }
-});
-
-test("an empty Cursor block restores the same record after removal", async t => {
-  const relay = await cursorRig(t, cursorLimits);
-  const first = await relay.send(cursorModel);
-  assert.equal(first.status, 200);
-  const { content } = outputSchema.parse(await first.json());
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 1);
-
-  await relay.apply({ enabled: false });
-  await expectError(await relay.send(cursorModel), 400, relay.off);
-  await relay.apply({});
-  const next = await relay.send(cursorModel, "/v1/messages", { messages: [
-    { role: "user", content: "fixture" }, { role: "assistant", content }, { role: "user", content: "next" },
-  ] });
-
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 1);
-  await expectCursorText(next, "Full fixture reply.");
-  const resumed = relay.calls.runs.at(-1);
-  assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
-});
-
-test("removal of the paid key refuses the next paid request after a reload", async t => {
-  const relay = await cursorRig(t, { allowPaidModels: true });
-  await expectCursorText(await relay.send(paidModel), "Full fixture reply.");
-  assert.equal(relay.calls.runs.length, 1);
-
-  await relay.apply({});
-
-  await expectError(await relay.send(paidModel), 400, paidRefusal);
-  assert.equal(relay.calls.runs.length, 1);
-  assert.deepEqual(relay.events(), [reloaded]);
-});
-
-for (const cursor of [{ allowPaidModels: false }, undefined]) {
-  test(`TP-124: paid refusal and token count do not start cold Cursor after reload to ${cursor ? "configured" : "auto"}`, async t => {
-    const relay = await cursorRig(t, { allowPaidModels: true });
-    await relay.apply(cursor);
-
-    await expectError(await relay.send(paidModel), 400, paidRefusal);
-    const count = await relay.send(paidModel, "/v1/messages/count_tokens");
-    assert.equal(count.status, 200);
-    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    assert.deepEqual(relay.calls.starts, []);
-    assert.equal(relay.calls.prepare, 0);
-    assert.equal(relay.calls.workspaces, 0);
-    assert.deepEqual(relay.calls.runs, []);
-  });
-}
-
-test("new paid requests stop at the new rule while an upload holds the old rule and output cap", async t => {
-  const captured = barrier();
-  const relay = await cursorRig(t, { allowPaidModels: true, maxRunOutputTokens: 100 }, {
-    run: () => cursorProcess(Readable.from(frames(init, assistant(chunkA), assistant(chunkB), assistant("c".repeat(200)), result))),
-  });
-  relay.onCapture(() => captured.release());
-  const old = holdUpload(relay.url, paidModel);
-  try {
-    await captured.wait();
-    await relay.apply({ allowPaidModels: false, maxRunOutputTokens: 50 });
-    await expectError(await relay.send(paidModel), 400, paidRefusal);
-    assert.equal(relay.calls.runs.length, 0);
-    old.release();
-    const first = await old.reply;
-    assert.equal(first.status, 200);
-    assert.deepEqual(outputSchema.parse(await first.json()), {
-      stop_reason: "max_tokens", content: [{ type: "text", text: chunkA + chunkB }], usage: { output_tokens: 100 },
-    });
-    assert.equal(relay.calls.runs.length, 1);
-    const next = await relay.send();
-    assert.equal(next.status, 200);
-    assert.deepEqual(outputSchema.parse(await next.json()), {
-      stop_reason: "max_tokens", content: [{ type: "text", text: chunkA }], usage: { output_tokens: 50 },
-    });
-    assert.deepEqual(relay.calls.runs.map(form => form.kind === "run" && form.model), ["claude-opus-5-5-high", "composer-2.5"]);
-    assert.deepEqual(relay.events(), [reloaded]);
-  } finally { old.close(); }
-});
-
-test("a first Cursor start still serves each view after removal and re-add", async t => {
-  const permit = barrier();
-  const entered = barrier();
-  const captured = barrier();
-  const relay = await cursorRig(t, { enabled: false }, { firstPrepare: async () => { entered.release(); await permit.wait(); } });
-  await relay.apply({ allowPaidModels: true });
-  assert.deepEqual(relay.calls.starts, []);
-  relay.onCapture(() => captured.release());
-  const old = relay.send(paidModel);
-  try {
-    await captured.wait();
-    await entered.wait();
-    await relay.apply({ enabled: false });
-    await expectError(await relay.send(paidModel), 400, relay.off);
-    await relay.apply({ allowPaidModels: false });
-    await expectError(await relay.send(paidModel), 400, paidRefusal);
-    const count = await relay.send(paidModel, "/v1/messages/count_tokens");
-    assert.equal(count.status, 200);
-    assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.workspaces, 0);
-    assert.equal(relay.calls.runs.length, 0);
-    permit.release();
-    await expectCursorText(await old, "Full fixture reply.");
-    assert.equal(relay.calls.runs.length, 1);
-    assert.equal(relay.calls.workspaces, 1);
-    assert.deepEqual(relay.events(), [reloaded, reloaded, reloaded]);
-  } finally { permit.release(); await old.catch(() => {}); }
-});
-
-test("Cursor re-add waits for the retry interval and retries only on a valid Messages request", async t => {
-  const relay = await cursorRig(t, { enabled: false }, { firstMissing: true });
-  await relay.apply(cursorLimits);
-  await expectError(await relay.send(), 503, cursorBinaryMissing);
-  await relay.apply({ enabled: false });
-  await expectError(await relay.send(), 400, relay.off);
-  await relay.apply(cursorLimits);
-  relay.advanceCursorClock(29_999);
-  await expectError(await relay.send(), 503, cursorBinaryMissing);
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 0);
-  assert.equal(relay.calls.runs.length, 0);
-
-  relay.advanceCursorClock(1);
-  const count = await relay.send(cursorModel, "/v1/messages/count_tokens");
-  assert.equal(count.status, 200);
-  assert.ok(z.object({ input_tokens: z.number().positive() }).safeParse(await count.json()).success);
-  await expectError(await relay.send(cursorModel, "/v1/messages", { max_tokens: 0 }), 400,
-    "The request is not a valid Cursor Messages request.");
-  await expectError(await relay.send(paidModel), 400, paidRefusal);
-  assert.equal(relay.calls.starts.length, 1);
-
-  await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.starts.length, 2);
-  assert.equal(relay.calls.workspaces, 1);
-  assert.equal(relay.calls.runs.length, 1);
-});
-
-test("Cursor retries after setup rejects with a state folder error", async t => {
-  const relay = await cursorRig(t, cursorLimits, { firstPrepare: async () => { throw new Error("Fixture setup failure"); } });
-  await expectError(await relay.send(), 503, cursorStateFolder);
-  relay.advanceCursorClock(30_000);
-  await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.starts.length, 2);
-  assert.equal(relay.calls.workspaces, 1);
-});
-
-test("a Cursor start timeout does not overlap the old workspace sweep or use its result", async t => {
-  const release = barrier();
-  const relay = await cursorRig(t, { requestTimeoutMs: 500 }, { firstWorkspace: () => release.wait() });
-  try {
-    await expectError(await relay.send(), 504, cursorStartTimeout);
-    assert.equal(relay.calls.workspaces, 1);
-    relay.advanceCursorClock(30_000);
-    await expectError(await relay.send(), 504, cursorStartTimeout);
-    assert.equal(relay.calls.starts.length, 1);
-    assert.equal(relay.calls.runs.length, 0);
-  } finally { release.release(); }
-  await setImmediate();
-  assert.equal(relay.calls.runners, 0, "A timed-out sweep must not create a runner");
-
-  await expectCursorText(await relay.send(), "Full fixture reply.");
-  assert.equal(relay.calls.starts.length, 2);
-  assert.equal(relay.calls.workspaces, 2);
-  assert.equal(relay.calls.runs.length, 1);
-});
-
-test("Cursor does not retry an eligible failed start after provider close", async t => {
-  const relay = await cursorRig(t, cursorLimits, { firstMissing: true });
-  await expectError(await relay.send(), 503, cursorBinaryMissing);
-  relay.advanceCursorClock(30_000);
-  await relay.shutdownProviders();
-
-  await expectError(await relay.send(), 503, "The relay is shutting down.");
-  assert.equal(relay.calls.starts.length, 1);
-  assert.equal(relay.calls.workspaces, 0);
-  assert.equal(relay.calls.runs.length, 0);
 });
 
 test("the relay child exits cleanly after a failed Grok start", async t => {
@@ -1230,46 +926,3 @@ test("requests cannot publish a reload while a provider close is open", async t 
   }
 });
 
-test("Cursor resumes an idle chat after re-add but refuses it after expiry", async t => {
-  const settings = { ...cursorLimits, conversationIdleMs: 1000 };
-  const relay = await cursorRig(t, settings);
-  const fields = (value: unknown) => Object.keys(z.record(z.string(), z.unknown()).parse(value)).sort();
-  const folders = await cliChildFolders();
-  t.after(() => rm(folders.home, { recursive: true, force: true }));
-  const offline = await offlineDoctorConfig();
-  const doctorFields = async (cursor: Record<string, unknown> | undefined) => {
-    await writeFile(folders.configFile, JSON.stringify({ ...offline, providers: { cursor } }));
-    const report = await runCliChild(folders, ["doctor", "--json"], { offlineDarwin: true });
-    assert.equal(report.code, 0);
-    const body: unknown = JSON.parse(report.stdout);
-    const row = z.object({ providers: z.array(z.looseObject({ id: z.string(), enabled: z.boolean() })) }).parse(body)
-      .providers.find(provider => provider.id === "cursor");
-    assert.equal(row?.enabled, cursor !== undefined);
-    return [fields(body), fields(row)];
-  };
-  const healthBefore = fields(await relay.ready());
-  const doctorBefore = await doctorFields(settings);
-  const first = await relay.send();
-  assert.equal(first.status, 200);
-  const assistantTurn = outputSchema.parse(await first.json());
-  const follow = (content: unknown, text: string) => ({ messages: [
-    { role: "user", content: "fixture" }, { role: "assistant", content }, { role: "user", content: text },
-  ] });
-  await relay.apply({ enabled: false });
-  assert.deepEqual(fields(await relay.ready()), healthBefore);
-  assert.deepEqual(await doctorFields(undefined), doctorBefore);
-  await expectError(await relay.send(cursorModel, "/v1/messages", follow(assistantTurn.content, "next")), 400, relay.off);
-  await relay.apply(settings);
-  const next = await relay.send(cursorModel, "/v1/messages", follow(assistantTurn.content, "next"));
-  assert.equal(next.status, 200);
-  const nextTurn = outputSchema.parse(await next.json());
-  const resumed = relay.calls.runs.at(-1);
-  assert.ok(resumed?.kind === "run" && resumed.resume === CHAT_ID);
-  relay.expired();
-  const history = [...follow(assistantTurn.content, "next").messages, { role: "assistant", content: nextTurn.content },
-    { role: "user", content: "expired" }];
-  await expectError(await relay.send(cursorModel, "/v1/messages", { messages: history }), 400,
-    "The conversation history does not match an active Cursor session. Start a new session, or use /compact.");
-  assert.equal(relay.calls.runs.length, 2);
-  assert.deepEqual(fields(await relay.ready()), healthBefore);
-});

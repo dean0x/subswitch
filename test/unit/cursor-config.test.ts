@@ -30,25 +30,23 @@ it("appends Z.ai, agy and Ollama after the existing provider order", () => {
   assert.deepEqual(PROVIDER_IDS, ["codex", "together", "kimi", "gemini", "cursor", "zai", "agy", "ollama", "devin", "grok"]);
 });
 
-it("uses the Cursor defaults and opts in with an empty SUBSWITCH_CONFIG block", () => {
+it("keeps the defaults of an empty block, which does not opt in", () => {
   const loaded = loadSelected({});
   assert.ok(loaded.ok);
-  assert.deepEqual(loaded.value.config.providers.cursor, { ...defaults, aliases: {}, optedIn: true });
-  assert.equal(loaded.value.configuredProviders.has("cursor"), true);
+  assert.deepEqual(loaded.value.config.providers.cursor, { ...defaults, aliases: {}, optedIn: false });
+  assert.equal(loaded.value.configuredProviders.has("cursor"), false);
 });
 
-it("opts in from the user config and exposes a CLI sign-in credential with no URL", () => {
+it("gives the removed credential for a user block", () => {
   const loaded = loadConfig({
     cwd: "/fixture/project", globalConfigPath: "/fixture/user.json", env: {},
     readFile: (path) => path === "/fixture/user.json" ? configText({ binaryPath }) : "{}",
   });
   assert.ok(loaded.ok);
-  assert.equal(loaded.value.configuredProviders.has("cursor"), true);
+  assert.equal(loaded.value.configuredProviders.has("cursor"), false);
   const credential = providerConfigFor(loaded.value.config, "cursor");
-  assert.deepEqual(credential, {
-    kind: "cli-signin", displayName: "Cursor CLI", active: true, loginCommand: "agent login", binaryPath,
-  });
-  assert.match(formatProviderBanner("cursor", 0, credential), /→ Cursor CLI$/);
+  assert.deepEqual(credential, { kind: "removed", displayName: "Cursor CLI", active: false });
+  assert.match(formatProviderBanner("cursor", 0, credential, "removed"), /0 models  \(removed\)$/);
 });
 
 it("loads Cursor aliases for a family, version and CLI ID (TP-46)", () => {
@@ -71,15 +69,6 @@ for (const [label, aliases, message] of [
     assert.match(loaded.error.message, message);
   });
 }
-
-it("leaves Cursor inactive when the config does not include its block", () => {
-  const loaded = loadConfig({ configPath: "/fixture/selected.json", env: {}, readFile: () => "{}" });
-  assert.ok(loaded.ok);
-  assert.deepEqual(providerConfigFor(loaded.value.config, "cursor"), {
-    kind: "cli-signin", displayName: "Cursor CLI", active: false, loginCommand: "agent login",
-  });
-  assert.equal(loaded.value.configuredProviders.has("cursor"), false);
-});
 
 for (const [label, cursor] of [
   ["an empty object", {}],

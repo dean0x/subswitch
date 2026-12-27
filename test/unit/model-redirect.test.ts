@@ -188,17 +188,17 @@ describe("per-rule redirect resolution", () => {
     { code: "target_unresolved", rule: { target: "codex:absent" }, message: "target does not resolve to a model" },
     { code: "target_provider_mismatch", rule: { target: "codex:shadow" }, message: "target resolves to a different provider", registry: shadowRegistry },
     { code: "provider_inactive", rule: { target: "kimi:kimi-for-coding" }, message: "target provider is inactive" },
-    { code: "fallback_unsupported", rule: primary("cursor:composer-2.5"), message: "target does not support fallback", fallbackIndex: 0 },
-    { code: "redirect_unsupported", rule: { target: "cursor:composer-2.5" }, message: "target provider does not accept redirects" },
-    { code: "fallback_unsupported", rule: primary("cursor:gpt-6.3-astra"), message: "target does not support fallback", fallbackIndex: 0 },
-    { code: "redirect_unsupported", rule: { target: "cursor:gpt-6.3-astra" }, message: "target provider does not accept redirects" },
+    { code: "fallback_unsupported", rule: primary("devin:swe"), message: "target does not support fallback", fallbackIndex: 0 },
+    { code: "redirect_unsupported", rule: { target: "devin:swe" }, message: "target provider does not accept redirects" },
+    { code: "fallback_unsupported", rule: primary("devin:opus"), message: "target does not support fallback", fallbackIndex: 0 },
+    { code: "redirect_unsupported", rule: { target: "devin:opus" }, message: "target provider does not accept redirects" },
     { code: "metered_opt_in_required", rule: primary("codex:sol", "together:fixture/model"), message: "target requires metered:true", fallbackIndex: 1 },
     { code: "duplicate_target", rule: primary("codex:sol", "codex:gpt-6.2-sol"), message: "duplicate fallback target", fallbackIndex: 1 },
   ];
 
   for (const { code, rule: input, message, fallbackIndex, registry } of cases) {
     it(`reports ${code} without a change to the load error text`, () => {
-      const config = parsedConfig(load({ [source]: input }, { providers: { cursor: {} } }));
+      const config = parsedConfig(load({ [source]: input }, { providers: { devin: {} } }));
       const rule = config.modelRedirects[source];
       assert.ok(rule);
       const resolve = createRedirectRuleResolver(id => providerConfigFor(config, id), registry);
@@ -260,7 +260,7 @@ describe("buildRedirectTable", () => {
     });
   }
 
-  for (const target of ["gpt-6.2-sol", source, "anthropic:claude-other", "cursor:model", "codex:no-such-model", "codex:", "together:/model"]) {
+  for (const target of ["gpt-6.2-sol", source, "anthropic:claude-other", "cursor:bad/id", "codex:no-such-model", "codex:", "together:/model"]) {
     it(`refuses ${target} and names the rule without the target`, () => {
       const name = "claude-test-redirect";
       const result = build(parsedConfig(load({ [name]: { target } }, explicitRoute)));
@@ -271,11 +271,13 @@ describe("buildRedirectTable", () => {
     });
   }
 
-  it("refuses a Cursor target even when the Cursor provider is active", () => {
-    const config = parsedConfig(load({ [source]: { target: "cursor:composer-2.5" } }));
-    const result = buildRedirectTable(config, id => ({ ...providerConfigFor(config, id), active: true }));
-    assert.ok(!result.ok);
-    assert.match(result.error.join("\n"), /^modelRedirects\.claude-opus-5-5: target provider does not accept redirects$/);
+  it("keeps a redirect to the removed cursor: route as a dead rule", () => {
+    for (const target of ["cursor:composer-2.5", "cursor:model"]) {
+      const result = build(parsedConfig(load({ [source]: { target } })));
+      assert.ok(result.ok);
+      assert.deepEqual(result.value.rules, [{ kind: "dead", source, target }]);
+      assert.equal(result.value.match(source), undefined);
+    }
   });
 
   it("classifies an ACP CLI credential as unmetered", () => {
@@ -473,7 +475,8 @@ describe("primary redirect rules", () => {
       "oauth-file": { target: "codex:sol" },
       "api-key": { target: "together:org/model" },
       "plan-key": { target: "zai:glm", refusal: "target does not support fallback" },
-      "cli-signin": { target: "cursor:composer-2.5", refusal: "target does not support fallback" },
+      "cli-signin": { target: "codex:sol", refusal: "target does not support fallback",
+        credential: { kind: "cli-signin", displayName: "Fixture CLI", active: true, loginCommand: "fixture login" } },
       "acp-cli": { target: "codex:sol", refusal: "target does not support fallback",
         credential: { kind: "acp-cli", displayName: "Fixture CLI", active: true } },
       removed: { target: "gemini:gemini-4-hydrogen-low", refusal: "target route was removed" },

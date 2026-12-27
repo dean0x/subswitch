@@ -17,7 +17,7 @@ import { formatRedirectRule } from "./cli-report.js";
 import {
   aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, isRemovedProvider, kimiCredentialFor,
   providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
-  type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
+  type CodexProviderConfig, type Config, type CredentialKindTable, type KimiProviderConfig, type ProviderConfigs,
   type TogetherProviderConfig, type ZaiProviderConfig,
 } from "./config.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
@@ -39,11 +39,7 @@ import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { cursorBilling, cursorBillingState } from "./cursor-models.js";
-import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
-import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
-import { GEMINI_ROUTE_REMOVED_TEXT } from "./provider-opt-in.js";
+import { isRemovedRoute, REMOVED_ROUTE_TEXTS } from "./provider-opt-in.js";
 import { inspectOllama, type OllamaDoctorDeps } from "./doctor-json.js";
 import { OLLAMA_ERRORS } from "./ollama-errors.js";
 import type { OllamaNotRoutable } from "./ollama-models.js";
@@ -102,21 +98,7 @@ export type DoctorAuthInspection =
   | {
       readonly kind: "api-key";
       readonly key: { readonly kind: "present"; readonly source: string } | { readonly kind: "missing" | "malformed" | "aborted" };
-    }
-  | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
-
-type CursorStartupFault = Extract<CursorErrorCode, "binary_missing" | "state_folder">;
-const CURSOR_DOCTOR_FAILURE_TEXT = {
-  binary_missing: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.",
-  state_folder: CURSOR_ERRORS.state_folder.text,
-} satisfies Readonly<Record<CursorStartupFault, string>>;
-
-interface CursorInspection {
-  readonly binaryPath: string;
-  readonly version: string;
-  readonly signIn: CursorSignIn;
-  readonly catalog: Result<readonly string[], CursorErrorCode>;
-}
+    };
 
 /** The Codex summary as a neutral row. inspectAuthFile and AuthInspection stay Codex's own. */
 const codexAuthRow = (info: AuthInspection): DoctorAuthRow => ({
@@ -205,21 +187,6 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
   }
 };
 
-const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
-
-const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
-  if (!slice.optedIn) return { kind: "not-opted-in" };
-  const ready = io.cursorRunner ?? err("binary_missing" as const);
-  if (!ready.ok) return { kind: "cli-signin", check: ready };
-  const { binaryPath, runner } = ready.value;
-  const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
-  const signIn = await readCursorSignIn(runner);
-  const catalog = await readCursorModels(runner);
-  const versionText = version.ok ? version.value.toString("utf8") : "";
-  return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
-    signIn, catalog }) };
-};
-
 type AgyLayout = ReturnType<AgyRunner["checkLayout"]>;
 type AgyVersion = Awaited<ReturnType<AgyRunner["checkVersion"]>>;
 type AgyCheckError = AgyStartError | AgyWorkspaceFault;
@@ -282,7 +249,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   together: inspectTogetherKey,
   kimi: inspectKimiAuth,
   gemini: async () => ({ kind: "removed" }),
-  cursor: inspectCursor,
+  cursor: async () => ({ kind: "removed" }),
   zai: inspectZaiKey,
   agy: inspectAgy,
   devin: async (slice, io) => {
@@ -448,7 +415,6 @@ export interface DoctorIO {
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
-  readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
   readonly agy?: AgyDoctorDeps;
   readonly devin?: DevinCommandDeps;
   readonly grok?: GrokCommandDeps;
@@ -603,7 +569,7 @@ export const runDoctor = async (
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
   const aliases = aliasesByProvider(config);
-  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
+  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { bareNames: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
   const acpRoutes = ["agy", "devin", "grok"] as const;
@@ -711,6 +677,9 @@ export const runDoctor = async (
         if (keys !== undefined) {
           lines.push(row("gemini config:", `ignored keys: ${keys.map(key => `providers.gemini.${key}`).join(", ")}`));
         }
+        if (id !== "gemini" && config.removedBlocks?.includes(id)) {
+          lines.push(row(`${id} config:`, `An old \`providers.${id}\` block does nothing. You can delete it.`));
+        }
         return { lines, failed: false, credentialUsable: false };
       }
       case "agy-off": return {
@@ -783,32 +752,6 @@ export const runDoctor = async (
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
-      case "cli-signin": {
-        const { check: result } = inspection;
-        if (!result.ok) return {
-          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_DOCTOR_FAILURE_TEXT[result.error]})`))],
-          failed: true, credentialUsable: false,
-        };
-        const { binaryPath, version, signIn, catalog } = result.value;
-        const paid = config.providers.cursor.allowPaidModels;
-        const billing = paid ? "paid-only" : "pool";
-        const count = catalog.ok
-          ? catalog.value.filter((id) => cursorBillingState(cursorBilling(id)) === billing).length
-          : undefined;
-        const modes = paid ? "enabled" : "disabled";
-        const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
-        const statusText = {
-          "signed in": passStr("signed in"),
-          "signed out": failStr("FAIL (signed out)"),
-          unknown: pc.yellow("WARN (unknown)"),
-        }[signIn];
-        return {
-          lines: [row("cursor.binary:", JSON.stringify(binaryPath)), row("cursor version:", version),
-            row("cursor sign-in:", statusText),
-            row("cursor paid models:", `${modes} (${availability}) — providers.cursor.allowPaidModels`)],
-          failed: signIn === "signed out", credentialUsable: signIn === "signed in",
-        };
-      }
     }
   };
 
@@ -980,7 +923,10 @@ export const runDoctor = async (
         break;
 
       case "provider_removed":
-        io.write(row(label, `${tag} ${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}. ${GEMINI_ROUTE_REMOVED_TEXT}`));
+        if (isRemovedRoute(finding.provider)) {
+          const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
+          io.write(row(label, `${tag} ${pin}. ${REMOVED_ROUTE_TEXTS[finding.provider]}`));
+        }
         break;
 
       case "provider_auto": {

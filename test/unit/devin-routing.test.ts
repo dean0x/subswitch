@@ -81,8 +81,8 @@ for (const setting of [false, true, "auto"] as const) {
   const on = setting !== false;
   it(`TP-69 TP-71 schema 1 adds Devin without a CLI or credential read: enabled ${setting}`, async t => {
     const f = await modelFixture(t, setting);
-    const { schemaVersion, fallbackProvider, configPath, cursor, devin, providers } = JSON.parse(await f.run(["--json"]));
-    assert.deepEqual([schemaVersion, fallbackProvider, configPath, cursor.qualifier], [1, "anthropic", f.path, "cursor:"]);
+    const { schemaVersion, fallbackProvider, configPath, devin, providers } = JSON.parse(await f.run(["--json"]));
+    assert.deepEqual([schemaVersion, fallbackProvider, configPath], [1, "anthropic", f.path]);
     assert.deepEqual(devin, on ? { qualifier: "devin:", state: "on", modelCount: 7, families } : undefined);
     assert.deepEqual((providers as { id: string }[]).find(row => row.id === "devin"),
       { id: "devin", displayName: "Devin CLI", routing: "registry", state: on ? "on" : "off", modelCount: on ? 7 : 0 });

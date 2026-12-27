@@ -104,6 +104,7 @@ it("returns a marked local 400 for malformed Together names without an upstream 
     assert.equal(response.status, 400, JSON.stringify(id));
     assert.equal(response.headers.get("x-subswitch-synthesized"), "1");
     assert.equal(JSON.parse(text).error.type, "invalid_request_error");
+    assert.equal(JSON.parse(text).error.message, "Invalid model id after the together: qualifier.", JSON.stringify(id));
   }
   assert.equal(together.requests.length, 0);
   assert.equal(fallback.requests.length, 0);

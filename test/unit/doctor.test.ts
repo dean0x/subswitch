@@ -445,31 +445,47 @@ it("rejects a Z.ai credential for Codex without a file, env or Keychain read", a
   assert.deepEqual([readAuthFile.mock.callCount(), envRead.mock.callCount(), exec.mock.callCount()], [0, 0, 0]);
 });
 
-it("reports Cursor as not turned on without an auth file, binary, URL or TLS row", async () => {
-  const lines: string[] = [];
-  const exit = await runDoctor(defaultConfig(), "inline-test.json", true, allPassIO(lines));
+it("reports an old block of the removed provider with no sign-in check, file row or host probe (TP-14)", async t => {
+  const blocks = [undefined, {}, { enabled: false },
+    { allowPaidModels: true, binaryPath: "/fixture/bin/agent", aliases: { quick: "composer" } }];
+  for (const block of blocks) {
+    const lines: string[] = [];
+    const loaded = loadConfig({ env: {}, configPath: "inline-test.json", globalConfigPath: false,
+      readFile: () => JSON.stringify({ providers: { cursor: block } }) });
+    assert.ok(loaded.ok);
+    const { config, configuredProviders } = loaded.value;
+    const hosts: string[] = [];
+    const io = allPassIO(lines);
+    const readAuthFile = t.mock.fn(io.readAuthFile);
+    const exit = await runDoctor(config, "inline-test.json", true, {
+      ...io, readAuthFile, tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
+    }, configuredProviders);
 
-  assert.equal(exit, 0);
-  assert.match(lines.join("\n"), /cursor auth:\s+not turned on/);
-  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.binary|\.baseUrl| TLS):/);
+    const output = lines.join("\n");
+    assert.equal(exit, 0, output);
+    assert.match(output, /cursor auth:\s+removed$/m);
+    assert.equal(/cursor config:\s+An old `providers\.cursor` block does nothing\. You can delete it\.$/m.test(output),
+      block !== undefined, output);
+    assert.doesNotMatch(output, /cursor(?:\.authFile|\.binary|\.baseUrl| TLS| sign-in| version| paid models):/);
+    assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
+    assert.equal(readAuthFile.mock.callCount(), 1);
+  }
 });
 
-it("fails an opted-in Cursor check without a prepared runner and does not probe a host", async () => {
+it("gives the removed row for an agent file with Composer and no row of that kind for grok (TP-72)", async () => {
   const lines: string[] = [];
-  const loaded = loadConfig({ env: {}, configPath: "inline-test.json",
-    readFile: () => '{"providers":{"cursor":{"binaryPath":"/fixture/bin/agent"}}}' });
-  assert.ok(loaded.ok);
-  const { config, configuredProviders } = loaded.value;
-  const hosts: string[] = [];
-  const exit = await runDoctor(config, "inline-test.json", true, {
-    ...allPassIO(lines), tlsConnect: async (host) => { hosts.push(host); return { kind: "reachable" }; },
-  }, configuredProviders);
+  const pins: Readonly<Record<string, string>> = {
+    "/project/.claude/agents/old.md": "---\nmodel: composer\n---\n",
+    "/project/.claude/agents/new.md": "---\nmodel: grok\n---\n",
+  };
+  const exit = await runDoctor(defaultConfig(), "inline-test.json", true, { ...allPassIO(lines),
+    listAgentFiles: async () => Object.keys(pins), readTextFile: async (path: string) => pins[path] ?? "" });
 
-  assert.equal(exit, 1);
-  assert.match(lines.join("\n"), /cursor\.binary:\s+FAIL .*providers\.cursor\.binaryPath/);
-  assert.doesNotMatch(lines.join("\n"), /cursor sign-in:/);
-  assert.doesNotMatch(lines.join("\n"), /cursor(?:\.authFile|\.baseUrl| TLS):/);
-  assert.deepEqual(hosts.sort(), ["api.anthropic.com", "api.together.ai", "chatgpt.com"]);
+  const output = lines.join("\n");
+  assert.equal(exit, 1, output);
+  assert.ok(output.includes('"/project/.claude/agents/old.md": model "composer". This name belongs to a route that was removed. '
+    + "Subswitch has only Grok models here. Select `grok:grok`."), output);
+  assert.ok(output.includes('"/project/.claude/agents/new.md": model "grok" uses your Grok sign-in in auto mode.'), output);
 });
 
 it("reports the Gemini route as removed with no provider URL or sign-in hint", async () => {
@@ -1289,7 +1305,6 @@ describe("runDoctor — agent model scan", () => {
       byFamily: new Map([["sol", { kind: "ambiguous", providers: ["codex", "codex"] as readonly ["codex", "codex"] }]]),
       byQualified: new Map(),
       byAlias: new Map(),
-      cursorAliases: new Map(),
       devinAliases: new Map(),
       closedQualifiers: new Set(),
     };

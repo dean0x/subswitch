@@ -1,14 +1,12 @@
 // Model registry and resolver for subswitch.
 import { isTogetherModelId, TOGETHER_MODELS } from "./together-models.js";
 import { KIMI_MODELS } from "./kimi-models.js";
-import { CURSOR_FAMILIES, CURSOR_FAMILY_WINNERS, CURSOR_MODEL_QUALIFIER, isCursorModelId, resolveCursorModelId } from "./cursor-models.js";
-import { CURSOR_ERRORS } from "./cursor-errors.js";
 import { AGY_MODEL_QUALIFIER } from "./agy-contract.js";
 import { AGY_ERRORS } from "./agy-errors.js";
 import { DEVIN_ERRORS } from "./devin-errors.js";
 import { DEVIN_MODEL_QUALIFIER, isDevinModelId } from "./devin-models.js";
 import { GROK_ERRORS } from "./grok-errors.js";
-import { GROK_MODEL_QUALIFIER, resolveGrokModelId } from "./grok-models.js";
+import { GROK_MODEL_QUALIFIER, GROK_MODELS, resolveGrokModelId, resolveSavedGrokModelId } from "./grok-models.js";
 import { GEMINI_MODELS, GEMINI_TIERS } from "./gemini-models.js";
 import { DEFAULT_REASONING_EFFORTS, EFFORTS } from "./effort.js";
 import { compareGen } from "./model-gen.js";
@@ -17,6 +15,17 @@ import { OLLAMA_ERRORS } from "./ollama-errors.js";
 import { OLLAMA_MODEL_QUALIFIER, ollamaModelNameKind, parseOllamaModelId } from "./ollama-models.js";
 
 export { DEFAULT_REASONING_EFFORTS, compareGen };
+
+/** The qualifier and the ID form of a saved name of a removed route. */
+export const CURSOR_MODEL_QUALIFIER = "cursor:";
+const CURSOR_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const isCursorModelId = (id: string): boolean => CURSOR_MODEL_ID_PATTERN.test(id);
+
+/** Bare family words. They register after each native claim, so a native model keeps its name. */
+const BARE_NAMES: ReadonlyMap<string, ResolvedModel> = new Map<string, ResolvedModel>([
+  ["composer", { provider: "cursor", id: "composer" }],
+  ["grok", { provider: "grok", id: GROK_MODELS[0].id }],
+]);
 
 // ---------------------------------------------------------------------------
 // Types
@@ -105,7 +114,6 @@ export interface RoutingTable {
   /** Configured aliases and otherwise-unclaimed declared targets (own-property guarded). */
   readonly byAlias: ReadonlyMap<string, ResolvedModel>;
   /** Unqualified alias keys local to the cursor: namespace. */
-  readonly cursorAliases: ReadonlyMap<string, string>;
   readonly devinAliases: ReadonlyMap<string, string>;
   /** Providers whose qualifier accepts only entries in the qualified lookup. */
   readonly closedQualifiers: ReadonlySet<ProviderId>;
@@ -131,7 +139,6 @@ export interface RoutingTableBuild {
   /** Families claimed by more than one provider. */
   readonly ambiguousFamilies: readonly FamilyProviders[];
   /** Cursor families with a native registry name claim. */
-  readonly shadowedCursorFamilies: readonly FamilyProviders[];
   /** Registry entries whose id or family is a reserved Anthropic name (self-check). */
   readonly reservedNameEntries: readonly string[];
   /**
@@ -508,13 +515,13 @@ interface AliasShadow {
   readonly alias: string;
   readonly target: string;
   readonly provider: ProviderId;
-  readonly reason: "exact_id" | "registry_target" | "cursor_family";
+  readonly reason: "exact_id" | "registry_target" | "bare_name";
 }
 
 export const aliasShadowDetail: Readonly<Record<AliasShadow["reason"], string>> = {
   exact_id: "shadowed by an exact model ID",
   registry_target: "target shadows an ID in another registry; alias stays on Gemini",
-  cursor_family: "alias takes precedence over the bare Cursor family",
+  bare_name: "alias takes precedence over the built-in bare name",
 };
 
 const registryIds = (registry: readonly ModelEntry[]): ReadonlyMap<string, ModelEntry> => {
@@ -535,9 +542,9 @@ const closedQualifierIn = (qualifiers: ReadonlySet<ProviderId>, name: string): P
   return undefined;
 };
 
-/** Return the closed provider whose qualifier starts this name or name head. */
+/** Return the closed provider whose qualifier starts this name or name head. A removed route is closed too. */
 export const closedQualifierOf = (table: RoutingTable, name: string): ProviderId | undefined =>
-  closedQualifierIn(table.closedQualifiers, name);
+  name.startsWith(CURSOR_MODEL_QUALIFIER) ? "cursor" : closedQualifierIn(table.closedQualifiers, name);
 
 /**
  * Effective per-provider alias declarations, in PROVIDER_IDS order then key order.
@@ -589,8 +596,6 @@ const collectAliasDeclarations = (
 // Routing table builder (Phase B)
 // ---------------------------------------------------------------------------
 
-const CURSOR_FAMILY_NAMES = new Set(CURSOR_FAMILIES.map(({ family }) => family));
-
 /**
  * Build an immutable routing table from the registry and per-provider alias maps.
  *
@@ -608,7 +613,7 @@ const CURSOR_FAMILY_NAMES = new Set(CURSOR_FAMILIES.map(({ family }) => family))
 export const buildRoutingTable = (
   entries: readonly ModelEntry[],
   aliasesByProvider: AliasesByProvider,
-  { cursorFamilies = false }: { readonly cursorFamilies?: boolean } = {},
+  { bareNames = false }: { readonly bareNames?: boolean } = {},
 ): RoutingTableBuild => {
   const registry = entries.filter(({ provider }) => provider !== "cursor" && provider !== "agy" && provider !== "devin");
   const closedQualifiers = closedQualifiersFor(entries);
@@ -715,11 +720,11 @@ export const buildRoutingTable = (
       rejectedAliases.push({ alias, target });
       continue;
     }
-    // A configured alias keeps priority over a Cursor family.
+    // A configured alias keeps priority over a bare name.
     if (keyPinned) shadowedAliases.push({ alias, target, provider, reason: "exact_id" });
     else if (foreignTarget) shadowedAliases.push({ alias, target, provider, reason: "registry_target" });
-    else if (CURSOR_FAMILY_WINNERS.has(alias) && !byFamily.has(alias))
-      shadowedAliases.push({ alias, target, provider, reason: "cursor_family" });
+    else if (BARE_NAMES.has(alias) && !byFamily.has(alias))
+      shadowedAliases.push({ alias, target, provider, reason: "bare_name" });
 
     byAlias.set(alias, targetEntry === undefined ? { id: target, provider } : toResolvedModel(targetEntry));
     if (targetEntry === undefined) {
@@ -745,42 +750,24 @@ export const buildRoutingTable = (
     if (!byQualified.has(qualified)) byQualified.set(qualified, model);
   }
 
-  const qualifiedAliases = (provider: "cursor" | "devin", validId: (name: string) => boolean) => {
-    const aliases = new Map<string, string>();
-    for (const [alias, target] of Object.entries(aliasesByProvider[provider])) {
-      if ([alias, target].some(name => isReservedAnthropicName(name) || !validId(name))) {
-        rejectedAliases.push({ alias, target });
-      } else {
-        aliases.set(alias, target);
-      }
-    }
-    return aliases;
-  };
-  const cursorAliases = qualifiedAliases("cursor", isCursorModelId);
-  const devinAliases = qualifiedAliases("devin", isDevinModelId);
-
-  // Register bare Cursor claims last. Native claims and legacy aliases keep priority.
-  const shadowedCursorFamilies: FamilyProviders[] = [];
-  if (cursorFamilies) {
-    for (const family of CURSOR_FAMILY_NAMES) {
-      if (isReservedAnthropicName(family)) continue;
-      const exact = byId.get(family);
-      const native = byFamily.get(family);
-      if (exact !== undefined) {
-        shadowedCursorFamilies.push({ family, providers: [exact] });
-      } else if (native !== undefined) {
-        const providers = native.kind === "unique" ? [native.model.provider] : native.providers;
-        shadowedCursorFamilies.push({ family, providers });
-      } else {
-        const winner = CURSOR_FAMILY_WINNERS.get(family);
-        if (winner !== undefined) byFamily.set(family, { kind: "unique", model: { id: winner.id, provider: "cursor" } });
-      }
+  const devinAliases = new Map<string, string>();
+  for (const [alias, target] of Object.entries(aliasesByProvider.devin)) {
+    if ([alias, target].some(name => isReservedAnthropicName(name) || !isDevinModelId(name))) {
+      rejectedAliases.push({ alias, target });
+    } else {
+      devinAliases.set(alias, target);
     }
   }
 
-  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, cursorAliases, devinAliases, closedQualifiers };
+  if (bareNames) {
+    for (const [name, model] of BARE_NAMES) {
+      if (!byId.has(name) && !byFamily.has(name)) byFamily.set(name, { kind: "unique", model });
+    }
+  }
 
-  return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies, shadowedCursorFamilies,
+  const table: RoutingTable = { byId, byFamily, byQualified, byAlias, devinAliases, closedQualifiers };
+
+  return { table, rejectedAliases, shadowedAliases, danglingAliases, ambiguousFamilies,
     reservedNameEntries, unknownReasoningEfforts };
 };
 
@@ -792,7 +779,6 @@ const INVALID_QUALIFIED_MODEL_ERRORS = {
   agy: AGY_ERRORS.bad_id,
   devin: DEVIN_ERRORS.bad_id,
   grok: GROK_ERRORS.bad_id,
-  cursor: CURSOR_ERRORS.bad_id,
   ollama: { ...OLLAMA_ERRORS.invalid_id, headers: {} },
   together: {
     status: 400, type: "invalid_request_error", headers: {},
@@ -805,11 +791,8 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
   if (provider === "ollama" && name !== undefined && ollamaModelNameKind(name) === "near_miss") {
     return { ...OLLAMA_ERRORS.invalid_qualifier, headers: {} };
   }
-  if (provider === undefined) {
-    if (name?.startsWith(CURSOR_MODEL_QUALIFIER)) return INVALID_QUALIFIED_MODEL_ERRORS.cursor;
-    return INVALID_QUALIFIED_MODEL_ERRORS.together;
-  }
-  if (provider === "agy" || provider === "cursor" || provider === "together" || provider === "ollama" || provider === "devin"
+  if (provider === undefined) return INVALID_QUALIFIED_MODEL_ERRORS.together;
+  if (provider === "agy" || provider === "together" || provider === "ollama" || provider === "devin"
     || provider === "grok") {
     return INVALID_QUALIFIED_MODEL_ERRORS[provider];
   }
@@ -822,8 +805,8 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
  * The server uses this resolver when no model redirect matches.
  * The router accepts the result and does not match model names.
  *
- * The Cursor qualifier owns its namespace. It uses only Cursor aliases, one hop.
- * A Cursor family maps to its newest included version before the ID check.
+ * The `cursor:` qualifier owns its namespace and has no aliases. A saved name of a Grok version selects that
+ * version of the Grok route. Each other name belongs to a removed route.
  * The agy qualifier accepts only compiled tier IDs, family names and fixed-effort IDs.
  * The Grok qualifier accepts the family name and names of the Grok form. It has no aliases.
  * The Ollama qualifier owns its namespace and does not consult the registry or aliases.
@@ -844,9 +827,9 @@ export const invalidQualifiedModelError = (name: string | undefined, provider?: 
 export const resolveModel = (table: RoutingTable, name: string): ModelResolution => {
   if (name.startsWith(CURSOR_MODEL_QUALIFIER)) {
     const typed = name.slice(CURSOR_MODEL_QUALIFIER.length);
-    if (!isCursorModelId(typed)) return { kind: "invalid_qualified" };
-    const id = resolveCursorModelId(table.cursorAliases.get(typed) ?? typed);
-    return { kind: "resolved", target: { id, provider: "cursor" } };
+    if (!isCursorModelId(typed)) return { kind: "invalid_qualified", provider: "cursor" };
+    const grok = resolveSavedGrokModelId(typed);
+    return { kind: "resolved", target: grok === undefined ? { provider: "cursor", id: typed } : { provider: "grok", id: grok } };
   }
 
   if (name.startsWith(AGY_MODEL_QUALIFIER)) {

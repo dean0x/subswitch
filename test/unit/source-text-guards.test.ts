@@ -1320,7 +1320,9 @@ describe("source-text guards: assert messages", () => {
 
 // The environment names that turn off Grok's use of the settings of another tool are fixed by Grok.
 const FIXED_GROK_ENV = /\bGROK_CURSOR_(?:SKILLS|RULES|AGENTS|MCPS|HOOKS)_ENABLED\b/g;
-const namesOlderProduct = (text: string): boolean => /cursor/i.test(text.replace(FIXED_GROK_ENV, ""));
+// The map from a saved name holds the prefix of the released IDs.
+const SAVED_ID_PREFIX = "(?:cursor-)?";
+const namesOlderProduct = (text: string): boolean => /cursor/i.test(text.replace(FIXED_GROK_ENV, "").replace(SAVED_ID_PREFIX, ""));
 
 describe("source-text guards: the Grok Build route", () => {
   it("TP-74: no source file or text of the route names the older product", () => {
@@ -1337,7 +1339,8 @@ describe("source-text guards: the Grok Build route", () => {
   });
 
   it("TP-74 positive control: the name is found, apart from a fixed environment name", () => {
-    for (const text of ["// as for Cursor", 'const id = "cursor";', "GROK_CURSOR_OTHER_ENABLED", "createCursorLeg"]) {
+    for (const text of ["// as for Cursor", 'const id = "cursor";', "GROK_CURSOR_OTHER_ENABLED", "createCursorLeg",
+      "/^(?:cursor-)?x/ and cursor-grok", "(?:cursor-)?(?:cursor-)?"]) {
       assert.equal(namesOlderProduct(text), true, text);
     }
     assert.equal(namesOlderProduct('GROK_CURSOR_SKILLS_ENABLED: "0", GROK_CURSOR_HOOKS_ENABLED: "0",'), false);

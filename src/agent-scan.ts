@@ -38,7 +38,7 @@ export type AgentFinding =
   | (AgentFindingBase & { readonly kind: "unresolvable"; readonly severity: "fail" })
   | (AgentFindingBase & { readonly kind: "invalid_ollama_qualifier"; readonly severity: "fail" })
   /** Names a removed route. The relay refuses the request locally. */
-  | (AgentFindingBase & { readonly kind: "provider_removed"; readonly severity: "fail" })
+  | (AgentFindingBase & { readonly kind: "provider_removed"; readonly severity: "fail"; readonly provider: ProviderId })
   /** Family name claimed by multiple providers — must qualify with provider:name. */
   | (AgentFindingBase & {
       readonly kind: "ambiguous";
@@ -230,11 +230,10 @@ export const checkAgentModels = (
     if (namedSources.has(model)) continue;
 
     const resolution = resolveModel(table, model);
-    const removed = resolution.kind === "resolved"
-      ? isRemovedProvider(resolution.target.provider)
-      : resolution.kind === "invalid_qualified" && resolution.provider !== undefined && isRemovedProvider(resolution.provider);
-    if (removed) {
-      findings.push({ file: path, model, kind: "provider_removed", severity: "fail" });
+    const named = resolution.kind === "resolved" ? resolution.target.provider
+      : resolution.kind === "invalid_qualified" ? resolution.provider : undefined;
+    if (named !== undefined && isRemovedProvider(named)) {
+      findings.push({ file: path, model, kind: "provider_removed", severity: "fail", provider: named });
       continue;
     }
 

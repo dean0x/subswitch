@@ -9,11 +9,10 @@ import { isEnoent, readBoundedRegularFile, type BoundedFileReadError } from "./b
 import type { ProxyError } from "./errors.js";
 import type { LogLevel } from "./logger.js";
 import {
-  buildRoutingTable, isReservedAnthropicName, MODEL_REGISTRY, PROVIDER_IDS, resolveModel,
+  buildRoutingTable, CURSOR_MODEL_QUALIFIER, isCursorModelId, isReservedAnthropicName, MODEL_REGISTRY, PROVIDER_IDS, resolveModel,
   type ProviderId, type AliasesByProvider,
 } from "./models.js";
 import { claudeModel, displayModelName, validClaudeAlias } from "./claude-models.js";
-import { isCursorModelId } from "./cursor-models.js";
 import { parseOllamaAddress } from "./ollama-address.js";
 import { OLLAMA_ERRORS } from "./ollama-errors.js";
 import { ollamaModelNameKind } from "./ollama-models.js";
@@ -825,6 +824,8 @@ export interface Config {
   readonly rejectedProjectAliases?: readonly string[];
   /** Own keys of the raw Gemini block. Defaults do not count. Not a file key. */
   readonly ignoredGeminiKeys?: readonly string[];
+  /** Removed providers that have a block in a config file. Not a file key. */
+  readonly removedBlocks?: readonly ProviderId[];
   readonly hints?: Readonly<NonNullable<FileConfig["hints"]>>;
   readonly port: number;
   readonly logLevel: LogLevel;
@@ -933,7 +934,7 @@ export const PROVIDER_ADMISSION = {
   together: "opt-in",
   kimi: "auto",
   gemini: "removed",
-  cursor: "auto",
+  cursor: "removed",
   zai: "opt-in",
   agy: "auto",
   ollama: "opt-in",
@@ -1038,13 +1039,7 @@ const PROVIDER_CONFIG_ACCESSORS: Readonly<Record<ProviderId, (config: Config) =>
     ...kimiCredentialFor(config.providers.kimi),
   }),
   gemini: () => ({ displayName: "Gemini", active: false, kind: "removed" }),
-  cursor: ({ providers: { cursor } }) => ({
-    displayName: "Cursor CLI",
-    active: cursor.optedIn,
-    kind: "cli-signin",
-    loginCommand: "agent login",
-    ...(cursor.binaryPath === undefined ? {} : { binaryPath: cursor.binaryPath }),
-  }),
+  cursor: () => ({ displayName: "Cursor CLI", active: false, kind: "removed" }),
   zai: (config) => ({
     displayName: ZAI_DISPLAY_NAME,
     active: directRequestable(config, "zai"),
@@ -1494,15 +1489,17 @@ const detectConfiguredProviders = (raw: unknown, file: FileConfig) => {
   const providers = isPlainObject(raw) ? ownObject(raw, "providers") : undefined;
   const configuredProviders = new Set<ProviderId>();
   let ignoredGeminiKeys: readonly string[] = [];
+  const removedBlocks: ProviderId[] = [];
   for (const id of PROVIDER_IDS) {
     const block = ownObject(providers, id);
     if (block === undefined) continue;
     if (id === "gemini") ignoredGeminiKeys = Object.keys(block);
+    if (isRemovedProvider(id)) removedBlocks.push(id);
     const settings = file.providers[id];
     const enabled = "enabled" in settings ? settings.enabled : undefined;
     if (providerState(id, { optedIn: true, enabled }).kind === "configured") configuredProviders.add(id);
   }
-  return { configuredProviders, ignoredGeminiKeys };
+  return { configuredProviders, ignoredGeminiKeys, removedBlocks };
 };
 
 /**
@@ -1658,7 +1655,7 @@ function filterProjectAliases(user: Record<string, unknown>, project: Record<str
   const userProviders = ownObject(user, "providers");
   const trusted = collectProviderAliases(provider => validUserAliases(ownValue(ownObject(userProviders, provider), "aliases")));
   const tableWith = (aliases: Readonly<Record<string, string>>) =>
-    buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...aliases } }, { cursorFamilies: true }).table;
+    buildRoutingTable(MODEL_REGISTRY, { ...trusted, codex: { ...trusted.codex, ...aliases } }, { bareNames: true }).table;
   const before = tableWith({});
   const after = tableWith(candidate.data);
   const forms = (name: string) => [name, ...PROVIDER_IDS.map(id => `${id}:${name}`)];
@@ -1744,7 +1741,7 @@ export const routingNameCollisions = (config: Config): readonly string[] => {
   const errors = explicitAliasConflicts(config);
   const sources = Object.keys(config.modelRedirects);
   if (sources.length === 0) return errors;
-  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { bareNames: true });
   for (const source of sources) {
     const path = `modelRedirects.${source}`;
     const resolution = resolveModel(table, source);
@@ -1781,10 +1778,10 @@ export const authFallbackSourceAllowed = (config: Config, id: ProviderId): boole
 
 export const authFallbackSourceErrors = (config: Config): readonly string[] => {
   if (config.authFallbackOrder.length === 0) return [];
-  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true });
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { bareNames: true });
   return config.authFallbackOrder.flatMap((name, index) => {
-    // A saved key with this prefix is no config error. The relay drops its row, because this route is no fallback source.
-    if (name.startsWith(GROK_MODEL_QUALIFIER)) return [];
+    // A saved key of these forms is no config error. The relay drops its row, because its route is no fallback source.
+    if (name === "grok" || name.startsWith(GROK_MODEL_QUALIFIER) || name.startsWith(CURSOR_MODEL_QUALIFIER)) return [];
     const resolution = resolveModel(table, name);
     const provider = resolution.kind === "resolved" ? resolution.target.provider
       : resolution.kind === "invalid_qualified" ? resolution.provider : undefined;
@@ -1954,13 +1951,14 @@ export const loadConfigCandidate = (options: LoadConfigOptions = {}): Result<Loa
   const order = readAuthFallbackOrder(hasAuthFallbacks ? authFallbackText : undefined, parsed.data.authFallbacks);
   if (!order.ok) return err({ kind: "translate", reason: "schema", message: order.error });
 
-  const { configuredProviders, ignoredGeminiKeys } = detectConfiguredProviders(raw, parsed.data);
+  const { configuredProviders, ignoredGeminiKeys, removedBlocks } = detectConfiguredProviders(raw, parsed.data);
   const config = resolveConfig(parsed.data, configuredProviders, order.value, claudeAliases, routes);
   return ok({
     config: {
       ...config,
       ...(rejectedProjectAliases.length === 0 ? {} : { rejectedProjectAliases }),
       ...(ignoredGeminiKeys.length === 0 ? {} : { ignoredGeminiKeys }),
+      ...(removedBlocks.length === 0 ? {} : { removedBlocks }),
     },
     ...(ignoredIngress.length === 0 ? {} : { ignoredCodexIngress: ignoredIngress }),
     ...(codexOnlyRoutes.length === 0 ? {} : { codexOnlyRoutes }),

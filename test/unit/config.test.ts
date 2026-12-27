@@ -139,7 +139,7 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
 });
 
 it("requires an explicit block for Together, Z.ai and Ollama", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto", grok: "auto" });
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "removed", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto", grok: "auto" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -180,7 +180,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, false, false, true, false, true, true]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -205,17 +205,29 @@ const missingFile = (): never => {
   throw error;
 };
 
-for (const id of ["kimi", "cursor"] as const) {
-  it(`TP-126: ${id} uses an explicit off key, an empty block is on, and no block is auto`, () => {
-    for (const [block, state] of [[{ enabled: false }, "off"], [{}, "configured"], [undefined, "auto"]] as const) {
-      const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
-        readFile: () => JSON.stringify({ providers: { [id]: block } }) });
-      assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
-      assert.deepEqual(providerState(id, loaded.value.config.providers[id]), { kind: state, requestable: state !== "off" });
-      assert.equal(providerConfigFor(loaded.value.config, id).active, state === "configured");
-    }
-  });
+it("TP-126: kimi uses an explicit off key, an empty block is on, and no block is auto", () => {
+  for (const [block, state] of [[{ enabled: false }, "off"], [{}, "configured"], [undefined, "auto"]] as const) {
+    const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
+      readFile: () => JSON.stringify({ providers: { kimi: block } }) });
+    assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
+    assert.deepEqual(providerState("kimi", loaded.value.config.providers.kimi), { kind: state, requestable: state !== "off" });
+    assert.equal(providerConfigFor(loaded.value.config, "kimi").active, state === "configured");
+  }
+});
 
+it("an old block of the removed provider gives the removed state in each form", () => {
+  for (const block of [{ enabled: false }, { enabled: true }, {}, undefined]) {
+    const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
+      readFile: () => JSON.stringify({ providers: { cursor: block } }) });
+    assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
+    const { config } = loaded.value;
+    assert.deepEqual(providerState("cursor", config.providers.cursor), { kind: "removed", requestable: false });
+    assert.equal(providerConfigFor(config, "cursor").active, false);
+    assert.equal(config.removedBlocks?.includes("cursor") ?? false, block !== undefined);
+  }
+});
+
+for (const id of ["kimi", "cursor"] as const) {
   it(`TP-127: refuses the ${id} off key from a project file`, () => {
     const loaded = loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
       readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({ providers: { [id]: { enabled: false } } }) });
@@ -514,7 +526,7 @@ describe("modelRedirects config sources", () => {
   for (const [source, target] of Object.entries({
     kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
     hydrogen: "gemini:gemini-4-hydrogen", neon: "gemini:gemini-4-neon", carbon: "gemini:gemini-4-carbon",
-    grok: "cursor:grok-4.7", composer: "cursor:composer-2.5",
+    grok: "grok:grok-4.7", composer: "cursor:composer",
   })) {
     it(`refuses a named redirect source that claims the ${source} family`, () => {
       const result = loadFiles({ [userPath]: { modelRedirects: {
@@ -2474,7 +2486,7 @@ describe("project alias overrides", () => {
       : JSON.stringify({ providers: { codex: { aliases } } }),
   });
   const resolve = (config: Parameters<typeof aliasesByProvider>[0], name: string) =>
-    resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true }).table, name);
+    resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { bareNames: true }).table, name);
 
   for (const { label, user } of [
     { label: "an empty user file", user: {} },
@@ -2823,11 +2835,18 @@ describe("the Grok route config", () => {
     });
   }
 
-  it("loads a sign-in fallback row with a grok: name", () => {
-    for (const source of ["grok:grok", "grok:grok-4.5", "grok:bad/id"]) {
-      for (const grok of [undefined, { enabled: true }]) {
-        const loaded = loadUser({ providers: { grok }, authFallbacks: { [source]: { claudeModel: "claude-opus-5-5" } } });
-        assert.ok(loaded.ok, source);
+  it("loads a sign-in fallback row with a saved Grok name or a removed name", () => {
+    const names = ["grok", "composer", "cursor:grok", "cursor:grok-4.7-high", "cursor:cursor-grok-4.6-low-fast",
+      "cursor:composer", "cursor:composer-2.5", "cursor:claude-opus-5-5-high", "cursor:quick", "cursor:bad/id",
+      "grok:grok", "grok:grok-4.5", "grok:bad/id"];
+    const row = { claudeModel: "claude-opus-5-5" };
+    const rows = [...names.map(name => ({ [name]: row })), Object.fromEntries(names.map(name => [name, row]))];
+    const blocks = [{}, { grok: { enabled: true } }, { grok: { enabled: false } }, { cursor: { enabled: false } },
+      { cursor: { aliases: { quick: "composer" } } }];
+    for (const providers of blocks) {
+      for (const authFallbacks of rows) {
+        const loaded = loadUser({ providers, authFallbacks });
+        assert.ok(loaded.ok, `${Object.keys(authFallbacks).join()} ${JSON.stringify(providers)}`);
       }
     }
   });

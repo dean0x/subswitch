@@ -87,15 +87,14 @@ describe("Ollama qualifier", () => {
   });
 });
 
-describe("Cursor aliases", () => {
-  it("resolves only qualified aliases in one hop and omits them from legacy reports (TP-46)", () => {
-    const aliases = { ...emptyAliases(), cursor: {
-      quick: "grok", pinned: "grok-4.6", exact: "grok-4.7-medium", chained: "quick", sol: "composer",
-    } };
+describe("Aliases of a removed route", () => {
+  it("have no effect and are not in the reports (TP-46)", () => {
+    const aliases = { ...emptyAliases(), cursor: { quick: "grok", sol: "composer", grok: "composer" } };
     const { table } = buildRoutingTable(MODEL_REGISTRY, aliases);
-    for (const [name, id] of [["quick", "grok-4.7"], ["pinned", "grok-4.6"], ["exact", "grok-4.7-medium"], ["chained", "quick"], ["sol", "composer-2.5"]]) {
-      assert.deepEqual(resolveModel(table, `cursor:${name}`), { kind: "resolved", target: { id, provider: "cursor" } });
+    for (const id of ["quick", "sol"]) {
+      assert.deepEqual(resolveModel(table, `cursor:${id}`), { kind: "resolved", target: { id, provider: "cursor" } });
     }
+    assert.deepEqual(resolveModel(table, "cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "grok" } });
     assert.deepEqual(resolveModel(table, "quick"), { kind: "unresolved" });
     assert.deepEqual(resolveModel(table, "codex:quick"), { kind: "unresolved" });
     assert.deepEqual(buildAliasRows(MODEL_REGISTRY, aliases), buildAliasRows(MODEL_REGISTRY, emptyAliases()));
@@ -103,9 +102,9 @@ describe("Cursor aliases", () => {
   });
 });
 
-describe("Cursor family boundaries", () => {
-  it("leaves bare Claude names on Anthropic with Cursor family claims active (TP-25)", () => {
-    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+describe("Bare name boundaries", () => {
+  it("leaves bare Claude names on Anthropic with the bare names active (TP-25)", () => {
+    const { table } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { bareNames: true });
     for (const name of ["opus", "sonnet", "haiku", "fable", "best", "inherit", "claude-opus-5-5"]) {
       assert.equal(decideRoute("POST", "/v1/messages", resolveModel(table, name)).kind, "anthropic", name);
       assert.partialDeepStrictEqual(decideRoute("POST", "/v1/messages", resolveModel(table, `cursor:${name}`)),
@@ -532,7 +531,7 @@ describe("Kimi registry entries", () => {
 
 describe("Astra registry", () => {
   it("keeps the newest Astra family unique and older Astra pins exact (TP-37, TP-38)", () => {
-    const { table, ambiguousFamilies, reservedNameEntries } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { cursorFamilies: true });
+    const { table, ambiguousFamilies, reservedNameEntries } = buildRoutingTable(MODEL_REGISTRY, emptyAliases(), { bareNames: true });
     assert.deepEqual(ambiguousFamilies, []);
     assert.deepEqual(reservedNameEntries, []);
     for (const [name, id] of [["astra", "gpt-6.3-astra"], ["gpt-6.3-astra", "gpt-6.3-astra"],

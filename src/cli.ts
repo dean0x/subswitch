@@ -7,12 +7,9 @@ import { parseArgs } from "node:util";
 import { createColors } from "picocolors";
 import { type Config, type LoadConfigResult, aliasesByProvider, directRequestable, enumerateDestinations, isRemovedProvider, loadConfig, providerState, resolveConfigCandidates, DEFAULT_PORT } from "./config.js";
 import { prepareConfigReload, type ConfigReloadSource, type PreparedConfigReload } from "./config-reload.js";
-import { displayConfigPath, retiredConfigNotices, cursorPolicy, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
-import { liveAgyDoctorDeps, liveDevinCommandDeps, liveGrokCommandDeps, liveApiKeyReaderDeps, liveCursorCommandDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
+import { displayConfigPath, retiredConfigNotices, formatServeProviderBanner, formatRedirectBanner, modelProviderRows, modelRedirectRows } from "./cli-report.js";
+import { liveAgyDoctorDeps, liveDevinCommandDeps, liveGrokCommandDeps, liveApiKeyReaderDeps, liveDoctorJsonDeps, liveKimiStoreDeps, liveLoginKeychainDeps, liveOllamaDoctorDeps, buildDeps, createProxyServer, listenServer, vetConfig } from "./server.js";
 import { loginUsage, parseLogin, runLogin } from "./login.js";
-import { CURSOR_ERRORS } from "./cursor-errors.js";
-import { CURSOR_MODEL_QUALIFIER, cursorBilling, cursorBillingState } from "./cursor-models.js";
-import { readCursorModels } from "./cursor-runner.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER, devinRouteReport } from "./devin-models.js";
 import { GROK_MODEL_QUALIFIER, GROK_MODELS, grokRouteReport } from "./grok-models.js";
 import { noopLogger } from "./logger.js";
@@ -28,7 +25,7 @@ import {
   PortSchema,
   type InitFlags,
 } from "./init.js";
-import { MODEL_REGISTRY, formatModelsReport, buildModelRows, PROVIDER_IDS } from "./models.js";
+import { CURSOR_MODEL_QUALIFIER, MODEL_REGISTRY, formatModelsReport, buildModelRows, PROVIDER_IDS } from "./models.js";
 import { buildPickerCatalog, routableOllamaModels } from "./models-catalog.js";
 import { formatOllamaAddress } from "./ollama-address.js";
 import { OLLAMA_ERRORS } from "./ollama-errors.js";
@@ -655,9 +652,6 @@ const doctorJson = async (loaded: ReturnType<typeof loadConfig>): Promise<void> 
   process.stdout.write(report.value, (error) => process.exit(error ? 1 : 0));
 };
 
-const prepareCursorCommand = ({ providers: { cursor }, port }: Config) =>
-  cursor.optedIn ? liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port }) : undefined;
-
 const doctor = async (result: LoadConfigResult): Promise<void> => {
   const color = resolveColorEnabled(
     process.env as Record<string, string | undefined>,
@@ -678,7 +672,6 @@ const doctor = async (result: LoadConfigResult): Promise<void> => {
       ...(directRequestable(result.config, "zai") ? { zaiKeyReader: keyReaders.zai } : {}),
       kimiStore: { openStore, now },
       ollama: liveOllamaDoctorDeps(),
-      cursorRunner: await prepareCursorCommand(result.config),
       agy: liveAgyDoctorDeps(result.config),
       devin: liveDevinCommandDeps(homedir(), process.env),
       grok: liveGrokCommandDeps(homedir(), process.env),
@@ -750,47 +743,12 @@ const modelsJson = (result: LoadConfigResult): void => {
     providers: modelProviderRows(enumerateDestinations(config)).filter(({ id }) => id !== "zai" && id !== "ollama"),
     models: rows,
     modelRedirects: modelRedirectRows(config),
-    cursor: cursorPolicy(config),
     ...(devinOn ? { devin: { qualifier: DEVIN_MODEL_QUALIFIER, ...devinRouteReport(devinOn),
       families: DEVIN_FAMILIES.map(({ id }) => id) } } : {}),
     ...(grokOn ? { grok: { qualifier: GROK_MODEL_QUALIFIER, ...grokRouteReport(grokOn),
       families: GROK_MODELS.map(({ id }) => id) } } : {}),
   };
   out(JSON.stringify(payload));
-};
-
-const cursorModelsLine = async ({ providers: { cursor }, port }: Config): Promise<string> => {
-  const prefix = `  ${CURSOR_MODEL_QUALIFIER}<model-id>`;
-  const state = providerState("cursor", cursor);
-  switch (state.kind) {
-    case "auto": return `${prefix}  →  auto (no block)`;
-    case "off": return `${prefix}  →  turned off (enabled: false)`;
-    case "removed": return `${prefix}  →  removed`;
-    case "configured": break;
-    default: {
-      const exhaustive: never = state;
-      return exhaustive;
-    }
-  }
-  const ready = await liveCursorCommandDeps({ binaryPath: cursor.binaryPath, port });
-  const { allowPaidModels } = cursor;
-  const mode = allowPaidModels ? "paid models allowed" : "base pool only";
-  const summary = `${prefix}  →  ${mode}`;
-  if (!ready.ok) return `${summary}; ${CURSOR_ERRORS[ready.error].text}`;
-  const catalog = await readCursorModels(ready.value.runner);
-  if (!catalog.ok) return `${summary}; model list unknown`;
-
-  const base: string[] = [];
-  const paid: string[] = [];
-  for (const id of catalog.value) {
-    const billing = cursorBillingState(cursorBilling(id));
-    if (billing === "pool") base.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
-    else if (billing === "paid-only" && allowPaidModels) paid.push(`${CURSOR_MODEL_QUALIFIER}${id}`);
-  }
-  const groups: string[] = [];
-  if (base.length > 0) groups.push(`base pool: ${base.join(", ")}`);
-  if (paid.length > 0) groups.push(`paid: ${paid.join(", ")} (can incur charges)`);
-  return `${summary}; ${groups.length > 0 ? groups.join("; ") : "no eligible models listed"}`;
 };
 
 const models = async (config: Config): Promise<void> => {
@@ -820,7 +778,7 @@ const models = async (config: Config): Promise<void> => {
     out(`  ${colorized}`);
   }
   out(formatServeProviderBanner(config, "agy"));
-  out(await cursorModelsLine(config));
+  out(`  ${CURSOR_MODEL_QUALIFIER}<model-id>  →  removed`);
   if (directRequestable(config, "devin")) {
     out("  Devin families. Subswitch does not know what the account offers.");
     for (const { id } of DEVIN_FAMILIES) out(`  ${DEVIN_MODEL_QUALIFIER}${id}`);

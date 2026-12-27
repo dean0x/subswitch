@@ -59,6 +59,16 @@ export interface RelayOptions {
   readonly onSpawn?: (file: string, args: readonly string[]) => void;
 }
 
+/** Server deps for the program files below `dir`. A relay with them can start no program but those and `/bin/sh`. */
+export const testGrokIo = (dir: string, bin: string) => ({
+  home: dir, env: { PATH: bin, HOME: dir, XDG_CACHE_HOME: dir },
+  spawn: ((file, args, { cwd, env }) => {
+    assert.ok(file === "/bin/sh" || file.startsWith(`${dir}/`), `A test must not start ${file}`);
+    return spawn(file, args, { cwd, env: { ...env, NODE_V8_COVERAGE: undefined }, detached: true, stdio: "pipe",
+      timeout: CHILD_LIMIT_MS, killSignal: "SIGKILL" });
+  }) satisfies CliSpawn,
+});
+
 export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "grok-relay-")));
   const bin = join(dir, "programs"), user = join(dir, "user.json"), project = join(dir, "subswitch.config.json");

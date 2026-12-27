@@ -1,11 +1,9 @@
 import type { Effort } from "./effort.js";
 import { compareGen } from "./model-gen.js";
+import { CURSOR_MODEL_QUALIFIER, isCursorModelId } from "./models.js";
 
-export const CURSOR_MODEL_QUALIFIER = "cursor:";
+export { CURSOR_MODEL_QUALIFIER, isCursorModelId };
 
-const CURSOR_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-export const isCursorModelId = (id: string): boolean => CURSOR_MODEL_ID_PATTERN.test(id);
 
 export type CursorBilling = "included" | "included-quota" | "paid-only";
 export interface CursorBillingRecord {

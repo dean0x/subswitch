@@ -10,7 +10,7 @@ const build = (text: string, active: (provider: ProviderId) => boolean = () => t
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => text });
   assert.ok(loaded.ok);
   const { config } = loaded.value;
-  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config));
+  const { table } = buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { bareNames: true });
   const logs: string[] = [];
   const entries = buildAuthFallbackTable(config, name => resolveModel(table, name), active, {
     log: (level, event, fields) => logs.push(renderLogLine(level, event, fields)),
@@ -40,15 +40,15 @@ test("keeps distinct source names for one model in file order", () => {
 test("keeps grammar routes, gives short names their catalog id and file positions to ids outside the catalog", () => {
   const { entries, logs } = build(`{"authFallbacks":{
     "together:fixture/model":{"claudeModel":"opus"},
-    "cursor:composer":{"claudeModel":"sonnet"},
-    "cursor:grok":{"claudeModel":"haiku"},
-    "cursor:composer-2.5":{"claudeModel":"opus"}
+    "kimi:kimi":{"claudeModel":"sonnet"},
+    "together:fixture/other":{"claudeModel":"haiku"},
+    "kimi:k3.1-pro":{"claudeModel":"opus"}
   }}`);
   assert.deepEqual(entries, [
     ["together:fixture/model", { target: { kind: "family", name: "opus" }, identity: { entry: 1 } }],
-    ["cursor:composer", { target: { kind: "family", name: "sonnet" }, identity: { model: "composer-2.5" } }],
-    ["cursor:grok", { target: { kind: "family", name: "haiku" }, identity: { entry: 3 } }],
-    ["cursor:composer-2.5", { target: { kind: "family", name: "opus" }, identity: { model: "composer-2.5" } }],
+    ["kimi:kimi", { target: { kind: "family", name: "sonnet" }, identity: { model: "k3.1-pro" } }],
+    ["together:fixture/other", { target: { kind: "family", name: "haiku" }, identity: { entry: 3 } }],
+    ["kimi:k3.1-pro", { target: { kind: "family", name: "opus" }, identity: { model: "k3.1-pro" } }],
   ]);
   assert.deepEqual(logs, []);
 });
@@ -62,7 +62,7 @@ test("logs only catalog ids or file positions for ignored entries, in check orde
     "gpt-6.1-terra":{"claudeModel":"sonnet"},
     "together:private-fixture/model":{"claudeModel":"claude:opus"},
     "claude-opus-5-5":{"claudeModel":"opus"},
-    "cursor:cursor-grok-4.7-high":{"claudeModel":"claude-unlisted-fixture"}
+    "together:private-fixture/other":{"claudeModel":"claude-unlisted-fixture"}
   }}`, provider => provider !== "kimi");
   assert.deepEqual(entries, [
     ["gpt-6.1-terra", { target: { kind: "family", name: "sonnet" }, identity: { model: "gpt-6.1-terra" } }],
@@ -76,6 +76,20 @@ test("logs only catalog ids or file positions for ignored entries, in check orde
     "level=warn event=auth_fallback_ignored entry=7 reason=unknown_model",
     "level=warn event=auth_fallback_ignored entry=8 reason=not_claude",
   ]);
+});
+
+test("drops a row of the Grok route or of a removed route with the reason, also when each provider is active", () => {
+  const row = { claudeModel: "sonnet" };
+  const names = ["grok", "cursor:grok", "cursor:cursor-grok-4.6-high-fast", "grok:grok", "grok:grok-4.5", "composer",
+    "cursor:quick", "grok:bad/id", "cursor:bad/id"];
+  const { entries, logs } = build(JSON.stringify({ authFallbacks: Object.fromEntries(names.map(name => [name, row])) }));
+  assert.deepEqual(entries, []);
+  assert.deepEqual(logs, [
+    "model=grok-4.7 reason=source_not_allowed", "model=grok-4.7 reason=source_not_allowed",
+    "model=grok-4.6 reason=source_not_allowed", "model=grok-4.7 reason=source_not_allowed",
+    "model=grok-4.5 reason=source_not_allowed", "entry=6 reason=provider_off", "entry=7 reason=provider_off",
+    "entry=8 reason=unknown_model", "entry=9 reason=unknown_model",
+  ].map(end => `level=warn event=auth_fallback_ignored ${end}`));
 });
 
 test("ignores the longest local source key even when its provider is active", () => {
