@@ -4,7 +4,7 @@ import type { ObjectValue } from "./plain-object.js";
 export type AcpPermissionDecision = boolean | "late_tool_call";
 export interface AcpAgentBudget { agentBytes: number }
 
-export type AcpRequestKind = "initialize" | "session/new" | "session/set_model" | "session/prompt";
+export type AcpRequestKind = "initialize" | "authenticate" | "session/new" | "session/set_model" | "session/prompt";
 export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls_unavailable" | "conversation_busy"
   | "model_unavailable" | "permission_unanswerable" | "process_exited" | "relay_shutting_down" | "start_timeout" | "turn_timeout";
 
@@ -59,6 +59,8 @@ export interface AcpProfile<E extends string = never> {
    */
   readonly namesOwnTool?: (parts: ObjectValue, bridge: string, request?: ObjectValue) => boolean;
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
+  /** The fixed parameters of one sign-in request between `initialize` and `session/new`. Without them, no such request goes out. */
+  readonly authenticate?: Readonly<ObjectValue>;
   readonly selectModel: boolean;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly admitPermission: (tool: string, toolCallId: string | undefined, tools: () => ReadonlySet<string> | undefined) => boolean;

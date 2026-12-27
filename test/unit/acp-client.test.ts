@@ -368,6 +368,8 @@ it("a tolerant profile gives no permission for an ID that changed its tool", asy
   assert.ok((await turn).ok);
 });
 
+const signIn = { methodId: "cached_token", _meta: { headless: true } };
+const signsIn = { ...sample, authenticate: signIn };
 const methods = (f: ReturnType<typeof fixture>) => f.sent.map(({ method }) => method);
 
 it("ends the chat at a report of a hosted tool in a channel of the agent's own", async (t) => {
@@ -379,6 +381,30 @@ it("ends the chat at a report of a hosted tool in a channel of the agent's own",
   assert.deepEqual(await turn, err("builtin_tool_blocked"));
   assert.deepEqual(methods(f), ["initialize", "session/new", "session/prompt"]);
   assert.deepEqual([f.sources, f.stopped()], [["client_method"], true]);
+});
+
+it("sends the fixed sign-in parameters between initialize and session/new", async (t) => {
+  const f = fixture(t, { profile: signsIn });
+  assert.ok((await f.open()).ok);
+  assert.deepEqual(methods(f), ["initialize", "authenticate", "session/new"]);
+  assert.deepEqual(f.sent[1]?.params, signIn);
+});
+
+it("opens no session and tries no other sign-in after a refused sign-in", async (t) => {
+  const f = fixture(t, { profile: signsIn, peerErrorAt: "authenticate" });
+  assert.deepEqual(await f.open(), err("sample_error"));
+  assert.deepEqual(methods(f), ["initialize", "authenticate"]);
+  assert.equal(f.stopped(), true);
+});
+
+it("covers the sign-in with the start time limit", async (t) => {
+  const f = fixture(t, { profile: signsIn, silentAt: "authenticate" });
+  const opened = f.open();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(methods(f).at(-1), "authenticate");
+  f.time.tick(1_000);
+  assert.deepEqual(await opened, err("start_timeout"));
+  assert.deepEqual(methods(f), ["initialize", "authenticate"]);
 });
 
 it("checks the reply to the model request as its own kind", async (t) => {

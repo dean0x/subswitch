@@ -811,6 +811,14 @@ const AGY_TEST_FILE = /(?:^|\/)agy-[^/]*\.ts$/;
 const AGY_FIXTURE_MARKER = /FAKE-AGY/i;
 const FORBIDDEN_AGY_FLAG = /(?<![\w-])--?(?:cloud[-_]code[-_]endpoint|override[-_]user[-_]agent[-_]name|dangerously[-_]skip[-_]permissions|use[-_]stubby[-_]auth)(?![\w-])/i;
 const FORBIDDEN_AGY_METHOD = /(["'`])(?:authenticate|session\/(?:set_mode|set_config_option|load|resume|list))\1/;
+/** The only lines that name the sign-in request. The shared engine sends it for a profile that sets its parameters. */
+const ENGINE_SIGN_IN_LINES: Readonly<Record<string, readonly string[]>> = {
+  "acp-client.ts": ['| { readonly kind: "authenticate"; readonly params: ObjectValue }', 'case "authenticate": return command.params;',
+    'const authenticated = await startRequest({ kind: "authenticate", params: profile.authenticate });'],
+  "acp-profile.ts": ['export type AcpRequestKind = "initialize" | "authenticate" | "session/new" | "session/set_model" | "session/prompt";'],
+};
+const withoutEngineSignIn = (file: string, source: string): string =>
+  source.split("\n").filter(line => !ENGINE_SIGN_IN_LINES[file]?.includes(line.trim())).join("\n");
 const AGY_LOGIN_PRIVATE_TEXT = /keychain|["'`](?:\/usr\/bin\/)?security(?=["'`\s])|(?:["'`/])\.(?:agy|antigravity|gemini)(?=["'`/])|\b(?:settings|auth|credentials)\.json\b/i;
 
 const nonBuiltinHookImports = (source: string): string[] => [...source.matchAll(MODULE_LITERAL_IMPORT)]
@@ -866,7 +874,15 @@ describe("source-text guards: agy route", () => {
   });
 
   it("source names no forbidden ACP method literal", () => {
-    for (const file of files) assert.equal(FORBIDDEN_AGY_METHOD.test(readSrc(file)), false, `Forbidden ACP method in ${file}`);
+    for (const file of files) {
+      assert.equal(FORBIDDEN_AGY_METHOD.test(withoutEngineSignIn(file, readSrc(file))), false, `Forbidden ACP method in ${file}`);
+    }
+  });
+
+  it("no Antigravity or Devin file sets the sign-in parameters", () => {
+    const routes = files.filter(file => /^(?:agy|devin)-/.test(file));
+    assert.ok(routes.includes("agy-acp.ts") && routes.includes("devin-profile.ts"));
+    for (const file of routes) assert.doesNotMatch(readSrc(file), /\bauthenticate\b/, file);
   });
 
   it("agy flag control catches each dash, separator, case and value form", () => {

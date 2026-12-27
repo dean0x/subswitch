@@ -34,6 +34,7 @@ const systemClock: AcpClock = {
 type AcpPromptReply = { readonly stopReason: typeof STOP_REASONS[number]; readonly usage?: ObjectValue };
 type AcpCommand =
   | { readonly kind: "initialize" }
+  | { readonly kind: "authenticate"; readonly params: ObjectValue }
   | { readonly kind: "session/new"; readonly cwd: string; readonly server: McpHttpServer }
   | { readonly kind: "session/set_model"; readonly sessionId: string; readonly modelId: string }
   | { readonly kind: "session/prompt"; readonly sessionId: string; readonly prompt: readonly ObjectValue[] }
@@ -85,6 +86,7 @@ const commandParams = (command: AcpCommand, newSessionMeta: AcpProfile["newSessi
       const meta = newSessionMeta?.(command.server);
       return { cwd: command.cwd, mcpServers: [command.server], ...(meta === undefined ? {} : { _meta: meta }) };
     }
+    case "authenticate": return command.params;
     case "session/set_model": return { sessionId: command.sessionId, modelId: command.modelId };
     case "session/prompt": return { sessionId: command.sessionId, prompt: command.prompt };
     case "session/cancel": return { sessionId: command.sessionId };
@@ -413,6 +415,10 @@ export const createAcpClient = <E extends string>(child: CliProcess<E>, profile:
       if (!initialized.ok) return initialized;
       if (initialized.value.protocolVersion !== PROTOCOL_VERSION
         || object(object(initialized.value.agentCapabilities)?.mcpCapabilities)?.http !== true) return malformed("initialize_reply");
+      if (profile.authenticate !== undefined) {
+        const authenticated = await startRequest({ kind: "authenticate", params: profile.authenticate });
+        if (!authenticated.ok) return authenticated;
+      }
       const created = await startRequest({ kind: "session/new", cwd, server });
       if (!created.ok) return created;
       if (sessionId === undefined) return malformed("session_reply");
