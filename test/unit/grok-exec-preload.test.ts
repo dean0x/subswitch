@@ -44,7 +44,9 @@ it("with explicit opt-in, permits only spawn of the adjacent Grok fixture and of
     ["a different shell command", shell("exit 0")],
     ["a hook command with an added command", shell(`${startHook}; exit 0`)],
     ["a chat folder outside the log folder", shell(hookCommand(join(outside, "plugin"), "SessionStart"))],
-    ["a chat folder that leaves the log folder", shell(hookCommand(`${folder}/../${basename(outside)}/plugin`, "SessionStart"))],
+    // `hookCommand` removes `..` from its folder, so the path goes into the command text here.
+    ["a chat folder that leaves the log folder",
+      shell(startHook.replace(join(chat, "plugin"), `${chat}/../../../${basename(outside)}/plugin`))],
     ["a folder that is not of a chat", shell(hookCommand(join(chat, "other"), "SessionStart"))],
     ["a second argument after the command", shell(startHook, ["sh"])],
     ["another shell argument list", ["spawn", "/bin/sh", ["-lc", startHook]]],
