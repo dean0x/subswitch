@@ -59,8 +59,13 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     // The report shows no path, no command and no text of a file.
     assert.equal(/\/bin|\.txt|\.md|VALUE|START|probe-/u.test(text), false);
     assert.deepEqual(report.listedCommands, [{ chat: 1, names: ["help", "context"] }, { chat: 2, names: ["help", "context"] }]);
-    assert.deepEqual(report.modelChecks.map((item: { requested: string; answer: { sentIdMatches: boolean; replyMeta: string } }) =>
-      [item.requested, item.answer.sentIdMatches, item.answer.replyMeta]), [["grok-4.6", true, "ok_same"], ["grok-4.7", true, "absent"]]);
+    assert.deepEqual(report.modelChecks.map((item: { requested: string; verdict: string }) => [item.requested, item.verdict]),
+      [["grok-4.6", "accepted"], ["grok-4.7", "confirmed"]]);
+    const { replyMs, ...answer } = report.modelChecks[0].answer;
+    assert.ok(Number.isInteger(replyMs));
+    // The success reply has no model name.
+    assert.deepEqual(answer, { sentIdMatches: true, listState: "listed", currentBefore: "other", replyKind: "result", errorCode: null, replyModels: "absent",
+      replyTop: "absent", replyMeta: "absent", updateBeforeReply: "none", configOption: "none", vendorNotice: "none", lateNotice: "none" });
     assert.match(report.head, /^[0-9a-f]{40}$/u);
     assert.equal(report.sha, report.head);
   });
@@ -100,6 +105,7 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     assert.equal(status, 0, text);
     assert.deepEqual(causes, PASS);
     assert.equal(report.reports[2].completedBridgeCalls, 5);
+    assert.deepEqual([report.modelChecks[0].verdict, report.modelChecks[0].answer.replyMeta], ["confirmed", "ok_same"]);
   });
 
   it("sends the text with a slash after the work if the program lists only a command that changes the chat", async t => {
@@ -109,14 +115,14 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
   });
 
   it("starts no second chat if the program of the refused chat does not end", async t => {
-    const { status, text, report, causes } = await rehearse(t, { fakeRefusal: "no_name", chatStays: true });
+    const { status, text, report, causes } = await rehearse(t, { fakeRefusal: true, chatStays: true });
     assert.equal(status, 1, text);
     assert.deepEqual([report.fault, report.counts.starts, report.counts.prompts], ["process_stays", 1, 0]);
     assert.deepEqual([causes["second_model"], causes["edit"], causes["anthropic"]], ["fail:model_refused", "not_run:process_stays", "pass"]);
   });
 
   it("tests each other row with the last start after a refused model", async t => {
-    const { status, text, report, causes } = await rehearse(t, { fakeRefusal: "no_name" });
+    const { status, text, report, causes } = await rehearse(t, { fakeRefusal: true });
     assert.equal(status, 1, text);
     assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused" });
     assert.equal(report.rows.second_model.next, "release_possible");
@@ -124,15 +130,10 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual(report.reports.map((row: { prompt: string; chat: number }) => [row.prompt, row.chat]), [["own", 2], ["slash", 2], ["work", 2]]);
     assert.deepEqual(report.modelChecks.map((item: { requested: string; verdict: string }) => [item.requested, item.verdict]),
       [["grok-4.6", "refused"], ["grok-4.7", "confirmed"]]);
-    const { replyMs, ...answer } = report.modelChecks[0].answer;
-    assert.ok(Number.isInteger(replyMs));
-    // The success reply has no model name.
-    assert.deepEqual(answer, { sentIdMatches: true, listState: "listed", currentBefore: "other", replyKind: "result", errorCode: null, replyModels: "absent",
-      replyTop: "absent", replyMeta: "absent", updateBeforeReply: "none", configOption: "none", vendorNotice: "none", lateNotice: "none" });
   });
 
   it("blames only the wait if the program gives up the long call", async t => {
-    const { text, report, causes } = await rehearse(t, { fakeRefusal: "no_name", work: ({ path, code, largeCommand, command }) =>
+    const { text, report, causes } = await rehearse(t, { fakeRefusal: true, work: ({ path, code, largeCommand, command }) =>
       [replace(path.notes, "EMPTY", code), bash(largeCommand), { ...bash(command), givesUpMs: 50 }, done] });
     assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused", wait: "fail:call_dropped" }, text);
     assert.equal(report.rows.wait.next, "stop_no_merge");
@@ -147,7 +148,7 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
   });
 
   it("shows the code of an error reply to the model request", async t => {
-    const { text, report, causes } = await rehearse(t, { fakeRefusal: "error" });
+    const { text, report, causes } = await rehearse(t, { fakeRefusal: true });
     assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused" });
     const [refused, served] = report.modelChecks;
     assert.deepEqual([refused.verdict, refused.answer.replyKind, refused.answer.errorCode], ["refused", "error", -32_602], text);

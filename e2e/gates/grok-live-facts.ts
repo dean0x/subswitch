@@ -83,13 +83,13 @@ export const judgeWait = (step: Step, calls: readonly { readonly answer: Answer;
   return noEvidence(step, verdict("not_seen", "no_wait_call"));
 };
 /** `served` has the model names in the usage of each prompt of the chat. */
-export const judgeModel = (step: Step, facts: { readonly refused: boolean; readonly confirmed: string | undefined;
+export const judgeModel = (step: Step, facts: { readonly refused: boolean; readonly selected: string | undefined;
   readonly expected: string; readonly served: readonly (readonly string[])[] }): Verdict => {
   if (facts.refused) return fail("model_refused");
   const named = facts.served.filter(keys => keys.length > 0);
-  if ((facts.confirmed !== undefined && facts.confirmed !== facts.expected) || named.some(keys => !keys.includes(facts.expected))) return fail("wrong_model");
+  if ((facts.selected !== undefined && facts.selected !== facts.expected) || named.some(keys => !keys.includes(facts.expected))) return fail("wrong_model");
   if (named.length === 0) return noEvidence(step, verdict("not_proven", "no_usage"));
-  return facts.confirmed === undefined ? verdict("not_proven", "model_unconfirmed") : pass;
+  return facts.selected === undefined ? verdict("not_proven", "model_unconfirmed") : pass;
 };
 
 /** Give each report its refusal. A name that is not known on one side can belong to any name on the other side. */

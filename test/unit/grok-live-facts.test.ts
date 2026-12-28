@@ -62,14 +62,14 @@ rule("an answered call of the subagent", judgeWait(ended, [{ answer: "whole", mi
 rule("no wait call", judgeWait(ended, [], LIMIT), "not_seen", "no_wait_call");
 rule("a prompt that does not end after the wait", judgeWait(open, [{ answer: "whole", millis: LIMIT + 1 }], LIMIT), "not_proven", "turn_unfinished");
 
-const model = { refused: false, confirmed: "grok-4.6", expected: "grok-4.6", served: [["grok-4.6"]] };
+const model = { refused: false, selected: "grok-4.6", expected: "grok-4.6", served: [["grok-4.6"]] };
 rule("the right model", judgeModel(ended, model), "pass", "pass");
 rule("a helper model next to the right model", judgeModel(ended, { ...model, served: [["grok-4.6", "grok-4.7"]] }), "pass", "pass");
-rule("another confirmed model", judgeModel(ended, { ...model, confirmed: "grok-4.7" }), "fail", "wrong_model");
+rule("another selected model", judgeModel(ended, { ...model, selected: "grok-4.7" }), "fail", "wrong_model");
 rule("another model in one prompt", judgeModel(ended, { ...model, served: [["grok-4.6"], ["grok-4.7"]] }), "fail", "wrong_model");
-rule("a refused model", judgeModel(unsent, { ...model, refused: true, confirmed: undefined, served: [] }), "fail", "model_refused");
+rule("a refused model", judgeModel(unsent, { ...model, refused: true, selected: undefined, served: [] }), "fail", "model_refused");
 rule("no usage", judgeModel(ended, { ...model, served: [[]] }), "not_proven", "no_usage");
-rule("no confirmed model", judgeModel(ended, { ...model, confirmed: undefined }), "not_proven", "model_unconfirmed");
+rule("no selected model", judgeModel(ended, { ...model, selected: undefined }), "not_proven", "model_unconfirmed");
 
 rule("a completed client call", judgeBridge(ended, 3, 1), "pass", "pass");
 rule("client calls that Grok never completed", judgeBridge(ended, 3, 0), "fail", "no_completed_call");

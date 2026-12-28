@@ -59,8 +59,8 @@ export async function probeRelay(options: {
   readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault) => void; readonly replyMs: number;
 }) {
   const { budget, wire, signal, stop } = options;
-  const children: Child[] = [], confirmed: (string | undefined)[] = [];
-  const modelChecks: { verdict: "unconfirmed" | "confirmed" | "refused" }[] = [];
+  const children: Child[] = [], selected: (string | undefined)[] = [];
+  const modelChecks: { verdict: "unconfirmed" | "confirmed" | "accepted" | "refused" }[] = [];
   const secrets = new Map<string, number>();
   const guardContext = new AsyncLocalStorage<GuardFact | undefined>();
   /** The model name in the request of the client that started a chat. */
@@ -73,9 +73,10 @@ export async function probeRelay(options: {
     }
     const index = modelChecks.length - 1, check = modelChecks[index];
     if (check === undefined || check.verdict !== "unconfirmed") return;
-    if (code === GROK_EVENTS.modelConfirmed) {
-      confirmed[index] = safeName(fields?.model);
-      check.verdict = "confirmed";
+    if (code === GROK_EVENTS.modelConfirmed || code === GROK_EVENTS.modelAccepted) {
+      selected[index] = safeName(fields?.model);
+      // Accepted: Grok did not name the model.
+      check.verdict = code === GROK_EVENTS.modelConfirmed ? "confirmed" : "accepted";
     } else if (code === GROK_EVENTS.modelUnavailable) check.verdict = "refused";
   } };
   const spawnChild: CliSpawn = (file, args, { cwd, env }) => {
@@ -176,7 +177,7 @@ export async function probeRelay(options: {
     try { process.kill(-child.pid, 0); return false; }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
   };
-  return ok({ port: address.port, confirmed, modelChecks, version: () => version, anthropicRequests: () => anthropicRequests,
+  return ok({ port: address.port, selected, modelChecks, version: () => version, anthropicRequests: () => anthropicRequests,
     tokenRequests: () => tokenRequests,
     /** False if the program of this chat still runs after a short wait. */
     ended: (chat: number): Promise<boolean> => {

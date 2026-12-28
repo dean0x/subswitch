@@ -413,11 +413,13 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         return;
       }
       case "session/set_model":
-        if (options.modelError !== undefined) send({ id, error: { code: options.modelError, message: "Model not available" } });
-        else if (options.confirmModel === true && typeof params.modelId === "string") {
-          model = params.modelId;
-          send({ id, result: { _meta: { model: { Ok: model } } } });
-        } else send({ id, result: {} });
+        if (options.modelError !== undefined || typeof params.modelId !== "string") {
+          send({ id, error: { code: options.modelError ?? -32_602, message: "Model not available" } });
+          return;
+        }
+        model = params.modelId;
+        // The protocol has no field for the model name in this reply.
+        send({ id, result: options.confirmModel === true ? { _meta: { model: { Ok: model } } } : {} });
         return;
       case "session/prompt": await prompt(id); return;
       default: send({ id, error: { code: -32_601, message: "Method not found" } });

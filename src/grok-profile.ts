@@ -129,40 +129,52 @@ const namedModel = (frame: ObjectValue): string | undefined => {
   return typeof named === "string" ? named : undefined;
 };
 
-const modelReplyNames = (frame: ObjectValue): readonly string[] | undefined => {
+/** The names in a success reply to the model request. `clear`: each place for a name is empty or has a text. */
+const modelReplyNames = (frame: ObjectValue): { readonly names: readonly string[]; readonly clear: boolean } | undefined => {
   const meta = ownValue(object(ownValue(frame, "_meta")), "model");
   const result = object(meta);
   if (result !== undefined && Object.hasOwn(result, "Err")) return undefined;
-  return [
+  const values = [
     ownValue(object(ownValue(frame, "models")), "currentModelId"),
     ownValue(frame, "currentModelId"),
-    typeof meta === "string" ? meta : ownValue(result, "Ok"),
-  ].filter((name): name is string => typeof name === "string");
+    result !== undefined && Object.hasOwn(result, "Ok") ? result.Ok : meta,
+  ].filter(value => value != null);
+  const names = values.filter((name): name is string => typeof name === "string");
+  return { names, clear: names.length === values.length };
 };
 
-/** Confirm the model of one chat. A model that nothing names must be the current model of the new session. */
+/**
+ * Check the model of one chat. Grok can name the model: in the reply, in an update or as the current model.
+ * The protocol also permits a success reply with no name. This accepts a listed model if nothing names a different one after the session reply.
+ */
 const modelCheck = (logger: Pick<Logger, "log">) => {
-  let current: string | undefined, told: string | undefined, confirmed: string | undefined;
+  let current: string | undefined, told: string | undefined, selected: string | undefined;
+  let listed = false, named = false;
   const unavailable = { error: "model_unavailable" } as const;
   return {
-    confirmed: () => confirmed,
+    /** The selected model, only if Grok named it. */
+    named: () => named ? selected : undefined,
     check: (kind: "reply" | "model_reply" | "update", frame: ObjectValue, model: string, foreign: boolean):
     AcpProfileFault<GrokProfileError> | undefined => {
       if (kind === "model_reply") {
-        const names = modelReplyNames(frame);
-        if (names === undefined || !isGrokModelId(model)
-          || (names.length === 0 ? (told ?? current) !== model : names.some(name => name !== model))) {
-          return unavailable;
-        }
-        confirmed = model;
-        logger.log("info", GROK_EVENTS.modelConfirmed, { model });
+        const reply = modelReplyNames(frame);
+        if (reply === undefined || !isGrokModelId(model) || reply.names.some(name => name !== model)) return unavailable;
+        named = reply.names.length > 0 || (told ?? current) === model;
+        if (!named && !(listed && reply.clear && told === undefined)) return unavailable;
+        selected = model;
+        logger.log("info", named ? GROK_EVENTS.modelConfirmed : GROK_EVENTS.modelAccepted, { model });
         return undefined;
       }
-      const named = namedModel(frame);
-      if (kind === "reply") { current = named; return undefined; }
-      if (named === undefined) return undefined;
-      if (confirmed !== undefined) return named === confirmed ? undefined : unavailable;
-      if (!foreign) told = named;
+      const name = namedModel(frame);
+      if (kind === "reply") {
+        current = name;
+        const rows = object(frame.models)?.availableModels;
+        listed = Array.isArray(rows) && (rows as readonly unknown[]).some(row => object(row)?.modelId === model);
+        return undefined;
+      }
+      if (name === undefined) return undefined;
+      if (selected !== undefined) return name === selected ? undefined : unavailable;
+      if (!foreign) told = name;
       return undefined;
     },
   };
@@ -215,7 +227,7 @@ export const createGrokChecks = (bridge: string, logger: Pick<Logger, "log">) =>
   return {
     client: {
       checkSession,
-      sessionModel: () => model.confirmed(),
+      sessionModel: () => model.named(),
       // The usage can name the models that served the prompt. A different one is only logged.
       promptUsage: (reply, wanted) => {
         const usage = object(object(reply._meta)?.usage);

@@ -40,15 +40,15 @@ type PromptName = "own" | "slash" | "work";
 
 /** Changes for a rehearsal with the fake program. A live run ignores them. */
 interface Rehearsal extends FakeClientOptions {
-  /** The fake program refuses the second model: a success reply with no model name, or an error reply. */
-  readonly fakeRefusal?: "no_name" | "error";
+  /** The fake program refuses the second model with an error reply. */
+  readonly fakeRefusal?: true;
   /** Use the hold and the time limits of a live run. */
   readonly fullWait?: true;
   /** What the fake program does with the prompt for the edit, the large result and the wait. */
   readonly work?: (project: Project, wait: GrokFakeStep) => readonly GrokFakeStep[];
   /** The fake program runs its own command for a message that starts with `/`, or it lists no command or only `compact`. */
   readonly fakeCommand?: "runs" | "none" | "compact";
-  /** The fake program sends the full form of each report. */
+  /** The fake program sends the full form of each report, and names the model in its reply. */
   readonly fakeFull?: true;
   /** The program of the refused chat does not end. */
   readonly chatStays?: true;
@@ -103,7 +103,7 @@ async function run(options: RunOptions) {
       const slashLast = options.fakeCommand === "none" || options.fakeCommand === "compact";
       const turns = (wait: GrokFakeStep) => slashLast ? [ownSteps, work(wait), slashSteps] : [ownSteps, slashSteps, work(wait)];
       const fake = await writeFakeGrok(home, { quietResults: true, full: options.fakeFull === true, commands, lifetimeMs: times.total, chats: [
-        { model: "grok-4.7", confirmModel: options.fakeRefusal === undefined, ...(options.fakeRefusal === "error" ? { modelError: -32_602 } : {}), turns: turns(waitAgent) },
+        { model: "grok-4.7", confirmModel: options.fakeFull === true, ...(options.fakeRefusal === true ? { modelError: -32_602 } : {}), turns: turns(waitAgent) },
         { model: "grok-4.7", commands, turns: options.fakeRefusal === undefined ? [[waitDirect, { do: "say", text: word }]] : turns(waitDirect) }] });
       fakePath = fake.path;
     }
@@ -188,7 +188,7 @@ async function run(options: RunOptions) {
           calls: seen.flatMap(call => call.tool === "Edit" && call.answer !== null ? [call.answer] : []) }),
       bridge_call: judgeBridge(parentWork, seen.filter(call => call.answer !== null).length, turns.reduce((sum, turn) => sum + turn.bridged.size, 0)),
       large_result: judgeLarge(parentWork, probed("large").flatMap(call => call.answer === null ? [] : [call.answer])),
-      second_model: judgeModel(stepOf(second), { refused: checks[0]?.verdict === "refused", confirmed: relay?.confirmed[0], expected: PARENT_MODEL,
+      second_model: judgeModel(stepOf(second), { refused: checks[0]?.verdict === "refused", selected: relay?.selected[0], expected: PARENT_MODEL,
         served: second.map(turn => turn.keys) }),
       wait: judgeWait(stepOf(work), probed("wait").flatMap(({ answer, millis }) => answer === null ? [] : [{ answer, millis }]), times.threshold,
         seen.flatMap(call => call.tool === "Agent" && call.answer !== null ? [call.answer] : [])),
@@ -213,7 +213,7 @@ async function run(options: RunOptions) {
         ended: turn.ended, millis: Math.round(turn.elapsed), exactModelCalls: turn.exact, modelUsageKeys: turn.keys,
         completedBridgeCalls: turn.bridged.size, startsWithSlash: turn.slash, attempted: turn.attempted.length, refused: turn.refused.length,
         failedWithText: { count: turn.failedWithText.length, names: [...new Set(turn.failedWithText)] },
-        tools: turn.tools.slice(0, SHOWN_TOOLS), moreTools: Math.max(0, turn.tools.length - SHOWN_TOOLS) })), models: relay?.confirmed ?? [], rows,
+        tools: turn.tools.slice(0, SHOWN_TOOLS), moreTools: Math.max(0, turn.tools.length - SHOWN_TOOLS) })), models: relay?.selected ?? [], rows,
       modelChecks: checks.map((check, index) => {
         const model = wire.models.get(index + 1), requested = model?.requested();
         return { requested: requested === undefined ? null : safeName(requested), ...check, answer: model?.answer() ?? null };
