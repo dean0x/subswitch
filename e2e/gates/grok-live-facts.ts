@@ -49,5 +49,11 @@ export const judgeWait = (parentMs: number, agentMs: number, threshold: number, 
   !word ? "wrong_word" : parentMs > threshold && agentMs > threshold ? "pass" : "short_wait";
 export const judgeModel = (confirmed: string | undefined, expected: string, keys: readonly string[]) =>
   confirmed === expected && keys.length === 1 && keys[0] === expected ? "pass" : "wrong_model";
+/** Commands of Grok that change nothing outside the chat. The first one that Grok lists is used. */
+export const SLASH_COMMANDS = ["context", "help", "status", "compact"] as const;
+export const slashCommand = (listed: ReadonlySet<string>) => SLASH_COMMANDS.find(name => listed.has(name));
+export const judgeSlash = (facts: { readonly listed: boolean; readonly sent: boolean; readonly word: boolean }) =>
+  !facts.sent || !facts.listed ? "not_proven" : facts.word ? "pass" : "own_command";
+export const judgeBridge = (completed: number) => completed > 0 ? "pass" : "no_completed_call";
 export const judgeCleanup = (gone: boolean, removed: boolean) => !gone ? "process_stays" : removed ? "pass" : "chat_stays";
 export const judgeUpstream = (requests: number) => requests === 0 ? "pass" : "anthropic_request";

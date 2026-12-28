@@ -327,7 +327,7 @@ The script checks the `src/` and `package-lock.json` trees against the expected 
 must have no uncommitted or untracked file. It consumes the file before it starts.
 The limits are two chat starts, four ACP prompts, 40 model calls, and 1,200 seconds. Version checks and self-tests count separately.
 The check stops at the model call limit. During a prompt it estimates one call plus one per guard decision.
-If the program reports a larger count at the end, the check uses that count. A spare prompt is not an automatic retry.
+If the program reports a larger count at the end, the check uses that count. The script sends no prompt again.
 
 | Row | Evidence |
 | --- | --- |
@@ -335,6 +335,8 @@ If the program reports a larger count at the end, the check uses that count. A s
 | Model | The relay confirms `grok-4.6`. The ACP reply names the models that served each prompt. |
 | Wait | A foreground subagent uses bare `grok`. Its Bash command waits 605 seconds. Both ACP prompts must last more than 600 seconds. |
 | Own tools | The parent resumes its chat. A guard refusal and a failed tool report must agree. The test file must stay the same. |
+| Bridge call | In the first prompt, Grok reports at least one permitted call of a Claude Code tool as `completed`. |
+| Text with `/` | The last message starts with the name of a command of Grok itself and asks for a random word. The reply must have that word. |
 | Upstream and cleanup | No upstream model request succeeds. The relay stops, its process groups end, and it removes the private chat folders. |
 
 Read `report.json` in the new probe folder. The report does not contain prompt text, tool inputs, replies, or account data.
@@ -342,6 +344,7 @@ It shows the expected commit as `sha` and the commit of this checkout as `head`.
 Each failed report of an own tool needs its guard refusal. `failedWithText` counts the failed reports that had text and names their tools.
 The report gives the model check result for each start. If Grok refuses 4.6 before a prompt, the script can use its last start.
 That start checks the edit, large result, and own-tool rows on bare `grok`. It does not start a subagent or test the wait.
+For the text with `/`, the script takes a harmless command that Grok lists. If Grok lists none of them, the row is `not_proven`.
 `not_proven` is not a pass. A pass covers the observed calls, not every own tool or account connector.
 A rehearsal does not prove live behavior. No live result for the route through the relay is on record here.
 See [Grok Build](../../docs/providers/grok.md#grok-build).

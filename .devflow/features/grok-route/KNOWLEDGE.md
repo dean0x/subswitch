@@ -21,6 +21,7 @@ updated: 2026-12-28
 - **KB-INV-8** `arm` starts a new guard generation after the self-test. `endPrompt` starts another generation and clears unused decisions. A request body from an old generation cannot grant a call. See `src/grok-guard.ts`.
 - **KB-INV-9** Read a call name from `_meta["x.ai/tool"].name` before `title`. Merge partial reports by call ID. Keep identity parts, not tool arguments, in `partialCalls` in `src/grok-profile.ts`.
 - **KB-INV-10** Keep the Grok profile options local. Do not change ACP defaults for Antigravity or Devin. `test/unit/acp-golden.test.ts` pins Antigravity bytes.
+- **KB-INV-11** Prefer an idle chat if it can give the needed place. Otherwise, only a chat that waits for a tool result can give its place. Resume it only with a full batch of its own tool result IDs. See `oldestHeld` and `yieldedResult` in `src/acp-conversation.ts`.
 - **KB-AP-1** Do not use an ACP tool report as proof that the hook gave permission. The hook checks before a tool runs; `ownCalls` checks what Grok reports. Keep both controls.
 - **KB-AP-2** Do not admit a new own tool name on the strength of a list or a fake. Require live proof of hook refusal and a failed report first. Add only proven names to `GROK_OWN_TOOL_NAMES`. Never add a web tool.
 - **KB-AP-3** Do not start an installed program in tests. Keep the fake-only start exception in `test/helpers/deny-exec-file.ts` and the loopback guard in `test/helpers/network-guard.mjs`.
@@ -78,11 +79,13 @@ The relay checks reports independently. It checks for own calls even when Grok r
 - The old `providers.cursor` block parses but does nothing. Doctor says: “An old `providers.cursor` block does nothing. You can delete it.” It does not supply settings to Grok. Saved sign-in fallback rows for the removed qualifier or Grok are not used.
 - Auto doctor checks the install layout and guard programs without a process start. Configured text doctor can run the version command in a private folder. Neither checks sign-in. The first direct message starts the chat; `enabled: false` gives a local reply without a start.
 - The version check admits 2.x from `GROK_MIN_VERSION`. A later major has no test and is refused. A new own name in the tool list also prevents prompt admission. Before adding one, prove it in the new version with the route's flags and environment. Show that its hook refuses the call and the report ends as `failed`. A list entry gives no permission to run it.
-- The route does not support images, documents, stop sequences or forced tool choice. `GROK_ERRORS` gives fixed replies and no automatic retry. It does not copy arbitrary peer text into the response.
+- The route does not support images, documents, stop sequences or forced tool choice. `GROK_ERRORS` gives fixed replies. Only `busy` and `process_cap` permit an automatic retry (503 with `retry-after`), because the relay gives them before a start or a prompt. It does not copy arbitrary peer text into the response.
 
 ### Observed with Grok 2.0.25
 
-These are results of a small live check, not claims about other versions or the full route.
+The live check on 2026-12-26 used an earlier hook command and did not go through the relay.
+Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
+The results below apply only to that live check.
 
 - A bridge Bash call had hook name `<bridge>__Bash` and input `{tool_name, tool_input}`. It reported `use_tool` with the same wrapper in `rawInput` and ended `completed`.
 - A tool lookup had hook name `GetDynamicTools` and report name `search_tool`. Ten ended `completed` and two ended `failed`.
@@ -98,4 +101,5 @@ These are results of a small live check, not claims about other versions or the 
 - Use `test/helpers/grok-runner-fixture.ts` for install and start order. Use `test/helpers/grok-relay-fixture.ts` for the whole relay path. Use `test/helpers/grok-guard-server.ts` and `test/helpers/grok-workspaces.ts` for the real local guard and pinned files.
 - The child preload in `test/helpers/deny-exec-file.ts` has an explicit `SUBSWITCH_TEST_GROK_FAKE=1` exception. It permits only the adjacent fake through `spawn` and the test chat's hook commands. Keep host programs outside the fixture. Do not relax `test/helpers/network-guard.mjs`.
 - Run focused `test/unit/grok-*.test.ts` or `test/integration/grok-*.test.ts` cases with the standard test preloads and `--test-timeout=30000`. Keep child process deadlines. Use events, not a delay, to set the order of a test.
+- Use `test/integration/grok-leg.test.ts` for relay requests and tool continuations. Use `test/integration/grok-controls.test.ts` for hook, control file and chat exit checks.
 - Use `test/integration/grok-hook.test.ts` for real hook command probes on loopback. Use `test/unit/grok-exec-preload.test.ts` for the start exception. A pass with a fake does not count as live provider proof.

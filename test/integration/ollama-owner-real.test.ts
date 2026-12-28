@@ -8,8 +8,10 @@ import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createLsofRunner, linuxOwnerSource, parseProcOwnerRows, proveOllamaOwner } from "../../src/ollama-owner.js";
 import type { OllamaOwnerConnection } from "../../src/ollama-owner.js";
+import { reserveTestPort } from "../helpers/test-port.js";
 
 const supported = process.platform === "darwin" || process.platform === "linux";
+const PROOF_TRIES = 5;
 const CHILD = `
   const net = require('node:net');
   const server = net.createServer();
@@ -18,14 +20,17 @@ const CHILD = `
     server.close();
     setImmediate(() => process.send('released'));
   });
-  server.listen(0, process.argv[1], () => process.send(server.address().port));
+  server.listen(Number(process.argv[2]), process.argv[1], () => process.send('listening'));
 `;
 
+/** A parallel test can listen on the same port number at another loopback address. The proof refuses that, so reserve the number. */
 async function startServer(t: TestContext, host: string) {
-  const child = spawn(process.execPath, ["-e", CHILD, host], { stdio: ["ignore", "ignore", "ignore", "ipc"], env: {} });
+  const { port, release } = await reserveTestPort();
+  t.after(release);
+  const child = spawn(process.execPath, ["-e", CHILD, host, String(port)], { stdio: ["ignore", "ignore", "ignore", "ipc"], env: {} });
   t.after(() => stopChild(child));
-  const [port] = await once(child, "message", { signal: AbortSignal.timeout(5_000) });
-  assert.ok(typeof port === "number" && port !== 11434);
+  const [message] = await once(child, "message", { signal: AbortSignal.timeout(5_000) });
+  assert.equal(message, "listening");
   return { child, port };
 }
 
@@ -58,10 +63,20 @@ async function stopChild(child: ChildProcess) {
 
 const runLsof = createLsofRunner(execFile);
 
-function proveFixture(connection: OllamaOwnerConnection) {
+function proveOnce(connection: OllamaOwnerConnection) {
   return proveOllamaOwner(connection, { deadline: Date.now() + 5_000, signal: AbortSignal.timeout(5_000) }, {
     platform: process.platform, uid: process.getuid?.(), runLsof,
   });
+}
+
+/**
+ * On Linux, other processes and connections that end during a proof can give owner_unverified.
+ * Parallel test files cause this. Only that reply permits a new try, so a wrong proof still fails at once.
+ */
+async function proveFixture(connection: OllamaOwnerConnection) {
+  let proof = await proveOnce(connection);
+  for (let tries = 1; tries < PROOF_TRIES && !proof.ok && proof.error === "owner_unverified"; tries++) proof = await proveOnce(connection);
+  return proof;
 }
 
 test("real IPv4 and IPv6 connections prove the child pid, not the same-user client pid", { skip: !supported, timeout: 12_000 }, async (t) => {
@@ -106,8 +121,8 @@ test("a real connection is not evidence before the server accepts it, and the pr
   const pending = table.value.find((row) => row.remote?.port === socket.localPort);
   t.diagnostic(`row before the accept: uid ${pending?.uid}, inode ${pending?.inode}; relay uid ${process.getuid?.()}`);
   assert.equal(pending?.inode, "0");
-  assert.deepEqual(await proveFixture(connection), { ok: false, error: "owner_unverified" });
-  const proof = proveFixture(connection);
+  assert.deepEqual(await proveOnce(connection), { ok: false, error: "owner_unverified" });
+  const proof = proveOnce(connection);
   await delay(40);
   child.kill("SIGCONT");
   assert.deepEqual(await proof, { ok: true, value: { pid: child.pid } });

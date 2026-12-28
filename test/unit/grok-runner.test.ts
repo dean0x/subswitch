@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { chmod, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
-import { it, type TestContext } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { GROK_HOOK_ALLOW, GROK_HOOK_DENY, grokGuardFiles, hookCommand } from "../../src/grok-guard.js";
 import { createGrokRunner } from "../../src/grok-runner.js";
 import type { GrokWorkspace } from "../../src/grok-workspace.js";
@@ -11,6 +11,59 @@ import { err, ok } from "../../src/result.js";
 import { closeServer, listen, post } from "../helpers/grok-guard-server.js";
 import { readyRunner as ready, startAndStop as stop } from "../helpers/grok-runner-fixture.js";
 import { createWorkspace } from "../helpers/grok-workspaces.js";
+
+const checkPathProgram = ({ candidate, real = candidate, repository, platform = "darwin", brewPrefix }: {
+  readonly candidate: string;
+  readonly real?: string;
+  readonly repository: string;
+  readonly platform?: NodeJS.Platform;
+  readonly brewPrefix?: string;
+}) => createGrokRunner(undefined, {
+  env: { PATH: dirname(candidate) }, home: "/home/user", installFolders: [],
+  spawn: () => assert.fail("A layout check must not start a program"), signalGroup: () => false,
+  checkFolder: folder => folder === repository || folder.startsWith(`${repository}/`)
+    ? err("state_in_repository") : ok(undefined),
+  fs: {
+    platform, uid: 100,
+    realpath: path => {
+      if (path === candidate) return real;
+      throw Object.assign(new Error("no file"), { code: "ENOENT" });
+    },
+    readlink: path => relative(dirname(path), real),
+    checkExecutable: () => {},
+    lstat: path => {
+      const link = path === candidate && candidate !== real;
+      const shared = brewPrefix !== undefined && (path === `${brewPrefix}/bin` || path === `${brewPrefix}/Caskroom`);
+      return { uid: 100, gid: shared ? 80 : 0, mode: shared ? 0o775 : 0o755, dev: 1, ino: 2, size: 10,
+        ctimeMs: 3, mtimeMs: 4, isFile: () => path === real, isDirectory: () => path !== real && !link,
+        isSymbolicLink: () => link };
+    },
+  },
+}).checkLayout();
+
+it("refuses a PATH program in a repository below /usr/local", () => {
+  const repository = "/usr/local/src/app";
+  assert.deepEqual(checkPathProgram({ candidate: `${repository}/bin/grok`, repository }), err("launcher_unverified"));
+});
+
+it("refuses a link in /usr/local/bin to a program in a repository", () => {
+  const repository = "/usr/local/src/app";
+  const result = checkPathProgram({ candidate: "/usr/local/bin/grok", real: `${repository}/bin/grok`, repository });
+  assert.deepEqual(result, err("launcher_unverified"));
+});
+
+it("refuses a program in /usr/local/bin in a repository on Linux", () => {
+  const result = checkPathProgram({ candidate: "/usr/local/bin/grok", repository: "/usr/local", platform: "linux" });
+  assert.deepEqual(result, err("launcher_unverified"));
+});
+
+for (const [prefix, arch] of [["/opt/homebrew", "aarch64"], ["/usr/local", "x86_64"]] as const) {
+  it(`accepts the Homebrew cask under ${prefix} in a repository`, () => {
+    const real = `${prefix}/Caskroom/grok-build/2.0.25/agent-host-2.0.25-macos-${arch}`;
+    const result = checkPathProgram({ candidate: `${prefix}/bin/grok`, real, repository: prefix, brewPrefix: prefix });
+    assert.deepEqual(result, ok({ binaryPath: real }));
+  });
+}
 
 const GROK_VARIABLES = {
   GROK_DISABLE_AUTOUPDATER: "1", GROK_TELEMETRY_ENABLED: "false", GROK_TELEMETRY_TRACE_UPLOAD: "false",
@@ -123,6 +176,33 @@ it("a wrong result of one self-test case stops the start, and the fault records 
   }
   assert.deepEqual(results, CASES.map(([name]) => [name, "guard_failed"]));
   assert.equal(programs(), 0);
+});
+
+const faultHook = (workspace: GrokWorkspace, fault: keyof GrokWorkspace["faultDirs"]): string =>
+  hookCommand(workspace.faultDirs[fault], "PreToolUse");
+
+describe("Grok guard self-test time limit", { concurrency: 3 }, () => {
+  for (const [name, other, expected] of [
+    ["reports a timeout if no case gives a wrong result", undefined, "guard_timeout"],
+    ["reports failure if another case has a wrong exit code", wrong(GROK_HOOK_DENY, 0), "guard_failed"],
+    ["reports failure if another case has a wrong answer", wrong(GROK_HOOK_ALLOW, 2), "guard_failed"],
+  ] as const) {
+    it(name, async t => {
+      const { runner, workspace, watch, programs, port } = await ready(t);
+      const changes = new Map([[faultHook(workspace, "drop"), "sleep 15"]]);
+      if (other !== undefined) changes.set(faultHook(workspace, "wrong"), other);
+      watch.hook = command => changes.get(command) ?? command;
+
+      const started = await runner.start(workspace);
+
+      if (started.ok) { started.value.killGroup(); await started.value.exited; }
+      assert.deepEqual(started, err(expected));
+      assert.equal(programs(), 0);
+      for (const secret of Object.values(workspace.guard.keys.faults)) {
+        assert.equal((await post(port, { secret, event: "PreToolUse" })).status, 404);
+      }
+    });
+  }
 });
 
 it("a guard that does not answer stops the start", async (t) => {

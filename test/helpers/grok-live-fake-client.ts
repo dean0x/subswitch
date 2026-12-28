@@ -20,7 +20,7 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
     const content = Array.isArray(body?.content) ? body.content : [];
     return { ok: response.ok, content, stop: body?.stop_reason };
   };
-  const send = async (text: string): Promise<Reply> => {
+  const send = async (text: string | readonly string[]): Promise<Reply> => {
     const calls: Reply["calls"][number][] = [], results: Reply["results"][number][] = [];
     const names = bare ? ["Read", "Edit"] : ["Read", "Edit", "Agent", "Bash"];
     const record = (id: string, parent: string | null, parts: string) => {
@@ -36,8 +36,12 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
     };
     const final = (reply: Awaited<ReturnType<typeof request>>) => ({ ok: reply.ok && reply.stop === "end_turn",
       text: reply.content.flatMap(raw => typeof object(raw)?.text === "string" ? [object(raw)?.text] : []).join(""), calls, results });
-    history.push(user(text));
-    if (history.length > 1) return final(await request(model, history, names));
+    history.push(user([text].flat().map(part => ({ type: "text", text: part }))));
+    if (history.length > 1) {
+      const reply = await request(model, history, names);
+      history.push(assistant(reply.content));
+      return final(reply);
+    }
     const readReply = await request(model, history, names);
     if (!readReply.ok) return final(readReply);
     const read = step(readReply, "Read", null);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
-import { createAcpClient } from "../../src/acp-client.js";
+import { createAcpClient, type AcpClientDeps } from "../../src/acp-client.js";
 import { createAcpConversations, type AcpConversationDeps } from "../../src/acp-conversation.js";
 import { GROK_ERRORS, type GrokErrorCode } from "../../src/grok-errors.js";
 import { createGrokChecks, grokProfile } from "../../src/grok-profile.js";
@@ -40,7 +40,8 @@ interface Script {
 }
 
 /** The ACP client of one Grok chat, with a scripted program on the other side. */
-const client = (t: TestContext, script: Script = {}) => {
+const client = (t: TestContext, script: Script = {},
+  hooks: Partial<Pick<AcpClientDeps<GrokErrorCode>, "onUpdate" | "onFailure">> = {}) => {
   const stdin = new PassThrough(), stdout = new PassThrough();
   t.after(() => { stdin.destroy(); stdout.destroy(); });
   const sent: ObjectValue[] = [], failures: { error: string; detail: string | undefined }[] = [];
@@ -64,10 +65,10 @@ const client = (t: TestContext, script: Script = {}) => {
     } else if (method === "session/set_model") send(...(script.beforeModelReply ?? []), { id, result: script.modelReply ?? {} });
   });
   const time = fakeClock();
-  const acp = createAcpClient({ stdin, stdout, stderr: new Promise(() => {}), exited: new Promise(() => {}),
+  const acp = createAcpClient<GrokErrorCode>({ stdin, stdout, stderr: new Promise(() => {}), exited: new Promise(() => {}),
     killGroup: () => { stopped = true; } }, { ...grokProfile.client, ...checks.client }, {
-    bridgeName: bridge, clock: time.clock, tools: () => new Set(["Read"]), onUpdate: () => {},
-    onFailure: (error, detail) => { failures.push({ error, detail }); }, onPermissionRejected: () => {},
+    bridgeName: bridge, clock: time.clock, tools: () => new Set(["Read"]), onUpdate: hooks.onUpdate ?? (() => {}),
+    onFailure: (error, detail) => { failures.push({ error, detail }); hooks.onFailure?.(error, detail); }, onPermissionRejected: () => {},
   });
   const open = () => acp.open({ cwd: "/sample", server, model: script.model ?? wanted, timeoutMs: 1_000 });
   const prompt = () => acp.prompt([], 10_000);
@@ -107,6 +108,15 @@ it("gives the plain program fault for another peer error", async t => {
   assert.deepEqual(f.failures, [{ error: "grok_error", detail: undefined }]);
 });
 
+it("gives a model fault when the program does not support the model request", async t => {
+  const f = client(t, { refuse: { method: "session/set_model", code: -32_601 } });
+  assert.deepEqual(await f.open(), err("model_unavailable"));
+  assert.deepEqual(f.failures, [{ error: "model_unavailable",
+    detail: `Grok did not confirm the model ${wanted} for this chat. Listed models: grok:${other}.` }]);
+  assert.equal(f.methods().at(-1), "session/set_model");
+  assert.equal(f.stopped(), true);
+});
+
 it("serves the current model when nothing else names the model", async t => {
   const f = client(t);
   assert.ok((await f.open()).ok);
@@ -118,8 +128,15 @@ const unconfirmed: readonly (readonly [string, Script])[] = [
   ["the model is not the current one and the reply names none", { model: other }],
   ["the reply names another model", { modelReply: { models: { currentModelId: other } } }],
   ["the reply reports an error instead of a model name", { model: other, modelReply: { _meta: { model: { Err: other } } } }],
+  ["the error names the current model", { modelReply: { _meta: { model: { Err: wanted } } } }],
+  ["the reply names the requested model but reports an error in its metadata", {
+    model: other, modelReply: { currentModelId: other, _meta: { model: { Err: null } } },
+  }],
   ["the reply reports both success and error in the same result", {
     model: other, modelReply: { _meta: { model: { Ok: other, Err: "Not available" } } },
+  }],
+  ["the reply gives the model in an unknown form", {
+    model: other, modelReply: { _meta: { model: { Ok: { modelId: other } } } },
   }],
   ["the reply names another model in its metadata", { modelReply: { _meta: { model: { Ok: other } } } }],
   ["the reply names the model in its models but names another in its metadata", {
@@ -141,7 +158,7 @@ for (const [label, script] of unconfirmed) {
     assert.deepEqual(await f.open(), err("model_unavailable"));
     const model = script.model ?? wanted;
     assert.deepEqual(f.failures, [{ error: "model_unavailable",
-      detail: `Grok did not list ${model}. Listed models: ${model === wanted ? other : wanted}.` }]);
+      detail: `Grok did not confirm the model ${model} for this chat. Listed models: grok:${model === wanted ? other : wanted}.` }]);
     assert.equal(f.methods().includes("session/prompt"), false);
     assert.equal(f.stopped(), true);
   });
@@ -162,6 +179,12 @@ for (const [label, script] of confirmed) {
     assert.equal(f.acp.resolvedModel(), other);
   });
 }
+
+it("serves the current model when the reply gives the model in an unknown form", async t => {
+  const f = client(t, { modelReply: { _meta: { model: { Ok: { modelId: other } } } } });
+  assert.ok((await f.open()).ok);
+  assert.equal(f.acp.resolvedModel(), wanted);
+});
 
 it("does not take the model name of a second session as the confirmation", async t => {
   const f = client(t, { model: other, beforeModelReply: [update("config_option_update", { currentModelId: other }, "second")] });
@@ -353,6 +376,36 @@ const limits = { maxHeldCalls: 4, maxConversations: 4, maxLiveProcesses: 4, maxA
   maxRunOutputTokens: 100 };
 type Context = Parameters<AcpConversationDeps<GrokErrorCode>["start"]>[0];
 
+it("starts a chat with a different model at once after the program refuses one model", async t => {
+  const { clock } = fakeClock();
+  const conversations = createAcpConversations<GrokErrorCode>(limits, {
+    now: clock.now, schedule: (ms, run) => clock.schedule(run, ms),
+    start: async ({ model, onFailure, onUpdate }) => {
+      const f = client(t, model === other ? { model, refuse: { method: "session/set_model", code: -32_602 } } : { model },
+        { onFailure, onUpdate });
+      const opened = await f.open();
+      if (!opened.ok) return opened;
+      return ok({ bridgeName: bridge, checkControls: async () => ok(undefined), cancel: f.acp.cancel,
+        revoke: () => {}, stop: async () => {}, prompt: () => {
+          const done = f.prompt();
+          f.send(update("agent_message_chunk", { content: { type: "text", text: "hello" } }));
+          f.finish();
+          return done;
+        } });
+    },
+    report: () => {},
+  }, grokProfile.conversation);
+  t.after(() => conversations.close());
+  const send = (model: string) => new Promise<string>(resolve => {
+    const placed = conversations.submit(model, { model, messages: [{ role: "user", content: "hello" }], max_tokens: 100 }, {
+      signal: new AbortController().signal, text: () => {}, tools: () => resolve("tools"),
+      end: ({ stopReason }) => resolve(stopReason), fail: error => resolve(error),
+    });
+    if (!placed.ok) resolve(placed.error);
+  });
+  assert.deepEqual([await send(other), await send(wanted)], ["model_unavailable", "end_turn"]);
+});
+
 /** One chat of the shared engine with the Grok policy, at its first prompt. */
 const chat = async (t: TestContext) => {
   let context: Context | undefined;
@@ -456,9 +509,15 @@ for (const [stopReason, error] of endings) {
   });
 }
 
+it("sets a two-minute wait limit and a fixed event for a yielded Grok chat", () => {
+  const { conversation, events } = grokProfile;
+  assert.equal(conversation.yieldHeldAfterMs, 120_000);
+  assert.equal(events.heldYield, "grok_held_yield");
+});
+
 it("keeps no start fault that only one request or one start would hit", () => {
   const { keepStartFault } = grokProfile.conversation;
-  for (const error of ["program_changed", "model_unavailable", "prompt_too_large", "relay_shutting_down"] as const) {
+  for (const error of ["program_changed", "model_unavailable", "prompt_too_large", "relay_shutting_down", "guard_timeout"] as const) {
     assert.equal(keepStartFault(error), false, error);
   }
   for (const error of ["grok_not_signed_in", "guard_failed", "version_unsupported", "start_failed"] as const) {

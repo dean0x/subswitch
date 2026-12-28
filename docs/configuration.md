@@ -138,7 +138,7 @@ The relay keeps the start values for these keys.
 After `agy` first starts, changes to its binary path and limits also need a restart.
 After Devin first starts, changes to its binary path and limits also need a restart.
 After Grok first starts, changes to its binary path and limits also need a restart.
-To apply start values with the same Subswitch version, [stop the relay](cli.md#stop-a-relay) and start it again.
+See [Apply a setting that needs a restart](#apply-a-setting-that-needs-a-restart).
 A handover keeps the old port. To change ports, stop the old relay and start a relay on the new port.
 
 A rejected reload keeps the last accepted config. See [Log events](logging.md#log-events) for the reason codes.
@@ -147,6 +147,16 @@ It keeps the current config and tries again at a later check.
 
 `doctor` reads the files on disk, so its result can differ from the relay after a rejection.
 Reload adds no fields to the health reply or to `doctor --json`.
+
+### Apply a setting that needs a restart
+
+Do this when no session is busy, because a stop ends open replies.
+
+- For a relay that you started, run `subswitch stop`, then `subswitch serve --detach`.
+- For the login service, use the [service restart command](cli.md#macos-login-service).
+- For a relay that Devflow started, run `devflow proxy --disable`, then `devflow proxy --enable`.
+
+`subswitch restart` changes the version of the relay. If the relay already runs the same version, the command keeps it, and the old settings stay.
 
 ### Config reference
 

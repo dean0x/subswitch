@@ -49,7 +49,7 @@ interface AcpLegErrorRow extends AnthropicError {
 
 export interface AcpLegProfile<E extends string, H> {
   readonly errors: Readonly<Record<Code<E>, AcpLegErrorRow>>;
-  readonly events: { readonly controlsUnavailable: string; readonly reportSkipped?: string };
+  readonly events: { readonly controlsUnavailable: string; readonly reportSkipped?: string; readonly heldYield?: string };
   readonly messageIdPrefix: string;
   readonly limits: { readonly maxHeldCalls: number; readonly holdTimeoutMs: number; readonly startTimeoutMs: number };
   readonly bind: (owner: AcpBridgeOwner<Code<E>> & { readonly process: Pick<LegProcess, "exited"> }) =>
@@ -337,6 +337,7 @@ ProviderHandler & { close(): Promise<void> } => {
       return ready.ok ? ready.value(context) : ready;
     },
     report, reportSkip: skipSource => { if (events.reportSkipped !== undefined) logger.log("info", events.reportSkipped, { skipSource }); },
+    reportHeldYield: () => { if (events.heldYield !== undefined) logger.log("info", events.heldYield); },
     recordUsage: (sample) => { recorder?.record(sample); probe?.onUsage?.(sample); },
   });
   return {

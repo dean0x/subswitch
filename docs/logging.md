@@ -10,9 +10,14 @@ are colorized and a timestamp prefix is added; the key=value structure is
 unchanged.
 
 If the relay stops an `agy`, Devin or Grok chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
-If the relay ignores or refuses one message of Devin and the chat continues, the event `devin_report_skipped` gives the reason in `skipSource`.
-The relay writes at most 256 of these events for each Devin process.
-Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
+If the relay ignores or refuses a report from Devin or Grok and the chat continues, `skipSource` gives the reason.
+Look for `devin_report_skipped` or `grok_report_skipped`. The relay writes at most 256 such events per process.
+Each `skipSource` value is a fixed word. If a Devin or Grok chat fails, `errorOutputBytes` can give the size of the CLI error output, but no text.
+
+`grok_held_yield` means a Grok chat that waits for a tool result gave its place to another chat. The event has no fields.
+For Grok, `grok_guard_allowed` and `grok_guard_refused` record tool decisions.
+`grok_guard_failed` means the tool guard did not pass its test. `grok_guard_timeout` means the test took too long.
+`grok_model_confirmed` records the model that the chat confirms. `grok_model_differs` means the usage report lists a different model.
 
 Color behavior is controlled by three environment variables (all standard):
 `NO_COLOR`: disable color output; `FORCE_COLOR`: force color even when stderr

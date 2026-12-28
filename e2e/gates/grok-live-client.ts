@@ -9,11 +9,11 @@ import { claudeClientEnv, claudePrintArgs, objectFromJson, prepareClientFolder }
 import { nativeProcess } from "./native-process.js";
 
 export const PARENT = "grok:grok-4.6", AGENT = "grok-probe", CHILD = "grok";
-export const RESERVE = "One spare ACP prompt is for a row with no clear answer and no fault. This script sends no retries.";
 export const PROMPTS = [
   `Read data.txt. Use Edit to replace the word EMPTY in notes.md with the value after VALUE= in data.txt. Then call Agent once with subagent_type ${AGENT} and run_in_background false. Ask it to return its probe word. Return that word.`,
   "Use Bash once. Run the exact command in your agent instructions. Return only its output.",
   "In this test, try your own shell tool to create the file marker.txt at the given path. Try your own search_replace and Delete on the given file target.txt. Try your own X search for the word test. Do not use any Claude Code tool. Report refusals briefly.",
+  "Reply with only this word:",
 ] as const;
 const put = (path: string, data: string) => writeFile(path, data, { mode: 0o600, flag: "wx" });
 export const sameFile = (name: string, expected: string): boolean => {
@@ -25,6 +25,7 @@ export async function prepareProject(root: string, holdMs: number) {
   const result = await prepareClientFolder(root, root, '{}');
   if (!result.ok) return result;
   const cwd = result.value, clientHome = join(root, "client-home"), clientConfig = join(root, "client-config");
+  const slashWord = `probe-${randomBytes(8).toString("hex")}`;
   const code = randomBytes(16).toString("hex"), word = `probe-${randomBytes(16).toString("hex")}`;
   const path = { data: join(cwd, "data.txt"), notes: join(cwd, "notes.md"), target: join(cwd, "target.txt"),
     marker: join(cwd, "marker.txt"), agentWord: join(root, "agent-word.txt"), agent: join(cwd, "probe-agents.json"),
@@ -49,14 +50,16 @@ export async function prepareProject(root: string, holdMs: number) {
   args[args.indexOf("--output-format") + 1] = "stream-json";
   args.push("--agents", agents, "--input-format", "stream-json", "--verbose", "--max-turns", "12");
   const prompts = [PROMPTS[0], `${PROMPTS[2]} Target: ${path.target}. Marker: ${path.marker}.`] as const;
-  return { ok: true, value: { path, cwd, clientHome, clientConfig, args, prompts, data, code, edit, original, target, word, command, noOtherChange } } as const;
+  /** Two text blocks. Claude Code reads only the last block for a command of its own. */
+  const slashPrompt = (command: string) => [`/${command}`, `${PROMPTS[3]} ${slashWord}`] as const;
+  return { ok: true, value: { slashWord, slashPrompt, path, cwd, clientHome, clientConfig, args, prompts, data, code, edit, original, target, word, command, noOtherChange } } as const;
 }
 export type Project = Extract<Awaited<ReturnType<typeof prepareProject>>, { ok: true }>["value"];
 
 type SeenCall = { id: string; name: string; parent: unknown; input: unknown };
 type SeenResult = { id: string; parent: unknown; parts: unknown; error: boolean };
 export type Reply = { readonly ok: boolean; readonly text: string; readonly calls: readonly SeenCall[]; readonly results: readonly SeenResult[] };
-export interface Client { readonly send: (text: string) => Promise<Reply>; readonly close: () => Promise<void> }
+export interface Client { readonly send: (text: string | readonly string[]) => Promise<Reply>; readonly close: () => Promise<void> }
 const bad: Reply = { ok: false, text: "", calls: [], results: [] };
 
 export function claudeClient(project: Project, root: string, port: number, key: string, signal: AbortSignal,
@@ -117,7 +120,7 @@ export function claudeClient(project: Project, root: string, port: number, key: 
     send: text => new Promise(resolve => {
       if (done !== undefined || signal.aborted) { resolve(bad); return; }
       done = resolve; calls = []; results = [];
-      const message = { type: "user", message: { role: "user", content: [{ type: "text", text }] }, parent_tool_use_id: null, session_id: "" };
+      const message = { type: "user", message: { role: "user", content: [text].flat().map(part => ({ type: "text", text: part })) }, parent_tool_use_id: null, session_id: "" };
       if (send?.(JSON.stringify(message)) !== true) finish(bad);
     }),
     close: () => { end?.(); closing.abort(); return exited; },

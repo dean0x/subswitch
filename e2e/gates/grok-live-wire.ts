@@ -3,7 +3,7 @@ import { isRpcId, isToolReportLike, parseRpc, toolCallId } from "../../src/acp-r
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { grokProfile } from "../../src/grok-profile.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { ownToolName, safeName, spareRefusals } from "./grok-live-facts.js";
+import { ownToolName, safeName, SLASH_COMMANDS, spareRefusals } from "./grok-live-facts.js";
 
 type Budget = ReturnType<typeof createBudget>;
 type Stop = (cause: "unread_frame" | "output_limit" | "own_tool" | "guard_missing") => void;
@@ -11,13 +11,23 @@ type Meter = ReturnType<Budget["begin"]>;
 export type Turn = { readonly chat: number; readonly at: number; readonly meter: Meter;
   elapsed: number; keys: string[]; exact: number | null; ended: boolean; readonly attempted: string[]; readonly refused: string[];
   /** The names of the own calls whose failed report had text. The text itself is not kept. */
-  readonly failedWithText: string[] };
+  readonly failedWithText: string[];
+  /** The calls of a client tool that a report ended as completed. */
+  readonly bridged: Set<string>;
+  /** The text of the prompt starts with `/`. The text itself is not kept. */
+  readonly slash: boolean };
 const toolName = (call: ObjectValue) => object(object(call._meta)?.["x.ai/tool"])?.name ?? call.title;
+const startsWithSlash = (parts: unknown): boolean => {
+  const text = Array.isArray(parts) ? object(parts[0])?.text : undefined;
+  return typeof text === "string" && text.startsWith("/");
+};
 
 export const wireEvidence = (budget: Budget, stop: Stop) => {
   const turns: Turn[] = [];
   const modelRequests = new Set<number>();
   const running = new Map<number, Turn>();
+  /** The commands of Grok itself that the first chat listed, only names of the fixed list. */
+  const commands = new Set<string>();
   const guard = (chat: number | undefined, refused: boolean, name: unknown) => {
     const turn = chat === undefined ? undefined : running.get(chat);
     if (turn === undefined) { stop("guard_missing"); return; }
@@ -36,6 +46,12 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const params = object(row.params), update = object(params?.update);
         if (update === undefined || typeof update.sessionUpdate !== "string") { stop("unread_frame"); return; }
         const kind = update.sessionUpdate;
+        if (kind === "available_commands_update" && chat === 1 && Array.isArray(update.availableCommands)) {
+          for (const item of update.availableCommands) {
+            const name = object(item)?.name;
+            if (SLASH_COMMANDS.some(known => known === name)) commands.add(String(name));
+          }
+        }
         if (!isToolReportLike(kind)) return;
         if (ended || active === undefined || active.chat !== chat || params?.sessionId !== foreign) { stop("unread_frame"); return; }
         const key = toolCallId(update.toolCallId), prior = key === undefined ? undefined : calls.get(key);
@@ -50,7 +66,10 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const named = classification !== "client" && toolName(parts) !== undefined && !partial.awaitsInput(parts, bridge);
         const own = prior?.own ?? (named ? ownToolName(toolName(parts)) : undefined);
         calls.set(key, { parts, failed, own });
-        if (classification === "client" && own === undefined) return;
+        if (classification === "client" && own === undefined) {
+          if (update.status === "completed") active.bridged.add(key);
+          return;
+        }
         const hasText = update.rawOutput != null || update.content != null;
         // A failed report can have the text of the refusal. The end of the prompt demands that refusal.
         if (failed && hasText) active.failedWithText.push(own ?? ownToolName(toolName(parts)));
@@ -111,12 +130,12 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         if (meter === undefined) return false;
         ended = false; calls.clear(); id = row.id; foreign = params.sessionId;
         const turn: Turn = { chat, at: performance.now(), meter, elapsed: 0, keys: [], exact: null, ended: false, attempted: [], refused: [],
-          failedWithText: [] };
+          failedWithText: [], bridged: new Set(), slash: startsWithSlash(params.prompt) };
         running.set(chat, turn);
         turns.push(turn);
       }
       return Reflect.apply(write, child.stdin, [chunk, ...args]) === true;
     };
   };
-  return { attach, guard, turns, modelRequests };
+  return { attach, guard, turns, modelRequests, commands };
 };

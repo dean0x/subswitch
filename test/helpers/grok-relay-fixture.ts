@@ -1,19 +1,20 @@
 /** A relay on this machine with the fake `grok` program. It can start no other program than the fake and `/bin/sh`. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import type { CliSpawn } from "../../src/cli-process.js";
 import { resolveConfigCandidates } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
+import { GROK_ERRORS } from "../../src/grok-errors.js";
 import { grokGuardFiles } from "../../src/grok-guard.js";
 import { createConsoleLogger } from "../../src/logger.js";
 import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { cleanUp } from "./clean-up.js";
-import { writeFakeGrok, type GrokFakeOptions, type GrokFakeRecord } from "./grok-fake-acp.js";
+import { writeFakeGrok, type GrokFakeGate, type GrokFakeOptions, type GrokFakeRecord, type GrokFakeStep } from "./grok-fake-acp.js";
 import { hideHostPrograms } from "./host-programs.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -34,11 +35,11 @@ const unlock = async (path: string, depth: number): Promise<void> => {
 
 export interface Block { readonly type: string; readonly text?: string; readonly id?: string; readonly name?: string; readonly input?: unknown }
 export interface Reply { readonly status: number; readonly content: readonly Block[]; readonly error: string | undefined; readonly stop: unknown;
-  readonly retry: string | null }
+  readonly retry: string | null; readonly wait: string | null }
 const readReply = async (response: Response): Promise<Reply> => {
   const body = object(await response.json()), message = object(body?.error)?.message;
   return { status: response.status, content: (body?.content ?? []) as readonly Block[], stop: body?.stop_reason,
-    retry: response.headers.get("x-should-retry"), error: typeof message === "string" ? message : undefined };
+    retry: response.headers.get("x-should-retry"), wait: response.headers.get("retry-after"), error: typeof message === "string" ? message : undefined };
 };
 export const textOf = (reply: Reply): string => reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join("");
 export const callsOf = (reply: Reply): readonly Block[] => reply.content.filter(block => block.type === "tool_use");
@@ -76,6 +77,8 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   await mkdir(bin, { mode: 0o700 });
   cleanUp(t, async () => { await unlock(dir, 0); await rm(dir, { recursive: true, force: true }); });
   const program = await writeFakeGrok(bin, options.fake);
+  cleanUp(t, () => assert.rejects(access(program.networkRefusals), { code: "ENOENT" },
+    "The fake Grok program attempted a connection outside this machine"));
   t.after(hideHostPrograms());
   const children: ChildProcess[] = [];
   const programs: ChildProcess[] = [];
@@ -125,12 +128,16 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
       ...(signal === undefined ? {} : { signal }),
       body: JSON.stringify({ model: id, stream: false, max_tokens: 64, messages: [{ role: "user", content: "hello" }], ...extra }) }));
   const advance = (ms: number) => { now += ms; };
+  const chatDir = async (): Promise<string> => {
+    const session = requestsOf(await program.records(), "session/new").at(-1);
+    const cwd = object(session?.["params"])?.cwd;
+    assert.ok(typeof cwd === "string" && cwd.startsWith(`${dir}/`), "The chat folder is outside the folder of the test");
+    return dirname(cwd);
+  };
+  const release = async (gate: GrokFakeGate) => writeFile(join(await chatDir(), "tmp", gate), "");
   /** The two keys of the newest chat, as the files of its hooks hold them. */
   const guardKeys = async (): Promise<readonly string[]> => {
-    const session = requestsOf(await program.records(), "session/new").at(-1);
-    const cwd = (session?.["params"] as { cwd: string }).cwd;
-    assert.ok(cwd.startsWith(`${dir}/`), "The chat folder is outside the folder of the test");
-    const { curl, reply } = grokGuardFiles(join(dirname(cwd), "plugin"));
+    const { curl, reply } = grokGuardFiles(join(await chatDir(), "plugin"));
     const secret = /^header = "[^:"]+: ([^"]+)"$/mu.exec(await readFile(curl, "utf8"))?.[1];
     assert.ok(secret !== undefined);
     return [secret, (await readFile(reply, "utf8")).trim()];
@@ -138,11 +145,29 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   /** Put a program with a sign-in in the place of the first one. */
   const signIn = async () => { await writeFakeGrok(bin, { ...options.fake, signedOut: false }); };
   return { dir, state: join(dir, "subswitch"), port, server, deps, logs, post, fetch: fetchPath, writeUser, advance, close,
-    records: program.records, programs, children, project, guardKeys, signIn,
+    records: program.records, programs, children, project, chatDir, release, guardKeys, signIn,
     /** Post after the time at which the relay reads the config files again. */
     later: (...args: Parameters<typeof post>) => { advance(1_000); return post(...args); },
   };
 }
+
+export type GrokRelay = Awaited<ReturnType<typeof grokRelay>>;
+export const relay = (t: TestContext, turns: readonly (readonly GrokFakeStep[])[], fake: GrokFakeOptions = {}) =>
+  grokRelay(t, { fake: { turns, ...fake } });
+/** The history of the client after a reply, and then its next message. */
+export const next = (history: readonly object[], reply: Reply, content: string | readonly object[]): object[] =>
+  [...history, { role: "assistant", content: reply.content }, user(content)];
+export const idOf = (reply: Reply): string => callsOf(reply)[0]?.id ?? "";
+export const failedWith = (reply: Reply, code: keyof typeof GROK_ERRORS): void => {
+  const { status, text, headers }: { status: number; text: string; headers: Readonly<Record<string, string>> } = GROK_ERRORS[code];
+  assert.deepEqual([reply.status, reply.error, reply.retry, reply.wait],
+    [status, text, headers["x-should-retry"] ?? null, headers["retry-after"] ?? null]);
+};
+export const results = (records: readonly GrokFakeRecord[]) => records.filter(record => record.kind === "result");
+export const hooks = (records: readonly GrokFakeRecord[]) =>
+  records.filter(record => record.kind === "hook" && record["event"] === "PreToolUse");
+export const read = { do: "call", tool: "Read", input: { path: "a" } } as const;
+export const run = { do: "call", tool: "Bash", input: { command: "b" } } as const;
 
 export const ended = (child: ChildProcess): boolean => child.signalCode !== null || child.exitCode !== null;
 const killGroup = (pid: number): void => {

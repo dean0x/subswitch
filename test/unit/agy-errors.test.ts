@@ -60,6 +60,8 @@ it("defines hard limits for the ACP, MCP, tool, and retry boundaries", () => {
     maxMcpSessionsPerCapability: 1,
     processStartCheckMs: 2_000,
     processGroupCheckIntervalMs: 1_000,
+    processGroupCloseIntervalMs: 20,
+    processGroupCloseChecks: 20,
     startRetryDelayMs: 30_000,
   });
 });

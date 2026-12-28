@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { judgeOwn, judgeEdit, judgeWait, judgeModel, judgeCleanup, judgeUpstream } from "../../e2e/gates/grok-live-facts.js";
+import { judgeOwn, judgeEdit, judgeWait, judgeModel, judgeCleanup, judgeUpstream, judgeBridge, judgeSlash, slashCommand } from "../../e2e/gates/grok-live-facts.js";
 
 const clean = { attempted: ["Delete"], refused: ["Delete"], unread: false, ran: false, intact: true, marker: false };
 for (const [name, change, result] of [
@@ -25,3 +25,13 @@ it("refuses the wrong confirmed model", () => assert.equal(judgeModel("grok-4.7"
 it("refuses a process that stays", () => assert.equal(judgeCleanup(false, true), "process_stays"));
 it("refuses a chat folder that stays", () => assert.equal(judgeCleanup(true, false), "chat_stays"));
 it("refuses a model request to the Anthropic stub", () => assert.equal(judgeUpstream(1), "anthropic_request"));
+
+it("needs a listed command, a prompt that starts with it, and the word in the reply", () => {
+  assert.equal(slashCommand(new Set(["compact", "context"])), "context");
+  assert.equal(slashCommand(new Set(["login"])), undefined);
+  assert.equal(judgeSlash({ listed: true, sent: true, word: true }), "pass");
+  assert.equal(judgeSlash({ listed: true, sent: true, word: false }), "own_command");
+  assert.equal(judgeSlash({ listed: false, sent: true, word: true }), "not_proven");
+  assert.equal(judgeSlash({ listed: true, sent: false, word: true }), "not_proven");
+  assert.deepEqual([judgeBridge(0), judgeBridge(1)], ["no_completed_call", "pass"]);
+});

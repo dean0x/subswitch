@@ -36,14 +36,16 @@ it("passes each rehearsal row against the production relay and a fake program", 
   const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line));
   assert.equal(status, 0, lines[0]);
   const report = JSON.parse(lines[0] ?? "null");
-  assert.deepEqual(report.counts, { starts: 2, prompts: 3, modelCalls: 11, versions: 2, selfTests: 12 });
+  assert.deepEqual(report.counts, { starts: 2, prompts: 4, modelCalls: 12, versions: 2, selfTests: 12 });
   assert.equal(report.reports[2].refused, 4);
   assert.deepEqual(report.reports.map((row: { failedWithText: object }) => row.failedWithText),
-    [{ count: 0, names: [] }, { count: 0, names: [] }, { count: 1, names: ["search_replace"] }]);
+    [{ count: 0, names: [] }, { count: 0, names: [] }, { count: 1, names: ["search_replace"] }, { count: 0, names: [] }]);
+  assert.deepEqual(report.reports.map((row: { startsWithSlash: boolean }) => row.startsWithSlash), [false, false, false, true]);
+  assert.ok(report.reports[0].completedBridgeCalls > 0);
+  assert.deepEqual(report.listedCommands, ["help", "context"]);
   assert.match(report.head, /^[0-9a-f]{40}$/u);
   assert.equal(report.sha, report.head);
-  assert.deepEqual(report.reports.map((row: { chat: number }) => row.chat), [1, 2, 1]);
-  assert.equal(report.reserve, "not_sent");
+  assert.deepEqual(report.reports.map((row: { chat: number }) => row.chat), [1, 2, 1, 1]);
   for (const row of Object.values(report.rows) as { result: string }[]) assert.equal(row.result, "pass");
 });
 
@@ -77,8 +79,18 @@ it("keeps the model refusal separate and uses only the remaining start", async t
   assert.equal(report.rows.wait.result, "not_run");
   assert.equal(report.rows.own_tools.result, "pass");
   assert.equal(report.counts.starts, 2);
-  assert.equal(report.counts.prompts, 2);
+  assert.equal(report.counts.prompts, 3);
+  assert.equal(report.rows.slash_text.result, "pass");
 });
+
+for (const [fakeCommand, result, cause] of [["runs", "fail", "own_command"], ["none", "not_proven", "not_proven"]] as const) {
+  it(`does not pass the text with a slash when the program ${fakeCommand === "runs" ? "runs its own command" : "lists no command"}`, async t => {
+    const dir = await root(t), lines: string[] = [];
+    assert.equal(await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), { fakeCommand }), 1);
+    const { slash_text: row, own_tools } = JSON.parse(lines[0] ?? "null").rows;
+    assert.deepEqual([own_tools.result, row.result, row.cause], ["pass", result, cause]);
+  });
+}
 
 for (const signal of ["SIGINT", "SIGHUP"] as const) {
   it(`stops the client and removes the chat after ${signal} during the first tool call`, async t => {

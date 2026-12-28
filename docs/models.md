@@ -86,7 +86,7 @@ It makes no network calls, reads no credentials, and starts no provider program.
 subswitch models --json | jq .models[].id
 ```
 
-**Claude Code schema** (`schemaVersion: 1`, with an abbreviated `models` array):
+**Claude Code schema** (`schemaVersion: 1`). This example shortens the `models` array.
 
 ```json
 {
@@ -103,7 +103,10 @@ subswitch models --json | jq .models[].id
     { "id": "together", "displayName": "Together", "routing": "registry" },
     { "id": "kimi", "displayName": "Kimi", "routing": "registry" },
     { "id": "gemini", "displayName": "Gemini", "routing": "registry", "state": "removed" },
-    { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry", "state": "removed" }
+    { "id": "cursor", "displayName": "Cursor CLI", "routing": "registry", "state": "removed" },
+    { "id": "agy", "displayName": "agy", "routing": "registry", "state": "on", "modelCount": 12 },
+    { "id": "devin", "displayName": "Devin CLI", "routing": "registry", "state": "on", "modelCount": 7 },
+    { "id": "grok", "displayName": "Grok", "routing": "registry", "state": "on", "modelCount": 3 }
   ],
   "models": [
     {
@@ -140,17 +143,21 @@ subswitch models --json | jq .models[].id
       "status": "on",
       "reason": "ok"
     }
-  ]
+  ],
+  "devin": { "qualifier": "devin:", "state": "on", "modelCount": 7, "families": ["swe", "fable", "opus", "sonnet", "gemini", "gpt", "claude"] },
+  "grok": { "qualifier": "grok:", "state": "on", "modelCount": 3, "families": ["grok-4.7", "grok-4.6", "grok-4.5"] }
 }
 ```
 
 **Field notes**:
 
-- `schemaVersion` is an integer. A change that breaks compatibility increases it.
+- `schemaVersion` is an integer. A change that breaks compatibility can increase it.
+  The Cursor route removal dropped the top-level `cursor` field but kept `schemaVersion: 1`.
+  A missing `cursor` field does not mean the CLI is older.
   For the default or `--client claude-code` output, check `schemaVersion === 1` first.
+  Check that a provider field is present before you use it.
 - `modelRedirects` is a newer key in schema 1. If it is absent, the CLI is an older version.
   Check for the key before use. Do not treat a missing `modelRedirects` key as an empty list.
-- The report has no `cursor` field. Older versions have one.
 - `configPath` is a local path. Do not publish it.
 - `gen` is an integer tuple (`[5, 6]`), not a string (`"5.6"`). Use it to compare generations as numbers.
   The report omits `gen` when the registry does not give a generation.
@@ -165,7 +172,9 @@ subswitch models --json | jq .models[].id
   The Gemini and Cursor providers have `state: "removed"`. The Gemini models have `routable: false`. The report has no Cursor models.
   The `agy` provider reports route state, not sign-in or readiness.
   The Devin provider reports route state and family count. When on, the top-level `devin` object lists the compiled families.
-  The `grok` provider reports route state and model count. When on, the top-level `grok` object lists the three model IDs.
+  The `grok` provider reports route state and model count.
+  When the route is on, the top-level `grok` object has `qualifier`, `state`, `modelCount` and `families`.
+  The `families` array holds the three model IDs. When the route is off, the top-level `grok` object is absent.
   `fallbackProvider: "anthropic"` names the default passthrough destination. It has no entries in `models`.
   For Z.ai and Ollama, use `subswitch models --json --schema-version 4`. Schema 1 omits these providers.
 - `aliases[].source` is `"derived"` for family aliases from the registry, or
@@ -224,11 +233,14 @@ subswitch models --json --schema-version 4
 
 Schema 4 accepts only the Claude Code client, which is the default. It returns one compact JSON line.
 It uses the compiled catalog, local config, and the saved Ollama snapshot for the configured address.
-It does not read sign-in data, start a provider, or make network calls. Schema 1 keeps its format.
+It does not read sign-in data, start a provider, or make network calls.
 
 - `providers` lists the qualifiers and config enablement. Kimi shows `enabled: true` in auto mode.
-  Gemini and Cursor show `enabled: false` and `state: "removed"`. Gemini rows have `picker: false`. Cursor has no rows.
-  Grok shows its state and model count. In auto mode, it is on. When on, `families` has its three models with a context window of 256000 and `unknown` billing.
+  Gemini and Cursor show `enabled: false` and `state: "removed"`. Gemini rows have `picker: false`. Cursor has no rows in `families`.
+  Grok reports `state: "on"` and `modelCount: 3` in auto mode.
+  When the route is on, `families` has four Grok rows: `grok` for the default model and one row for each of the three versions.
+  The `grok` and `grok:grok-4.7` rows both resolve to `grok-4.7`.
+  Each Grok row has `contextWindow: 256000` and `billing: "unknown"`.
   Ollama reports an opaque `endpointId` and a `snapshotRevision`. The revision is `null` if Ollama is off or no valid snapshot exists.
 - `families` includes family winners and models without a family, including all six Together models.
   `modelLine` is the name to put on a Claude Code `model:` line for a picker entry.

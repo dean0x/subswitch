@@ -2,25 +2,32 @@ import type { AcpConversationError } from "./acp-conversation.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
 import { GROK_DEFAULT_HOLD_MS, GROK_MIN_VERSION } from "./grok-contract.js";
-import { isGrokModelId } from "./grok-models.js";
+import { GROK_MODEL_QUALIFIER, isGrokModelId } from "./grok-models.js";
 import { GROK_EVENTS as event } from "./provider-events.js";
 
 const NO_RETRY = { "x-should-retry": "false" } as const;
+/** Claude Code sends the request again after this time. Its tries continue past the 2 minutes after which a chat can give its place. */
+const TRY_AGAIN = { "retry-after": "15" } as const;
 const WAIT_SECONDS = ACP_FIXED_LIMITS.startRetryDelayMs / 1_000;
-const TOO_MANY_CHATS = "Subswitch runs at most 8 Grok chats at the same time. Wait for one to end, or raise "
-  + "`providers.grok.maxActivePrompts` and `maxLiveProcesses`.";
+// `subswitch restart` keeps a relay of the same version, so it does not apply a changed setting.
+const RESTART = "Then run `subswitch stop` and `subswitch serve --detach`. "
+  + "With Devflow, run `devflow proxy --disable` and `devflow proxy --enable`.";
+const TOO_MANY_CHATS = "All places for Grok chats are in use. Send your message again later. "
+  + "A chat that waits for a tool result can give its place after 2 minutes. "
+  + `For more places, raise \`providers.grok.maxActivePrompts\` and \`providers.grok.maxLiveProcesses\`. ${RESTART}`;
 const NO_REPLY = "Grok did not return a reply. Check your Grok usage limit.";
 
 type GrokErrorEntry = AnthropicError & {
   readonly event: (typeof event)[keyof typeof event];
-  readonly headers: typeof NO_RETRY;
+  readonly headers: typeof NO_RETRY | typeof TRY_AGAIN;
   readonly text: string;
 };
 
-const row = <S extends number>(status: S, name: GrokErrorEntry["event"], text: string): GrokErrorEntry & { readonly status: S } =>
-  ({ status, type: upstreamStatusToAnthropicError(status).type, event: name, headers: NO_RETRY, text });
+const row = <S extends number>(status: S, name: GrokErrorEntry["event"], text: string,
+  headers: GrokErrorEntry["headers"] = NO_RETRY): GrokErrorEntry & { readonly status: S } =>
+  ({ status, type: upstreamStatusToAnthropicError(status).type, event: name, headers, text });
 
-/** Fixed texts for HTTP and SSE. No text of the program is in a reply, and no reply permits an automatic second run. */
+/** Fixed texts for HTTP and SSE. No text of the program is in a reply. Only a refusal before a start or a prompt permits an automatic retry. */
 export const GROK_ERRORS = {
   bad_id: row(400, event.badModelId, "This route has only Grok models."),
   route_off: row(400, event.routeOff, "Grok is not turned on. Set `providers.grok.enabled` to `true`."),
@@ -45,7 +52,7 @@ export const GROK_ERRORS = {
     `This tool call took longer than the time limit (${GROK_DEFAULT_HOLD_MS / 1_000} s by default), with its permission prompt. Send your message again. Start long work in the background.`),
   builtin_tool_blocked: row(409, event.builtinToolBlocked,
     "Grok used one of its own tools, outside the permissions of Claude Code. Subswitch stopped the chat. Send a new message to continue."),
-  model_unavailable: row(409, event.modelUnavailable, "Grok did not list this model."),
+  model_unavailable: row(409, event.modelUnavailable, "Grok did not confirm the model for this chat."),
   request_already_failed: row(409, event.requestAlreadyFailed, "This request failed in an earlier reply."),
   no_valid_call: row(409, event.acpProtocol, "Grok ended the turn with no text and no valid tool call. Send a new message."),
   prompt_too_large: row(413, event.promptTooLarge, "The prompt exceeds the Grok prompt size limit."),
@@ -53,8 +60,8 @@ export const GROK_ERRORS = {
     "A tool result is larger than 1 MiB. Go back with `/rewind` and ask for a smaller part."),
   quota: row(429, event.quota, NO_REPLY),
   empty_reply: row(429, event.quota, NO_REPLY),
-  busy: row(429, event.busy, TOO_MANY_CHATS),
-  process_cap: row(429, event.processCap, TOO_MANY_CHATS),
+  busy: row(503, event.busy, TOO_MANY_CHATS, TRY_AGAIN),
+  process_cap: row(503, event.processCap, TOO_MANY_CHATS, TRY_AGAIN),
   conversation_cap: row(429, event.conversationCap, "Subswitch has reached the limit for Grok conversations."),
   conversation_busy: row(429, event.conversationBusy, "This Grok conversation already has a request in progress."),
   eviction_pending: row(429, event.evictionPending, "Subswitch did not start Grok because cleanup did not finish."),
@@ -75,7 +82,9 @@ export const GROK_ERRORS = {
     `Subswitch could not start Grok. Subswitch can try again after ${WAIT_SECONDS} seconds.`),
   controls_unavailable: row(503, event.controlsUnavailable, "Subswitch could not set up the required Grok tool controls."),
   guard_failed: row(503, event.guardFailed,
-    "The tool guard of Subswitch does not work on this computer, so Grok did not start. Run `subswitch doctor`."),
+    "The tool guard did not pass its test. Grok did not start. Run `subswitch doctor` to check that the required programs are present."),
+  guard_timeout: row(503, event.guardTimeout,
+    "The test of the Grok tool guard took too long. Grok did not start. Send your message again."),
   hooks_unconfirmed: row(503, event.hooksUnconfirmed,
     "Grok did not load the tool guard of Subswitch. Your message was not sent. Your organization can turn off Grok hooks."),
   tool_list_unknown: row(503, event.toolListUnknown,
@@ -83,9 +92,12 @@ export const GROK_ERRORS = {
   state_in_repository: row(503, event.stateInRepository,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."),
   binary_missing: row(503, event.binaryMissing,
-    "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install Grok Build, or set `providers.grok.binaryPath`."),
+    "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. "
+    + `Install Grok Build. If it is installed, set \`providers.grok.binaryPath\` to its absolute path. ${RESTART}`),
   launcher_unverified: row(503, event.launcherUnverified,
-    "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access."),
+    "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access. "
+    + "Subswitch can refuse a `grok` on `PATH` in a git repository. "
+    + `If you trust the program, set \`providers.grok.binaryPath\` to its absolute path. ${RESTART}`),
   version_unsupported: row(503, event.versionUnsupported,
     `This route needs Grok ${GROK_MIN_VERSION.join(".")} or later. Update Grok, wait ${WAIT_SECONDS} seconds, then send your message again.`),
   version_untested: row(503, event.versionUntested, "This route has no test for this Grok version. Update Subswitch."),
@@ -121,6 +133,6 @@ export const grokErrorReply = (failure: GrokReplyFailure): GrokErrorEntry => {
   const entry = GROK_ERRORS[failure.code];
   if (failure.code !== "model_unavailable" || !isGrokModelId(failure.model)) return entry;
   const names = listedModels(failure.listed ?? [], failure.listedId);
-  const offered = names.length === 0 ? "" : ` Listed models: ${names.join(", ")}.`;
-  return { ...entry, text: `Grok did not list ${failure.model}.${offered}` };
+  const offered = names.length === 0 ? "" : ` Listed models: ${names.map(id => `${GROK_MODEL_QUALIFIER}${id}`).join(", ")}.`;
+  return { ...entry, text: `Grok did not confirm the model ${failure.model} for this chat.${offered}` };
 };

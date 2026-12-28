@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { utimesSync } from "node:fs";
 import { join } from "node:path";
-import { it, type TestContext } from "node:test";
+import { it } from "node:test";
 import { GROK_ERRORS } from "../../src/grok-errors.js";
 import { err } from "../../src/result.js";
 import { withChangedInput } from "../fixtures/changed-input.js";
-import type { GrokFakeOptions, GrokFakeRecord, GrokFakeStep } from "../helpers/grok-fake-acp.js";
-import { callsOf, ended, grokRelay, requestsOf, startsOf, textOf, toolRequest, toolResult, user,
-  type Reply } from "../helpers/grok-relay-fixture.js";
+import { callsOf, failedWith, grokRelay, hooks, idOf, next, read, relay, requestsOf, results, run, startsOf, textOf, toolRequest,
+  toolResult, user, type GrokRelay, type Reply } from "../helpers/grok-relay-fixture.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 it("PROVIDER-ISOLATION: a grok: turn goes only to the Grok route and reaches no other provider", async t => {
@@ -31,30 +29,6 @@ it("PROVIDER-ISOLATION: a grok: turn goes only to the Grok route and reaches no 
   assert.equal(prepared, 1);
   assert.equal(upstream.requests.length, 0);
 });
-
-const WAIT_STEPS = 400;
-/** Wait for a record of the program. The other side gives the signal, not a fixed delay. */
-const until = async (records: () => Promise<readonly GrokFakeRecord[]>, ready: (all: readonly GrokFakeRecord[]) => boolean) => {
-  for (let i = 0; i < WAIT_STEPS; i++) {
-    if (ready(await records())) return;
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  assert.fail("The program did not give the signal");
-};
-const relay = (t: TestContext, turns: readonly (readonly GrokFakeStep[])[], fake: GrokFakeOptions = {}) =>
-  grokRelay(t, { fake: { turns, ...fake } });
-/** The history of the client after a reply, and then its next message. */
-const next = (history: readonly object[], reply: Reply, content: string | readonly object[]): object[] =>
-  [...history, { role: "assistant", content: reply.content }, user(content)];
-const idOf = (reply: Reply): string => callsOf(reply)[0]?.id ?? "";
-const failedWith = (reply: Reply, code: keyof typeof GROK_ERRORS): void => {
-  assert.deepEqual([reply.status, reply.error, reply.retry], [GROK_ERRORS[code].status, GROK_ERRORS[code].text, "false"]);
-};
-const results = (records: readonly GrokFakeRecord[]) => records.filter(record => record.kind === "result");
-const hooks = (records: readonly GrokFakeRecord[]) =>
-  records.filter(record => record.kind === "hook" && record["event"] === "PreToolUse");
-const read = { do: "call", tool: "Read", input: { path: "a" } } as const;
-const run = { do: "call", tool: "Bash", input: { command: "b" } } as const;
 
 it("runs the program and the session in the private folder, never in the folder of the project", async t => {
   const f = await relay(t, [[{ do: "say", text: "one" }]]);
@@ -101,57 +75,6 @@ it("gives two calls of one window to the client together, and separate calls one
   assert.deepEqual(callsOf(second).map(call => call.name), ["Bash"]);
 });
 
-it("goes on after a lookup of tools and after a tool of the program that the guard refused", async t => {
-  const f = await relay(t, [[{ do: "lookup" }, { do: "lookup", end: "failed" },
-    { do: "own", name: "read_file", input: { path: "a" } }, { do: "say", text: "done" }]]);
-  const reply = await f.post(toolRequest);
-  assert.deepEqual([reply.status, textOf(reply)], [200, "done"]);
-  assert.deepEqual(hooks(await f.records()).map(record => [record["toolName"], record["denied"]]),
-    [["GetDynamicTools", false], ["GetDynamicTools", false], ["read_file", true]]);
-});
-
-const unguarded: readonly (readonly [string, GrokFakeStep])[] = [
-  ["with no record of the guard", { ...read, hook: false }],
-  ["with another input than the guard saw", { ...read, sends: { path: "b" } }],
-];
-for (const [label, step] of unguarded) {
-  it(`never gives the client a call ${label}, ends the chat and stops its process`, async t => {
-    const f = await relay(t, [[step, { do: "wait" }]]);
-    const reply = await f.post(toolRequest);
-    failedWith(reply, "controls_unavailable");
-    assert.deepEqual(callsOf(reply), []);
-    await f.close();
-    assert.deepEqual(f.programs.map(ended), [true]);
-  });
-}
-
-for (const end of ["completed", "unfinished"] as const) {
-  it(`ends the chat for a tool of the program with the end state ${end}`, async t => {
-    const f = await relay(t, [[{ do: "own", name: "run_terminal_command", input: { command: "true" }, end }, { do: "say", text: "done" }]]);
-    failedWith(await f.post(toolRequest), "builtin_tool_blocked");
-  });
-}
-
-it("ends the stream with an error if the last report names an own tool instead of a lookup", async t => {
-  const f = await relay(t, [[{ do: "say", text: "first" }, { do: "lookup", endTitle: "read_file" }, { do: "say", text: "last" }]]);
-  const response = await f.fetch("/v1/messages", { method: "POST",
-    body: JSON.stringify({ model: "grok:grok", stream: true, max_tokens: 64, messages: [user("hello")] }) });
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get("content-type") ?? "", /^text\/event-stream/);
-  const wire = await response.text();
-  assert.ok(wire.includes('"text":"first"') && wire.includes("event: error"), "The stream must start and then fail");
-  assert.ok(wire.includes(GROK_ERRORS.builtin_tool_blocked.text), "The error must name the tool restriction");
-  assert.ok(!wire.includes('"text":"last"') && !wire.includes("event: message_stop"), "No more text or success after a stop");
-  assert.deepEqual(hooks(await f.records()).map(record => record["denied"]), [false]);
-});
-
-it("gives the blocked-message text for a prompt that the program cancels by itself", async t => {
-  const f = await relay(t, [[{ do: "stop", reason: "cancelled" }]]);
-  const reply = await f.post();
-  failedWith(reply, "prompt_blocked");
-  assert.deepEqual(reply.content, []);
-});
-
 it("serves the selected model when the program confirms it in the reply metadata", async t => {
   const f = await relay(t, [[{ do: "say", text: "Selected model reply" }]], { confirmModel: true });
   const reply = await f.post({}, { id: "grok:grok-4.6" });
@@ -161,43 +84,12 @@ it("serves the selected model when the program confirms it in the reply metadata
 it("sends no prompt for a model that the program does not confirm, and names the other listed models", async t => {
   const f = await relay(t, [[{ do: "say", text: "no" }]]);
   const reply = await f.post({}, { id: "grok:grok-4.6" });
-  assert.deepEqual([reply.status, reply.error], [409, "Grok did not list grok-4.6. Listed models: grok-4.7."]);
+  assert.deepEqual([reply.status, reply.error], [409,
+    "Grok did not confirm the model grok-4.6 for this chat. Listed models: grok:grok-4.7."]);
   const records = await f.records();
   assert.equal(requestsOf(records, "session/prompt").length, 0);
   assert.deepEqual(requestsOf(records, "session/set_model").map(record => (record["params"] as { modelId: string }).modelId),
     ["grok-4.6"]);
-});
-
-it("sends no prompt with no start proof or no tool list that passes", async t => {
-  const cases: readonly (readonly [GrokFakeOptions, "hooks_unconfirmed" | "tool_list_unknown"])[] = [
-    [{ noStartHook: true }, "hooks_unconfirmed"],
-    [{ tools: null }, "tool_list_unknown"],
-    [{ listBeforeSession: true }, "tool_list_unknown"],
-    [{ tools: ["read_file", "new_tool"] }, "tool_list_unknown"],
-    [{ tools: ["read_file", "web_search"] }, "tool_list_unknown"],
-  ];
-  await Promise.all(cases.map(async ([fake, code]) => {
-    const f = await relay(t, [[{ do: "say", text: "no" }]], fake);
-    failedWith(await f.post(toolRequest), code);
-    assert.equal(requestsOf(await f.records(), "session/prompt").length, 0, JSON.stringify(fake));
-  }));
-});
-
-it("ends a running chat for a later tool list with an unknown name", async t => {
-  const f = await relay(t, [[{ do: "list", tools: ["read_file", "new_tool"] }, { do: "say", text: "no" }]]);
-  failedWith(await f.post(), "tool_list_changed");
-});
-
-it("does not start a program that changed after its check, and checks again for the next request", async t => {
-  let touched = 0;
-  const f = await grokRelay(t, { fake: { turns: [[{ do: "say", text: "one" }]] }, onSpawn: (file, args) => {
-    if (args[0] !== "--version" || touched++ > 0) return;
-    utimesSync(file, new Date(1_000), new Date(1_000));
-  } });
-  failedWith(await f.post(), "program_changed");
-  assert.equal(startsOf(await f.records()).length, 0);
-  const second = await f.post();
-  assert.deepEqual([second.status, textOf(second)], [200, "one"]);
 });
 
 it("answers a compaction after an idle chat and in place of a held tool result", async t => {
@@ -215,21 +107,6 @@ it("answers a compaction after an idle chat and in place of a held tool result",
   assert.equal(startsOf(await held.records()).length, 2);
 });
 
-it("cancels the prompt when the client leaves, and starts a new chat for the next message", async t => {
-  const f = await relay(t, [[{ do: "wait" }]]);
-  const abort = new AbortController();
-  const left = f.post({}, { signal: abort.signal }).then(() => "answered", () => "left");
-  await until(f.records, records => requestsOf(records, "session/prompt").length === 1);
-  abort.abort();
-  assert.equal(await left, "left");
-  await until(f.records, records => records.some(record => record.kind === "cancel"));
-  const second = f.post({ messages: [user("hello"), user("again")] }).then(() => "answered", () => "left");
-  await until(f.records, records => startsOf(records).length === 2 && requestsOf(records, "session/prompt").length === 2);
-  await f.close();
-  await second;
-  assert.deepEqual(f.programs.map(ended), [true, true]);
-});
-
 it("refuses the ninth chat and lets the eight others continue", async t => {
   const f = await relay(t, [[read, { do: "say", text: " done" }]]);
   const chats = Array.from({ length: 8 }, (_, index) => [user(`chat ${index}`)]);
@@ -242,6 +119,43 @@ it("refuses the ninth chat and lets the eight others continue", async t => {
   }));
   assert.deepEqual(second.map(textOf), Array<string>(8).fill("answer done"));
   assert.equal(startsOf(await f.records()).length, 8);
+});
+
+const onePlace = { fake: { turns: [[read, { do: "say", text: " done" }]] }, settings: { maxActivePrompts: 1, maxLiveProcesses: 1 } } as const;
+const counts = async (f: GrokRelay) => {
+  const records = await f.records();
+  return [startsOf(records).length, requestsOf(records, "session/prompt").length, results(records).length];
+};
+
+it("starts nothing for a refused chat, and the same request works one time when a place is free", async t => {
+  const f = await grokRelay(t, onePlace);
+  const first = await f.post(toolRequest);
+  const second = { ...toolRequest, messages: [user("second chat")] };
+  for (let i = 0; i < 2; i++) failedWith(await f.post(second), "process_cap");
+  assert.deepEqual(await counts(f), [1, 1, 0]);
+  assert.equal(textOf(await f.post({ ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first))]) })), "answer done");
+  assert.deepEqual(await counts(f), [1, 1, 1]);
+  const retry = await f.post(second);
+  assert.deepEqual([retry.status, callsOf(retry).length], [200, 1]);
+  assert.deepEqual(await counts(f), [2, 2, 1]);
+});
+
+it("keeps the tool result of a refused return, and the same request uses it one time", async t => {
+  const f = await grokRelay(t, onePlace);
+  const first = await f.post(toolRequest);
+  f.advance(120_000);
+  const other = await f.post({ ...toolRequest, messages: [user("other chat")] });
+  const back = { ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first))]) };
+  for (let i = 0; i < 2; i++) failedWith(await f.post(back), "process_cap");
+  assert.deepEqual(await counts(f), [2, 2, 0]);
+  await f.post({ ...toolRequest, messages: next([user("other chat")], other, [toolResult(idOf(other))]) });
+  assert.equal((await f.post(back)).status, 200);
+  assert.deepEqual(await counts(f), [3, 3, 1]);
+  const prompt = JSON.stringify(requestsOf(await f.records(), "session/prompt").at(-1));
+  assert.equal(prompt.split("tool_result").length - 1, 1);
+  // The result is used, so a copy of the request can not run it again.
+  assert.notEqual((await f.post(back)).status, 200);
+  assert.deepEqual(await counts(f), [3, 3, 1]);
 });
 
 const refusedResults: readonly (readonly [string, string | readonly object[], keyof typeof GROK_ERRORS])[] = [

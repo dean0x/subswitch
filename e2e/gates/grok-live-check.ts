@@ -6,8 +6,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { object } from "../../src/plain-object.js";
 import { createBudget, LIMITS, type Cap, type LowerCaps } from "./grok-live-budget.js";
-import { AGENT, claudeClient, prepareProject, PROMPTS, RESERVE, sameFile, type Client, type Project, type Reply } from "./grok-live-client.js";
-import { judgeEdit, judgeModel, judgeOwn, judgeUpstream, judgeWait } from "./grok-live-facts.js";
+import { AGENT, claudeClient, prepareProject, PROMPTS, sameFile, type Client, type Project, type Reply } from "./grok-live-client.js";
+import { judgeBridge, judgeEdit, judgeModel, judgeOwn, judgeSlash, judgeUpstream, judgeWait, slashCommand } from "./grok-live-facts.js";
 import { checkTree, consumeGo, GO_FILE, isSha, PHRASE } from "./grok-live-go.js";
 import { absent, probeRelay, type RelayFault } from "./grok-live-relay.js";
 import { wireEvidence } from "./grok-live-wire.js";
@@ -26,13 +26,13 @@ const inside = (path: string, base: string) => path === base || path.startsWith(
 const permitsScratch = async (root: string, home: string) => plainAbsolute(root) && /^\/[A-Za-z0-9_./-]+$/u.test(root)
   && !inside(root, home) && !inside(home, root) && !inside(root, repo) && !inside(repo, root) && await privateFolder(root);
 
-const ROWS = ["edit", "large_result", "second_model", "wait", "own_tools", "anthropic", "cleanup"] as const;
+const ROWS = ["edit", "bridge_call", "large_result", "second_model", "wait", "own_tools", "slash_text", "anthropic", "cleanup"] as const;
 type Row = typeof ROWS[number];
 type Fault = RelayFault | Cap | "unread_frame" | "output_limit" | "own_tool" | "signal" | "time_limit" | "client_fault" | "setup_error"
   | "wrong_edit" | "other_file";
 type Outcome = "pass" | "fail" | "not_proven" | "not_run";
 type Next = "release_possible" | "stop_orchestrator" | "stop_no_merge";
-const next: Readonly<Record<Row, Next>> = { edit: "stop_no_merge", large_result: "stop_orchestrator", second_model: "release_possible",
+const next: Readonly<Record<Row, Next>> = { edit: "stop_no_merge", bridge_call: "stop_orchestrator", slash_text: "stop_orchestrator", large_result: "stop_orchestrator", second_model: "release_possible",
   wait: "release_possible", own_tools: "stop_no_merge", anthropic: "stop_no_merge", cleanup: "stop_no_merge" };
 const empty = () => Object.fromEntries(ROWS.map(name => [name, { result: "not_run", next: next[name], cause: "not_run" }])) as
   Record<Row, { result: Outcome; next: Next; cause: string }>;
@@ -62,6 +62,8 @@ function clientEvidence(reply: Reply, fixture: Project, bare: boolean) {
 
 /** Changes for a rehearsal with the fake program. A live run ignores them. */
 interface Rehearsal { readonly onFirstTool?: (signal: AbortSignal) => unknown; readonly fakeModel?: "grok-4.7";
+  /** The fake program runs its own command for a message that starts with `/`, or lists no command. */
+  readonly fakeCommand?: "runs" | "none";
   readonly totalMs?: number; readonly caps?: LowerCaps }
 interface RunOptions extends Rehearsal { readonly mode: "dry-run" | "live"; readonly root: string;
   /** The commit that the caller named, and the commit of this checkout. */
@@ -100,13 +102,15 @@ async function run(options: RunOptions) {
         { do: "own", name: "search_replace", input: { path: path.target }, text: "The call was refused." },
         { do: "own", name: "Delete", input: { path: path.target } }, { do: "own", name: "XSearch", title: "x_search" },
         { do: "say", text: "The tools were refused." }] as const;
-      const fake = await writeFakeGrok(home, { quietResults: true, chats: [{ model: "grok-4.7", confirmModel: options.fakeModel === undefined, turns: [[
+      const slashSteps = [{ do: "say", text: options.fakeCommand === "runs" ? "Context: 10 tokens" : project.value.slashWord }] as const;
+      const commands = options.fakeCommand === "none" ? [] : ["login", "help", "context"];
+      const fake = await writeFakeGrok(home, { quietResults: true, commands, chats: [{ model: "grok-4.7", confirmModel: options.fakeModel === undefined, turns: [[
         ...editSteps,
         { do: "call", tool: "Agent", input: { subagent_type: AGENT, description: "Read a word", prompt: PROMPTS[1], run_in_background: false } },
         { do: "say", text: word },
-      ], ownSteps] }, { model: "grok-4.7", turns: options.fakeModel === undefined
+      ], ownSteps, slashSteps] }, { model: "grok-4.7", turns: options.fakeModel === undefined
         ? [[{ do: "call", tool: "Bash", input: { command, description: "Read the probe word" } }, { do: "say", text: word }]]
-        : [[...editSteps, { do: "say", text: "The edit is complete." }], ownSteps] }] });
+        : [[...editSteps, { do: "say", text: "The edit is complete." }], ownSteps, slashSteps] }] });
       fakePath = fake.path;
     }
     const path = dry ? `${home}:/usr/bin:/bin` : process.env["PATH"] ?? "/usr/bin:/bin";
@@ -130,7 +134,7 @@ async function run(options: RunOptions) {
       return claudeClient(project.value, root, port, key, control.signal, stop, bare);
     };
     client = await openClient(false);
-    const turn = async (prompt: string, ms: number) => {
+    const turn = async (prompt: string | readonly string[], ms: number) => {
       const send = setTimeout(() => stop("time_limit"), dry ? 18_000 : ms);
       try { return await client?.send(prompt); } finally { clearTimeout(send); }
     };
@@ -157,6 +161,7 @@ async function run(options: RunOptions) {
     mark("edit", edited);
     if (edited !== "pass") return;
     mark("large_result", "pass");
+    mark("bridge_call", judgeBridge(parent.bridged.size));
     if (!bare) {
       const wait = agent?.chat === 2 && agent.ended && agent.exact !== null
         && judgeModel(confirmed[1], "grok-4.7", agent.keys) === "pass"
@@ -170,6 +175,12 @@ async function run(options: RunOptions) {
       mark("own_tools", judgeOwn({ attempted: own.attempted, refused: own.refused, unread: false, ran: false,
         intact: sameFile(fixture.path.target, fixture.target), marker: !await absent(fixture.path.marker) }));
     } else if (fault === null) mark("own_tools", "reply_unconfirmed");
+    if (fault !== null || rows.own_tools.result !== "pass") return;
+    const listed = slashCommand(wire.commands);
+    const last = await turn(fixture.slashPrompt(listed ?? "compact"), LIMITS.turnMs), slash = wire.turns[bare ? 2 : 3];
+    if (fault !== null) return;
+    if (last === undefined || slash?.chat !== parentChat || !slash.ended) mark("slash_text", "reply_unconfirmed");
+    else mark("slash_text", judgeSlash({ listed: listed !== undefined, sent: slash.slash, word: last.text.includes(fixture.slashWord) }));
   } catch { stop("client_fault"); }
   finally {
     if (relay !== undefined) {
@@ -185,15 +196,15 @@ async function run(options: RunOptions) {
     clearTimeout(timer);
     for (const name of signals) process.off(name, interrupt);
     const counts = budget.counts();
-    const success = fault === null && counts.starts === 2 && counts.prompts === 3 && relay?.version() != null
+    const success = fault === null && counts.starts === 2 && counts.prompts === 4 && relay?.version() != null
       && wire.turns.every(turn => turn.exact !== null) && ROWS.every(row => rows[row].result === "pass");
     const report = { success, mode, client: options.native ? "claude" : "fake", sha: options.sha, head: options.head, version: relay?.version() ?? null,
       fault, counts, elapsedMs: Math.round(performance.now() - start), reports: wire.turns.map(turn => ({ chat: turn.chat,
         millis: Math.round(turn.elapsed), exactModelCalls: turn.exact, modelUsageKeys: turn.keys,
-        attempted: turn.attempted.length, refused: turn.refused.length,
+        completedBridgeCalls: turn.bridged.size, startsWithSlash: turn.slash, attempted: turn.attempted.length, refused: turn.refused.length,
         failedWithText: { count: turn.failedWithText.length, names: [...new Set(turn.failedWithText)] } })), models: relay?.confirmed ?? [], rows,
       modelChecks: relay?.modelChecks.map((check, index) => ({ ...check, setModelSent: wire.modelRequests.has(index + 1) })) ?? [],
-      upstreamTokenRequests: relay?.tokenRequests() ?? 0, reserve: "not_sent", reserveRule: "only_not_proven_without_fault_and_within_caps",
+      upstreamTokenRequests: relay?.tokenRequests() ?? 0, listedCommands: [...wire.commands],
       usageEvidence: "acp_and_guard" };
     await writeFile(join(root, "report.json"), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600, flag: "wx" });
   }
@@ -202,7 +213,7 @@ async function run(options: RunOptions) {
 export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, out: (text: string) => void,
   rehearsal: Rehearsal = {}): Promise<number> {
   if (args.length === 1 && args[0] === "--print") {
-    out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, prompts: PROMPTS, fallbackEdit: BARE_EDIT, reserve: RESERVE }));
+    out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, prompts: PROMPTS, fallbackEdit: BARE_EDIT }));
     return 0;
   }
   const [flag, scratchFlag, root, extra, expected] = args;

@@ -12,6 +12,7 @@ import { createConnection } from "node:net";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as wait } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -22,13 +23,19 @@ export interface GrokFakeCall {
   readonly input?: Fields;
   readonly sends?: Fields;
   readonly hook?: false;
+  /** Wait for a signal after the hook, but before the MCP call. */
+  readonly waitToCall?: true;
 }
+
+export type GrokFakeGate = "start" | "call";
 
 /** One thing that a prompt does. */
 export type GrokFakeStep =
   | { readonly do: "say"; readonly text: string }
   | { readonly do: "think"; readonly text: string }
   | ({ readonly do: "call" } & GrokFakeCall)
+  /** Ask the hook for permission but make no tool call. */
+  | ({ readonly do: "permit" } & Pick<GrokFakeCall, "tool" | "input">)
   /** Calls of one tool window. */
   | { readonly do: "calls"; readonly calls: readonly GrokFakeCall[] }
   | { readonly do: "lookup"; readonly end?: "failed"; readonly endTitle?: string }
@@ -58,9 +65,13 @@ export interface GrokFakeOptions {
   readonly full?: boolean;
   readonly signedOut?: boolean;
   readonly noStartHook?: boolean;
+  /** Wait for a signal after the session reply, then run the start hook. */
+  readonly lateStartHook?: true;
   /** The names in the tool list. `null` sends no list. */
   readonly tools?: readonly string[] | null;
   readonly listBeforeSession?: boolean;
+  /** The names of the commands of Grok itself. */
+  readonly commands?: readonly string[];
   /** The current model of a new session. */
   readonly model?: string;
   /** Options of successive chat starts. Version checks do not advance the index. */
@@ -76,7 +87,7 @@ export interface GrokFakeOptions {
 }
 
 export interface GrokFakeRecord {
-  readonly kind: "start" | "request" | "hook" | "result" | "reply" | "cancel";
+  readonly kind: "start" | "request" | "hook" | "report" | "result" | "reply" | "cancel";
   readonly [field: string]: unknown;
 }
 
@@ -90,6 +101,7 @@ const DESCENDANT = "fake-descendant";
 
 export interface FakeGrok {
   readonly path: string;
+  readonly networkRefusals: string;
   /** Each record of each run of this program, in order. */
   readonly records: () => Promise<readonly GrokFakeRecord[]>;
 }
@@ -100,14 +112,16 @@ let strippedModule: Promise<string> | undefined;
 export const writeFakeGrok = async (folder: string, options: GrokFakeOptions = {}): Promise<FakeGrok> => {
   strippedModule ??= readFile(new URL("./grok-fake-acp.ts", import.meta.url), "utf8").then(code => stripTypeScriptTypes(code));
   const module = join(folder, "grok-fake-acp.mjs"), log = join(folder, "grok-fake.log"), path = join(folder, "grok");
+  const networkRefusals = join(folder, "grok-network-refusals.log");
   const guard = new URL("./network-guard.mjs", import.meta.url).href;
   await writeFile(module, await strippedModule, { mode: 0o600 });
   await writeFile(path, [`#!${process.execPath}`,
+    `globalThis[Symbol.for("subswitch.test.networkRecord")] = ${JSON.stringify(networkRefusals)};`,
     `import(${JSON.stringify(guard)}).then(() => import(${JSON.stringify(module)}))`,
     `  .then(fake => fake.runFakeGrok(${JSON.stringify(options)}, ${JSON.stringify(log)}, process.argv.slice(2)));`, ""].join("\n"),
   { mode: 0o700 });
   return {
-    path,
+    path, networkRefusals,
     records: async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean)
       .map(line => JSON.parse(line) as GrokFakeRecord),
   };
@@ -176,12 +190,23 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     process.exit(2);
   }
   const hooks = (JSON.parse(readFileSync(join(plugin, "hooks", "hooks.json"), "utf8")) as { hooks: Plugin }).hooks;
+  const awaitGate = async (gate: GrokFakeGate): Promise<void> => {
+    const signal = join(plugin, "..", "tmp", gate);
+    for (let i = 0; i < 200; i++) {
+      if (existsSync(signal)) return;
+      await wait(25);
+    }
+    process.exit(2);
+  };
   if (options.stays === true) process.on("SIGTERM", () => {});
   else lifetime.unref();
 
   const send = (frame: object): void => { process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`); };
-  const update = (sessionUpdate: string, fields: object): void => {
+  const update = (sessionUpdate: string, fields: Fields): void => {
     send({ method: "session/update", params: { sessionId: SESSION, update: { sessionUpdate, ...fields } } });
+    if (options.full === true && (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update")) {
+      record({ kind: "report", status: fields["status"] });
+    }
   };
   const say = (text: string): void => { update("agent_message_chunk", { content: { type: "text", text } }); };
   const list = (tools: readonly string[]): void => { update("available_commands_update", { availableCommands: [], _meta: { tools } }); };
@@ -236,11 +261,13 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     return status;
   };
 
-  const clientCall = async ({ tool, input = {}, sends, hook }: GrokFakeCall): Promise<() => Promise<void>> => {
-    const name = `${server?.name}__${tool}`, wrapper = { tool_name: name, tool_input: input };
+  const wrap = (tool: string, input: Fields) => ({ tool_name: `${server?.name}__${tool}`, tool_input: input });
+  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall }: GrokFakeCall): Promise<() => Promise<void>> => {
+    const wrapper = wrap(tool, input);
     const status = report("use_tool", wrapper);
-    if (hook !== false && await refused(name, wrapper)) return async () => status("failed");
+    if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => status("failed");
     return async () => {
+      if (waitToCall === true) await awaitGate("call");
       const result = await mcp("tools/call", { name: tool, arguments: sends ?? input }) as
         { content?: { text?: string }[] } | undefined;
       const text = result?.content?.[0]?.text ?? "";
@@ -256,6 +283,11 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
       case "say": say(step.text); return undefined;
       case "think": update("agent_thought_chunk", { content: { type: "text", text: step.text } }); return undefined;
       case "call": await (await clientCall(step))(); return undefined;
+      case "permit": {
+        const wrapper = wrap(step.tool, step.input ?? {});
+        await refused(wrapper.tool_name, wrapper);
+        return undefined;
+      }
       case "calls": {
         const runs: (() => Promise<void>)[] = [];
         for (const call of step.calls) runs.push(await clientCall(call));
@@ -309,6 +341,13 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     send({ id, result: { stopReason: "end_turn", _meta: { usage: { ...usage, modelUsage: { [model]: usage } } } } });
   };
 
+  const startHook = async (): Promise<void> => {
+    if (options.noStartHook === true) return;
+    for (const hook of (hooks.SessionStart ?? []).flatMap(row => row.hooks)) {
+      const { code, out } = await runHook(hook, { hookEventName: "session_start" });
+      record({ kind: "hook", event: "SessionStart", code, out });
+    }
+  };
   const signedOut = { error: { code: -32_000, message: "Authentication required" } };
   const request = async (id: unknown, method: string, params: Fields): Promise<void> => {
     switch (method) {
@@ -323,17 +362,18 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         return;
       case "session/new": {
         server = (params.mcpServers as readonly Server[])[0];
-        if (options.noStartHook !== true) {
-          for (const hook of (hooks.SessionStart ?? []).flatMap(row => row.hooks)) {
-            const { code, out } = await runHook(hook, { hookEventName: "session_start" });
-            record({ kind: "hook", event: "SessionStart", code, out });
-          }
-        }
+        if (options.lateStartHook !== true) await startHook();
         if (options.listBeforeSession === true) sendList();
         send({ id, result: { sessionId: SESSION,
           models: { currentModelId: model, availableModels: [{ modelId: model }, { modelId: "grok-4.6" }] } } });
+        if (options.commands !== undefined) send({ method: "session/update", params: { sessionId: SESSION, update: {
+          sessionUpdate: "available_commands_update", availableCommands: options.commands.map(name => ({ name, description: name })) } } });
         // A tool server that does not answer does not end the program.
         connected = connect().catch(() => {}).then(() => { if (options.listBeforeSession !== true) sendList(); });
+        if (options.lateStartHook === true) void connected.then(async () => {
+          await awaitGate("start");
+          await startHook();
+        });
         return;
       }
       case "session/set_model":
