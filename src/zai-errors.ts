@@ -5,7 +5,7 @@ import { err, ok, type Result } from "./result.js";
 
 export const ZAI_REPLY_ERRORS = {
   invalid_request_error: "Z.ai refused the request as not valid.",
-  authentication_error: "Replace the key, then run `subswitch restart`. If the relay uses `SUBSWITCH_ZAI_API_KEY`, stop the relay and start it from a shell that has the new key.",
+  authentication_error: "Replace the key, then run `subswitch restart`. If the relay gets the key from its environment, stop the relay and start it from a shell that has the new key.",
   permission_error: "Z.ai refused access.",
   not_found_error: "Z.ai did not find the model or the endpoint.",
   request_too_large: "The request is too large for Z.ai.",

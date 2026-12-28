@@ -36,7 +36,7 @@ it("does not read the provider default or either Anthropic env key", async () =>
   const { reader, calls } = harness(env, "linux");
   const result = await createZaiAuth(reader).getCredentials(signal());
   assert.ok(!result.ok);
-  assert.match(result.error.message, /Z\.ai key is missing\. Run subswitch login zai/);
+  assert.match(result.error.message, /Z\.ai key is missing\. Run `subswitch login zai`/);
   assert.deepEqual(reads, [keyEnv]);
   assert.deepEqual(calls, []);
 });

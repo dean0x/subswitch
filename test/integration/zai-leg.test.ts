@@ -588,7 +588,7 @@ it("returns fixed local 401 replies for missing or malformed keys", async t => {
     const response = await rig.send(request());
     assert.equal(response.status, 401);
     const body = await response.text();
-    assert.match(body, new RegExp(`Z\\.ai key is ${reason}\\. Run subswitch login zai`));
+    assert.match(body, new RegExp(`Z\\.ai key is ${reason}\\. Run \`subswitch login zai\``));
     assert.doesNotMatch(body, /FAKE-ZAI|invalid"/);
     assert.deepEqual(rig.reads, [KEY_ENV]);
     assert.equal(rig.calls.length, 0);
