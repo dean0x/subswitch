@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { isRpcId, isToolReportLike, parseRpc, toolCallId } from "../../src/acp-rpc.js";
+import { isRpcId, isToolReportLike, parseJson, parseRpc, toolCallId } from "../../src/acp-rpc.js";
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { grokProfile } from "../../src/grok-profile.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
@@ -15,8 +15,12 @@ type Stop = (cause: WireFault, methodGroup?: MethodGroup) => void;
 type Meter = ReturnType<Budget["begin"]>;
 /** A Bash command of the check with a known output. The output must arrive whole. */
 export interface Probe { readonly kind: "large" | "wait"; readonly command: string; readonly text: string }
+/** How the program asked for a long call, and the signs of life that the relay sent on it. */
+export interface Signs { readonly eventStream: boolean; readonly progressToken: boolean; progress: number; comment: number }
 /** One tool call in the order of the wire. It has no input and no text. */
-export interface SeenTool { readonly tool: string; readonly probe: Probe["kind"] | null; bytes: number | null; millis: number | null; answer: Answer | null }
+export interface SeenTool { readonly tool: string; readonly probe: Probe["kind"] | null; bytes: number | null; millis: number | null; answer: Answer | null;
+  /** Only for the wait command. `millis` is then the time of the answer or of the drop. */
+  signs?: Signs }
 type FieldKind = "none" | "empty" | "text" | "other";
 interface OwnState {
   readonly status: "none" | "pending" | "in_progress" | "completed" | "failed" | "other";
@@ -45,20 +49,36 @@ export type Turn = { readonly chat: number; readonly at: number; readonly meter:
   /** The client calls, the lookups and the own calls. The model call cap also bounds this list. */
   readonly tools: SeenTool[];
   /** The text of the prompt starts with `/`. The text itself is not kept. */
-  readonly slash: boolean };
+  readonly slash: boolean;
+  /** The commands of the fixed list that stand on their own line in the prompt, as the user typed them. */
+  readonly commandLines: readonly SlashCommand[] };
+type SlashCommand = typeof SLASH_COMMANDS[number];
 const toolName = (call: ObjectValue) => object(object(call._meta)?.["x.ai/tool"])?.name ?? call.title;
 const LOOKUP = "search_tool";
 export const CAPABILITY_HEADER = "x-subswitch-capability";
 const plainTool = (tool: string): SeenTool => ({ tool, probe: null, bytes: null, millis: null, answer: null });
 const startsWithSlash = (parts: unknown): boolean => {
   const text = Array.isArray(parts) ? object(parts[0])?.text : undefined;
-  return typeof text === "string" && text.startsWith("/");
+  return typeof text === "string" && text.trimStart().startsWith("/");
+};
+/** The text that one line of a prompt shows: the line itself, or the user text of a history line of a new chat. */
+const typedLine = (line: string): unknown => {
+  if (!line.startsWith("{")) return line;
+  const block = object(parseJson(Buffer.from(line)));
+  return block?.role === "user" && block.type === "text" ? block.text : undefined;
+};
+const commandLines = (parts: unknown): SlashCommand[] => {
+  const texts = Array.isArray(parts) ? parts.map(part => object(part)?.text).filter(text => typeof text === "string") : [];
+  const typed = texts.join("\n").split("\n").map(typedLine);
+  return SLASH_COMMANDS.filter(name => typed.includes(`/${name}`));
 };
 
 /** The text and the state of one JSON answer of the bridge. */
 const bridgeAnswer = (body: string): { readonly text: string; readonly failed: boolean } | undefined => {
+  // A held call can answer as an event stream. The last event has the answer.
+  const data = /^(?:event:|data:|:)/u.test(body) ? body.split("\n").findLast(line => line.startsWith("data: "))?.slice(6) : body;
   let row: ObjectValue | undefined;
-  try { row = object(JSON.parse(body)); } catch { return undefined; }
+  try { row = object(JSON.parse(data ?? "")); } catch { return undefined; }
   const result = object(row?.result);
   if (result === undefined) return { text: "", failed: true };
   const parts = Array.isArray(result.content) ? result.content : [];
@@ -112,25 +132,30 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
   };
 
   /** A call that the program sent to the bridge. Undefined: the call belongs to no prompt that runs. */
-  const bridgeCall = (capability: unknown, name: unknown, input: unknown) => {
+  const bridgeCall = (capability: unknown, name: unknown, input: unknown, asked: Pick<Signs, "eventStream" | "progressToken"> = {
+    eventStream: false, progressToken: false }) => {
     const chat = typeof capability === "string" ? capabilities.get(capability) : undefined;
     const turn = chat === undefined ? undefined : running.get(chat);
     if (turn === undefined) return undefined;
     const command = name === "Bash" ? object(input)?.command : undefined;
     const probe = probes().find(item => item.command === command), at = performance.now();
-    const seen: SeenTool = { tool: clientToolName(name), probe: probe?.kind ?? null, bytes: null, millis: null, answer: "open" };
+    const signs: Signs = { ...asked, progress: 0, comment: 0 };
+    const seen: SeenTool = { tool: clientToolName(name), probe: probe?.kind ?? null, bytes: null, millis: null, answer: "open",
+      ...(probe?.kind === "wait" ? { signs } : {}) };
     turn.tools.push(seen);
+    const elapsed = () => Math.round(performance.now() - at);
     return {
       answered: (body: string): void => {
         const answer = bridgeAnswer(body), secret = word();
         if (secret !== undefined && (body.includes(secret) || answer?.text.includes(secret) === true)) { stop("word_seen"); return; }
         if (answer === undefined) return;
         seen.bytes = Buffer.byteLength(answer.text);
-        seen.millis = Math.round(performance.now() - at);
+        seen.millis = elapsed();
         seen.answer = answer.failed ? answer.text.startsWith(DECLINED) ? "declined" : "error"
           : probe === undefined ? "done" : answer.text.includes(probe.text) ? "whole" : "cut";
       },
-      dropped: (): void => { seen.answer = "dropped"; },
+      dropped: (): void => { seen.answer = "dropped"; seen.millis = elapsed(); },
+      signed: (form: "progress" | "comment"): void => { signs[form]++; },
     };
   };
 
@@ -274,7 +299,8 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         if (meter === undefined) return false;
         ended = false; calls.clear(); id = row.id; foreign = params.sessionId;
         const turn: Turn = { chat, at: performance.now(), meter, elapsed: 0, keys: [], exact: null, ended: false, attempted: [], refused: [],
-          ownCalls: [], unpairedRefusals: 0, beganUnmatched: false, failedWithText: [], bridged: new Set(), tools: [], slash: startsWithSlash(params.prompt) };
+          ownCalls: [], unpairedRefusals: 0, beganUnmatched: false, failedWithText: [], bridged: new Set(), tools: [], slash: startsWithSlash(params.prompt),
+          commandLines: commandLines(params.prompt) };
         refusals.set(turn, []);
         running.set(chat, turn);
         turns.push(turn);

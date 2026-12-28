@@ -280,7 +280,7 @@ for (const { name, finished, stopped, answers } of [
     child.stdin.write(newChat);
     child.stdin.write(prompt(1));
     const req = Object.assign(new EventEmitter(), { headers: { "x-subswitch-capability": "sample" } });
-    const res = Object.assign(new EventEmitter(), { writableFinished: finished, end: () => {} });
+    const res = Object.assign(new EventEmitter(), { writableFinished: finished, end: () => {}, write: () => true });
     observeBridge(req as unknown as IncomingMessage, res as unknown as ServerResponse, observer, control.signal);
     req.emit("data", Buffer.from(JSON.stringify({ method: "tools/call", params: { name: "Read", arguments: {} } })));
     req.emit("end");

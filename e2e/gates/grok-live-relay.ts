@@ -4,7 +4,7 @@ import { lstat } from "node:fs/promises";
 import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { parseJson } from "../../src/acp-rpc.js";
+import { isRpcId, parseJson } from "../../src/acp-rpc.js";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import type { CliSpawn } from "../../src/cli-process.js";
 import { loadConfig } from "../../src/config.js";
@@ -40,8 +40,15 @@ export function observeBridge(req: IncomingMessage, res: ServerResponse, wire: P
   let call: ReturnType<typeof wire.bridgeCall>;
   observeBody(req, body => {
     const params = object(body?.params);
-    if (body?.method === "tools/call") call = wire.bridgeCall(req.headers[CAPABILITY_HEADER], params?.name, params?.arguments);
+    if (body?.method === "tools/call") call = wire.bridgeCall(req.headers[CAPABILITY_HEADER], params?.name, params?.arguments,
+      { eventStream: req.headers.accept?.includes("text/event-stream") === true, progressToken: isRpcId(object(params?._meta)?.progressToken) });
   });
+  // Each write before the end of an answer is one sign of life.
+  const write = res.write.bind(res);
+  res.write = (...args: unknown[]) => {
+    if (typeof args[0] === "string" && !signal.aborted) call?.signed(args[0].startsWith(":") ? "comment" : "progress");
+    return Reflect.apply(write, res, args) as boolean;
+  };
   const end = res.end.bind(res);
   res.end = (...args: unknown[]) => {
     // The answers after a stop of the run are not evidence about the route.
@@ -61,6 +68,8 @@ export async function probeRelay(options: {
   readonly fakePath?: string; readonly key: string; readonly signal: AbortSignal; readonly budget: ReturnType<typeof createBudget>;
   readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault | "word_seen") => void; readonly replyMs: number;
   readonly targetWord?: string;
+  /** Only a rehearsal changes the time between two signs of life of the relay. */
+  readonly keepAliveMs?: number;
 }) {
   const { budget, wire, signal, stop } = options;
   const children: Child[] = [], selected: (string | undefined)[] = [];
@@ -69,13 +78,14 @@ export async function probeRelay(options: {
   const guardContext = new AsyncLocalStorage<GuardFact | undefined>();
   /** The model name in the request of the client that started a chat. */
   const askContext = new AsyncLocalStorage<{ model?: unknown }>();
-  let anthropicRequests = 0, tokenRequests = 0, ownCallsUnmatched = 0, version: string | null = null, outputBytes = 0;
+  let anthropicRequests = 0, tokenRequests = 0, ownCallsUnmatched = 0, resultNotUsed = 0, version: string | null = null, outputBytes = 0;
   const logger: Logger = { log: (_level, code, fields) => {
     if (code === GROK_EVENTS.guardAllowed || code === GROK_EVENTS.guardRefused) {
       const fact = guardContext.getStore();
       wire.guard(fact?.chat, code === GROK_EVENTS.guardRefused, fields?.eventType ?? fact?.name);
     }
     if (code === GROK_EVENTS.ownCallUnmatched) ownCallsUnmatched++;
+    if (code === GROK_EVENTS.resultNotUsed) resultNotUsed++;
     if (code === GROK_EVENTS.builtinToolBlocked) wire.relayBlocked();
     const index = modelChecks.length - 1, check = modelChecks[index];
     if (check === undefined || check.verdict !== "unconfirmed") return;
@@ -124,7 +134,7 @@ export async function probeRelay(options: {
   const config = { ...settings.value.config, anthropic: { ...settings.value.config.anthropic, baseUrl: "http://127.0.0.1:1" } };
   const built = buildDeps(config, logger, { liveKeyEnv: {}, providerDeps: { grok: { io: {
     home: options.home, env: { PATH: options.path, HOME: options.home, XDG_CACHE_HOME: options.cache }, spawn: spawnChild,
-  } } } });
+  }, ...(options.keepAliveMs === undefined ? {} : { keepAliveMs: options.keepAliveMs }) } } });
   if (!built.ok) return err("setup_error" as const);
   const { sharedRouting: _sharedRouting, ...deps } = built.value;
   const stub = anthropicStub(() => {}, "", "Not a probe route");
@@ -191,7 +201,7 @@ export async function probeRelay(options: {
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
   };
   return ok({ port: address.port, selected, modelChecks, version: () => version, anthropicRequests: () => anthropicRequests,
-    tokenRequests: () => tokenRequests, ownCallsUnmatched: () => ownCallsUnmatched,
+    tokenRequests: () => tokenRequests, ownCallsUnmatched: () => ownCallsUnmatched, resultNotUsed: () => resultNotUsed,
     /** False if the program of this chat still runs after a short wait. */
     ended: (chat: number): Promise<boolean> => {
       const started = children.filter(child => child.folder !== undefined)[chat - 1];
