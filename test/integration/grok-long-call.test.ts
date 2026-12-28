@@ -9,7 +9,8 @@ import { callsOf, failedWith, grokRelay, idOf, next, requestsOf, run, startsOf, 
   type GrokRelay } from "../helpers/grok-relay-fixture.js";
 
 const RESULT = "LONG-RESULT";
-const HOLD_LIMIT_MS = 1_800_000;
+const HOLD_LIMIT_MS = 3_300_000;
+const LONG_TOOL_MS = 45 * 60_000;
 
 /** A chat that waits for the result of one call, after the program dropped that call at its fixed limit. */
 const droppedCall = async (f: GrokRelay) => {
@@ -70,4 +71,22 @@ it("refuses a result for a dropped call with a changed history", async t => {
   const changed = next([user("another first message")], first, [toolResult(idOf(first), RESULT)]);
   failedWith(await f.post({ ...toolRequest, messages: changed }), "result_not_used");
   assert.equal(startsOf(await f.records()).length, 1);
+});
+
+it("uses the result of a tool that ran for 45 minutes", async t => {
+  const f = await grokRelay(t, { fake: { turns: [[run]] } });
+  const first = await f.post(toolRequest);
+  f.advance(LONG_TOOL_MS);
+  const reply = await f.post({ ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first), RESULT)]) });
+  assert.deepEqual([reply.status, textOf(reply), reply.stop], [200, RESULT, "end_turn"]);
+  assert.equal(startsOf(await f.records()).length, 1);
+});
+
+it("uses the result of a tool that ran for 45 minutes after the program dropped the call", async t => {
+  const f = await limited(t);
+  const { history } = await droppedCall(f);
+  await replaceProgram(f, { turns: [[{ do: "say", text: "done" }]] });
+  f.advance(LONG_TOOL_MS);
+  const reply = await f.post({ ...toolRequest, messages: history });
+  assert.deepEqual([reply.status, textOf(reply)], [200, "done"]);
 });

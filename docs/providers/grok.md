@@ -131,6 +131,8 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 
 At a limit, a new chat can take the place of the chat with the longest wait for a tool result (2 minutes minimum).
 That chat starts again with its full history when its tool results arrive, which costs tokens.
+If no place is free, the relay returns the busy reply: HTTP 503 with a wait time of 15 s.
+Nothing ran for that request, so Claude Code can send it again by itself. Claude Code sets the number of tries.
 
 While a tool call waits for its result, Subswitch sends Grok a sign of life every 15 s.
 Grok can still close a long call. Then the Grok chat stops, and Claude Code goes on with the tool.
@@ -138,8 +140,6 @@ When the result arrives, a new chat starts with the full history and that result
 Subswitch does not run the tool again. `holdTimeoutMs` and `requestTimeoutMs` still limit that result.
 On 2026-12-29, a live check lost a call after about 5 minutes.
 Tests with a simulated program cover the sign of life and the new chat. No live check has used them.
-If no place is free, the relay returns the busy reply: HTTP 503 with a wait time of 15 s.
-Nothing ran for that request, so Claude Code can send it again by itself. Claude Code sets the number of tries.
 
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
@@ -148,7 +148,7 @@ Nothing ran for that request, so Claude Code can send it again by itself. Claude
 | `providers.grok.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
 | `providers.grok.requestTimeoutMs` | `3600000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
 | `providers.grok.streamIdleTimeoutMs` | `300000` | `900000` | End the turn after this much silence. |
-| `providers.grok.holdTimeoutMs` | `1800000` | `1800000` | End the conversation if a tool result does not arrive in time. A permission prompt counts. |
+| `providers.grok.holdTimeoutMs` | `3300000` | `3300000` | End the conversation if a tool result does not arrive in time. A permission prompt counts. |
 | `providers.grok.conversationIdleMs` | `900000` | `3600000` | Expire an idle conversation. |
 | `providers.grok.maxLiveProcesses` | `8` | `16` | At the limit, close an idle process or let an eligible chat give its place. Otherwise return the busy reply. |
 | `providers.grok.maxActivePrompts` | `8` | `16` | At the limit, let an eligible chat give its place or return the busy reply. |
