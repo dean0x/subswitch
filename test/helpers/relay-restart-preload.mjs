@@ -12,11 +12,12 @@ if (process.argv[2] === "restart") {
 } else if (!process.argv.includes("--takeover")) {
   const version = new URL("../../src/version.ts", import.meta.url).href;
   const oldVersion = 'export const SUBSWITCH_NAME = "subswitch"; export const SUBSWITCH_VERSION = "0.0.0-test";';
+  const sameVersion = new URL(import.meta.url).search === "?same-version";
   // Resolve only. Node 24 rejects null CommonJS sources in a sync load chain with tsx.
   registerHooks({
     resolve(specifier, context, nextResolve) {
       const resolved = nextResolve(specifier, context);
-      if (resolved.url !== version) return resolved;
+      if (sameVersion || resolved.url !== version) return resolved;
       return { url: `data:text/javascript,${encodeURIComponent(oldVersion)}`, format: "module", shortCircuit: true };
     },
   });

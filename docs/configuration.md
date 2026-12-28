@@ -150,13 +150,13 @@ Reload adds no fields to the health reply or to `doctor --json`.
 
 ### Apply a setting that needs a restart
 
-Do this when no session is busy, because a stop ends open replies.
-
-- For a relay that you started, run `subswitch stop`, then `subswitch serve --detach`.
+- For a relay that you started, run `subswitch restart`. Open requests finish first. See [Restart a relay](cli.md#restart-a-relay).
 - For the login service, use the [service restart command](cli.md#macos-login-service).
 - For a relay that Devflow started, run `devflow proxy --disable`, then `devflow proxy --enable`.
 
-`subswitch restart` changes the version of the relay. If the relay already runs the same version, the command keeps it, and the old settings stay.
+`subswitch restart` keeps the port and the environment of the old relay.
+To change the port or an environment variable, run `subswitch stop`, then `subswitch serve --detach` from a shell that has the new value.
+Do this when no session is busy, because a stop ends open replies.
 
 ### Config reference
 

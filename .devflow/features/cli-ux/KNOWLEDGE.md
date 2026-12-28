@@ -338,6 +338,7 @@ Detach, stop and restart check the PID and nonce in the relay's health response 
 To verify a relay, they also require a live record PID.
 
 `subswitch restart [--port N] [--by label]` requires `handover: 1` in health. It does not signal a launchd relay.
+It always starts a new relay, also for the same version. The new relay keeps the port and the environment of the old one, so a changed environment key needs a stop and a start.
 The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
 The old relay has up to 30 more seconds to close its resources before it exits.
 For a 0.14.0 relay, restart gives a hint only.
@@ -361,7 +362,7 @@ A stop signal before commit cancels the handover. The old relay stops after the 
 | `stop` | The relay is legacy or uses launchd, a different listener uses the port, or the relay changes before the signal. | 1 |
 | `stop` | The record is unreadable, or an unanswered probe does not let the command confirm that the relay is absent. | 1 |
 | `stop` | Invalid arguments, unavailable requester data, a request, signal or PID check error, or a stop wait timeout. | 1 |
-| `restart` | The new relay is ready (`done`), or the selected relay already runs this version (`already_current`). | 0 |
+| `restart` | The new relay is ready (`done`). | 0 |
 | `restart` | The command fails. Stderr includes the boot log tail if available for a handover failure. | 1 |
 | `restart` | The verified relay has no handover capability. | 3 |
 | `restart` | No relay, a legacy, foreign, unverified or launchd relay, or an identity change before the signal. | 4 |

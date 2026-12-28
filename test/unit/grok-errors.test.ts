@@ -4,7 +4,7 @@ import * as errors from "../../src/grok-errors.js";
 import { upstreamStatusToAnthropicError } from "../../src/errors.js";
 import { GROK_EVENTS } from "../../src/provider-events.js";
 
-const RESTART = "Then run `subswitch stop` and `subswitch serve --detach`. "
+const RESTART = "Then run `subswitch restart`. "
   + "With Devflow, run `devflow proxy --disable` and `devflow proxy --enable`.";
 const TOO_MANY_CHATS = "All places for Grok chats are in use. Send your message again later. "
   + "A chat that waits for a tool result can give its place after 2 minutes. "

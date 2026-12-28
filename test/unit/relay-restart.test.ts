@@ -178,19 +178,21 @@ test("restart leaves a replacement request alone and sends no signal", async (t)
   assert.match(await readFile(f.path, "utf8"), /"second"/);
 });
 
-test("restart prints one JSON result and a second call does not request another handover", async (t) => {
-  const f = await fixture(t);
-  await f.record(old);
-  const requestHealth: RestartRelayDeps["requestHealth"] = async () => Response.json(health(f.signals.length ? next : old));
-  assert.equal(await f.run({ requestHealth, sleep: async () => { await f.record(next); } }), 0);
-  assert.equal(await f.run({ requestHealth }), 0);
-  assert.equal(existsSync(f.path), false);
-  assert.deepEqual(f.signals, [old.pid]);
-  assert.deepEqual(f.stdout.map((line) => JSON.parse(line)), [
-    { result: "done", pid: next.pid, version, previousPid: old.pid, previousVersion: old.version },
-    { result: "already_current", pid: next.pid, version, previousPid: next.pid, previousVersion: version },
-  ]);
-});
+for (const [name, previous] of [["an older", old], ["the same", { ...old, version }]] as const) {
+  test(`restart replaces a relay of ${name} version and prints one JSON result`, async (t) => {
+    const f = await fixture(t);
+    await f.record(previous);
+    assert.equal(await f.run({
+      requestHealth: async () => Response.json(health(f.signals.length ? next : previous)),
+      sleep: async () => { await f.record(next); },
+    }), 0);
+    assert.equal(existsSync(f.path), false);
+    assert.deepEqual(f.signals, [previous.pid]);
+    assert.deepEqual(f.stdout.map((line) => JSON.parse(line)), [
+      { result: "done", pid: next.pid, version, previousPid: previous.pid, previousVersion: previous.version },
+    ]);
+  });
+}
 
 for (const [name, record, reply] of [
   ["wrong health version", next, { ...health(next), version: old.version }],

@@ -34,6 +34,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - In `subswitch doctor --json`, the `cursor` row now has `state: "removed"` and `enabled: false` instead of a sign-in result.
   - The old state folders stay on the disk: `cursor`, `cursor-config`, `cursor-cwd` and `cursor-usage` in `~/.cache/subswitch`, or in `subswitch` under `XDG_CACHE_HOME`. Stop the old relay first. You can delete them.
 
+### Changed
+
+- `subswitch restart` no longer reports `already_current`. A successful restart always reports `done`.
+
+### Fixed
+
+- `subswitch restart` always starts a new relay, also when the old relay runs the same version. So a new key in Keychain or a changed setting takes effect. Open requests finish first, for up to 900 seconds. The new relay keeps the port and the environment of the old one.
+- The Antigravity and Devin errors for a missing program now name the restart command. After `subswitch login zai` with an environment key, the text now tells you to stop the relay and start it from a shell that has the key.
+
 ## [0.18.0] - 2026-12-26
 
 ### Changed

@@ -17,7 +17,7 @@ Each error says what to do.
 With no `providers.devin.binaryPath`, Subswitch looks for `devin` on the `PATH` of the relay.
 Then it looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 The login service does not use the `PATH` of your shell.
-If Subswitch cannot find the CLI, set `providers.devin.binaryPath` to its absolute path and restart the relay.
+If Subswitch cannot find the CLI, set `providers.devin.binaryPath` to its absolute path and [restart the relay](../configuration.md#apply-a-setting-that-needs-a-restart).
 You or root must own the CLI and the folders above it. Other users must not have write access.
 On Linux, your private group can have write access. See [Program write access](../../SECURITY.md#program-write-access).
 

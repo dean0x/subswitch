@@ -245,7 +245,7 @@ it("uses only env presence on other systems or with the flag", async t => {
         assert.deepEqual(f.lines.slice(1), [
           "Z.ai key source: SUBSWITCH_ZAI_API_KEY.", `Subswitch config: ${f.path}`, "Run `subswitch doctor` to check the route.",
           "A relay that loads the same file and can read the key turns Z.ai on at its next hot reload.",
-          "If the relay started before you set the key, run `subswitch restart` from a shell that has the key.",
+          "If the relay started before you set the key, run `subswitch stop`, then `subswitch serve --detach` from a shell that has the key.",
           `The macOS service uses ${pin}. This command updated ${f.path}.`,
         ]);
         assert.deepEqual(JSON.parse(await f.read()), { providers: { zai: { enabled: true, region: "international" } } });

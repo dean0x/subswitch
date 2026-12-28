@@ -80,7 +80,7 @@ const reportZaiLogin = (path: string, source: LoginKey["source"], deps: LoginDep
   deps.write("Run `subswitch doctor` to check the route.");
   deps.write("A relay that loads the same file and can read the key turns Z.ai on at its next hot reload.");
   if (source === "keychain") deps.write("If you replaced a key, run `subswitch restart` to load the new key.");
-  else deps.write("If the relay started before you set the key, run `subswitch restart` from a shell that has the key.");
+  else deps.write("If the relay started before you set the key, run `subswitch stop`, then `subswitch serve --detach` from a shell that has the key.");
   const pinned = otherServiceConfig(path, deps);
   if (pinned !== undefined) deps.write(`The macOS service uses ${pinned}. This command updated ${path}.`);
 };

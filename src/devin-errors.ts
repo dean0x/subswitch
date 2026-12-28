@@ -2,7 +2,7 @@ import type { AcpConversationError } from "./acp-conversation.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { DEVIN_DEFAULT_HOLD_MS, DEVIN_MIN_VERSION } from "./devin-contract.js";
 import { isDevinModelId } from "./devin-models.js";
-import { upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
+import { RESTART_TO_APPLY, upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
 import { object, ownValue } from "./plain-object.js";
 import { DEVIN_EVENTS as event } from "./provider-events.js";
 
@@ -76,7 +76,8 @@ export const DEVIN_ERRORS = {
   state_in_repository: row(503, event.stateInRepository,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."),
   binary_missing: row(503, event.binaryMissing,
-    "Subswitch could not find the Devin CLI. Install it with curl or Homebrew. If it is installed, set `providers.devin.binaryPath` to its absolute path and restart the relay."),
+    "Subswitch could not find the Devin CLI. Install it with curl or Homebrew. If it is installed, set `providers.devin.binaryPath` to its absolute path. "
+    + RESTART_TO_APPLY),
   launcher_unverified: row(503, event.launcherUnverified,
     "Subswitch found Devin but did not accept the installation. Use the native CLI from curl or Homebrew. You or root must own the program and each folder above it, and other users must not have write access."),
   version_unsupported: row(503, event.versionUnsupported, versionText("curl")),

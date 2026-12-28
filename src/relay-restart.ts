@@ -2,7 +2,7 @@ import { DEFAULT_PORT } from "./config.js";
 import { PortSchema } from "./init.js";
 import {
   classifyRelay, ownsHandoverRequest, readBootTail, removeOwnHandoverRequest, sameRelayOwner, StopRequestLabelSchema, writeHandoverRequest,
-  type ClassifyRelayDeps, type HandoverRequest, type RelayRecord,
+  type ClassifyRelayDeps, type HandoverRequest,
 } from "./relay-record.js";
 import type { StopRelayDeps } from "./relay-stop.js";
 
@@ -52,11 +52,6 @@ export async function restartRelay(d: RestartRelayDeps): Promise<ExitCode> {
   if (previous.managedBy === "launchd") return refuse(4, `launchd manages the relay on port ${port}; use the service restart command`);
   if (check.version !== previous.version) return refuse(4, `the relay version on port ${port} does not match its record`);
   if (!check.capabilities.handover) return refuse(3, `the relay on port ${port} does not support handover. Restart when no session is busy.`);
-  const report = (result: "done" | "already_current", record: RelayRecord): 0 => {
-    d.out(JSON.stringify({ result, pid: record.pid, version: record.version, previousPid: previous.pid, previousVersion: previous.version }));
-    return 0;
-  };
-  if (previous.version === d.version) return report("already_current", previous);
 
   const requestedAt = new Date(d.clock.now()).toJSON();
   if (requestedAt === null || d.entry === undefined) return failure("could not prepare the restart request");
@@ -97,7 +92,8 @@ export async function restartRelay(d: RestartRelayDeps): Promise<ExitCode> {
     if (next.kind === "verified" && next.record.pid !== previous.pid && next.record.nonce !== previous.nonce &&
       next.record.managedBy === "none" && next.record.version === d.version && next.version === d.version) {
       removeRequest();
-      return report("done", next.record);
+      d.out(JSON.stringify({ result: "done", pid: next.record.pid, version: d.version, previousPid: previous.pid, previousVersion: previous.version }));
+      return 0;
     }
   }
   removeRequest();

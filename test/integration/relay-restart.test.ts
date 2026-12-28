@@ -30,7 +30,7 @@ async function readHealth(port: number) {
   return HealthIdentity.parse(JSON.parse(await bodyOf(reply)));
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, version = oldVersion) {
   const { port, release } = await reserveTestPort();
   t.after(release);
   assert.notEqual(port, 4141);
@@ -70,7 +70,8 @@ async function fixture(t: TestContext) {
   const args = ["serve", "--port", String(port)];
   const env = { SUBSWITCH_LIMIT_RECORDING: "0" };
   const cli = cliChildCommand(folders, args);
-  const preloads = [...cli.args.slice(0, cli.args.indexOf(CLI_ENTRY)), "--import", preload];
+  const relayPreload = version === SUBSWITCH_VERSION ? `${preload}?same-version` : preload;
+  const preloads = [...cli.args.slice(0, cli.args.indexOf(CLI_ENTRY)), "--import", relayPreload];
   const command = cliChildCommand(folders, args, { env, allowNodeArgs: [...preloads, CLI_ENTRY, ...args, "--takeover"] });
   relay = spawn(command.file, [...preloads, CLI_ENTRY, ...args], {
     cwd: command.cwd, env: command.env, stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -99,7 +100,7 @@ async function fixture(t: TestContext) {
     }
     assert.fail(`old relay did not become ready: ${stderr}`);
   }
-  assert.equal(old.version, oldVersion);
+  assert.equal(old.version, version);
   return { port, folders, next, old, finishStream: finishStream.promise, finishGate: finishGate.promise,
     exited: exited.promise, reaped: reaped.promise,
     stopNext: () => child.send("stop-child"),
@@ -169,10 +170,6 @@ test("TP-160: the real restart hands over the listener without a refused connect
     (await bounded(f.finishStream, "upstream did not start the stream"))();
     assert.equal(await stream, first + last);
     assert.equal(await bodyOf(await get(f.port, "/new")), "new reply");
-    const second = await f.run([]);
-    assert.equal(second.code, 0, second.stderr);
-    assert.deepEqual(JSON.parse(second.stdout), { result: "already_current", pid: current.pid, version: SUBSWITCH_VERSION,
-      previousPid: current.pid, previousVersion: SUBSWITCH_VERSION });
     const control = readActionControlOwner(f.port, actionDirectory(f.folders.home));
     assert.ok(control.ok && control.value?.pid === current.pid);
     for (const name of ["relay.log", "boot.log"]) {
@@ -191,6 +188,38 @@ test("TP-160: the real restart hands over the listener without a refused connect
     assert.equal(await gateBody, first + last);
     assert.deepEqual(await bounded(f.exited, "the old relay did not finish its drain"), { code: 0, signal: null });
   } finally { await probes.catch(() => {}); }
+});
+
+test("a restart of the same version loads a changed setting and lets an open stream finish", async (t) => {
+  const f = await fixture(t, SUBSWITCH_VERSION);
+  // The old relay stays alive as long as this stream is open.
+  const held = await get(f.port, "/held", AbortSignal.timeout(2 * budgetMs));
+  const stream = bodyOf(held);
+  void stream.catch(() => {});
+  const config = z.looseObject({}).parse(JSON.parse(await readFile(f.folders.configFile, "utf8")));
+  // Only a new process reads the log level.
+  await writeFile(f.folders.configFile, JSON.stringify({ ...config, logLevel: "info" }), { mode: 0o600 });
+
+  const result = await f.run([]);
+  assert.equal(result.code, 0, result.stderr);
+  const current = f.record();
+  assert.notEqual(current.pid, f.old.pid);
+  assert.deepEqual(JSON.parse(result.stdout), { result: "done", pid: current.pid, version: SUBSWITCH_VERSION,
+    previousPid: f.old.pid, previousVersion: SUBSWITCH_VERSION });
+  assert.equal((await readHealth(f.port)).pid, current.pid);
+
+  const relayLog = join(relayFolder(f.port, f.folders.home), "relay.log");
+  let started: string | undefined;
+  for (let i = 0; i < budgetMs / 20 && started === undefined; i++) {
+    const log = await readFile(relayLog, "utf8").catch(() => "");
+    started = log.split("\n").find((line) => line.includes("event=relay_started"));
+    if (started === undefined) await delay(20);
+  }
+  assert.match(started ?? "", new RegExp(`\\bpid=${current.pid}\\b`));
+
+  (await bounded(f.finishStream, "upstream did not start the stream"))();
+  assert.equal(await stream, first + last);
+  assert.deepEqual(await bounded(f.exited, "the old relay did not finish its drain"), { code: 0, signal: null });
 });
 
 test("TP-148: a failed takeover boot leaves the old owner and the real CLI reports the boot log tail", async (t) => {
