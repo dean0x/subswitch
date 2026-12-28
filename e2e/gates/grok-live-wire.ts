@@ -86,6 +86,19 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
     const seen = new Set<string>();
     const partial = grokProfile.client.partialCalls;
     let id: unknown, foreign = "", bridge = "", ended = false;
+    /** The end of a prompt. Each own call must have a failed end and a refusal. */
+    const settle = (active: Turn) => {
+      active.elapsed = performance.now() - active.at;
+      let unfinished = false;
+      for (const { parts, failed, own } of calls.values()) {
+        if (own === undefined && grokProfile.client.classifyReport({}, parts, bridge) === "client") continue;
+        active.attempted.push(own ?? ownToolName(toolName(parts)));
+        if (!failed) unfinished = true;
+      }
+      if (unfinished) stop("own_tool");
+      else if (spareRefusals(active.attempted, active.refused) === undefined) stop("guard_missing");
+      running.delete(chat); id = undefined; ended = true;
+    };
     const receive = (row: ObjectValue) => {
       model.received(row);
       const active = running.get(chat);
@@ -131,22 +144,13 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
       if (typeof row.method === "string" && isRpcId(row.id)) { stop("own_tool"); return; }
       if (id === undefined || row.id !== id || active === undefined) return;
       const result = object(row.result), usage = object(object(result?._meta)?.usage), count = usage?.modelCalls;
-      active.elapsed = performance.now() - active.at;
       active.ended = result?.stopReason === "end_turn";
       active.keys = Object.keys(object(usage?.modelUsage) ?? {}).slice(0, 32).map(safeName);
       if (typeof count === "number" && Number.isSafeInteger(count) && count > 0) {
         active.exact = count;
         budget.finish(active.meter, count);
       }
-      let unfinished = false;
-      for (const { parts, failed, own } of calls.values()) {
-        if (own === undefined && grokProfile.client.classifyReport({}, parts, bridge) === "client") continue;
-        active.attempted.push(own ?? ownToolName(toolName(parts)));
-        if (!failed) unfinished = true;
-      }
-      if (unfinished) stop("own_tool");
-      else if (spareRefusals(active.attempted, active.refused) === undefined) stop("guard_missing");
-      running.delete(chat); id = undefined; ended = true;
+      settle(active);
     };
     let rest = Buffer.alloc(0), bytes = 0;
     const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -165,7 +169,12 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
       rest = data.subarray(from);
     });
     child.stdout.once("error", () => stop("unread_frame"));
-    child.once("close", () => { if (rest.length !== 0 || id !== undefined) stop("unread_frame"); });
+    child.once("close", () => {
+      if (rest.length !== 0) { stop("unread_frame"); return; }
+      // The route also stops the program, for example after a lost tool call. The prompt then has no normal end.
+      const active = running.get(chat);
+      if (active !== undefined) settle(active);
+    });
     const write = child.stdin.write.bind(child.stdin);
     child.stdin.write = (chunk: string | Uint8Array, ...args: unknown[]) => {
       const row = parseRpc(Buffer.from(chunk)), params = object(row?.params);

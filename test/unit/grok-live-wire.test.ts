@@ -55,6 +55,29 @@ it("refuses a partial ACP frame after the process closes", () => {
   assert.deepEqual(events, ["unread_frame"]);
 });
 
+it("keeps the evidence of a prompt whose program ends", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(prompt(1));
+  observer.guard(1, true, "Delete");
+  child.stdout.write(update("failed"));
+  child.emit("close");
+  assert.deepEqual(events, []);
+  assert.deepEqual([observer.turns[0]?.ended, observer.turns[0]?.attempted], [false, ["Delete"]]);
+});
+
+for (const { name, status, event } of [
+  { name: "an own call with no end", status: "in_progress", event: "own_tool" },
+  { name: "an own call with no refusal", status: "failed", event: "guard_missing" },
+] as const) {
+  it(`refuses ${name} if the program ends`, () => {
+    const { child, events } = setup();
+    child.stdin.write(prompt(1));
+    child.stdout.write(update(status));
+    child.emit("close");
+    assert.deepEqual(events, [event]);
+  });
+}
+
 it("bounds the captured ACP output", () => {
   const { child, events } = setup();
   child.stdout.write(Buffer.alloc(LIMITS.bytes + 1));
