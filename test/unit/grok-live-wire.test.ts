@@ -138,7 +138,7 @@ it("keeps only the known commands that the first chat lists", () => {
   const { child, events, observer } = setup();
   child.stdout.write(commandList([{ name: "login" }, { name: "help" }, { name: 1 }, null, "status", {}]));
   child.stdout.write(commandList([{ name: "context" }, { name: "help" }]));
-  child.stdout.write(commandList("compact"));
+  child.stdout.write(commandList({ name: "compact" }));
   assert.deepEqual(events, []);
   assert.deepEqual([...observer.commands], ["help", "context"]);
 });
