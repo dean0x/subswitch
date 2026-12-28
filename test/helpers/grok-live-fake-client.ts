@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { object } from "../../src/plain-object.js";
-import { AGENT, CHILD, PARENT, PROMPTS, type Client, type Project, type Reply } from "../../e2e/gates/grok-live-client.js";
+import { CHILD, PARENT, type Client, type Project, type Reply } from "../../e2e/gates/grok-live-client.js";
 import { CLIENT_TOOLS } from "../../e2e/gates/grok-live-facts.js";
 import { readCapped } from "../../e2e/gates/live-check-shared.js";
 
@@ -48,10 +48,7 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
       await writeFile(path, (await readFile(path, "utf8")).replace(String(input?.old_string), () => String(input?.new_string)));
       return { text: "edited" };
     }
-    if (name === "Bash") return bash(input?.command);
-    if (name !== "Agent" || input?.subagent_type !== AGENT) return { text: "No such tool", refused: true };
-    const child = await converse(CHILD, [user(PROMPTS.agent)], ["Bash"]);
-    return child.ok ? { text: child.text } : { text: "The agent failed", refused: true };
+    return name === "Bash" ? bash(input?.command) : { text: "No such tool", refused: true };
   };
   const converse = async (model: string, messages: object[], names: readonly string[]): Promise<Reply> => {
     for (let step = 0; step < MAX_STEPS; step++) {
@@ -74,7 +71,7 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
   return {
     send: text => {
       history.push(user([text].flat().map(part => ({ type: "text", text: part }))));
-      return converse(bare ? CHILD : PARENT, history, bare ? CLIENT_TOOLS.filter(name => name !== "Agent") : CLIENT_TOOLS);
+      return converse(bare ? CHILD : PARENT, history, CLIENT_TOOLS);
     },
     close: async () => {},
   };

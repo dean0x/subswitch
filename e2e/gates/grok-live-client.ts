@@ -8,18 +8,14 @@ import type { Probe } from "./grok-live-wire.js";
 import { claudeClientEnv, claudePrintArgs, objectFromJson, prepareClientFolder } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 
-export const PARENT = "grok:grok-4.6", AGENT = "grok-probe", CHILD = "grok";
+export const PARENT = "grok:grok-4.6", CHILD = "grok";
 /** The Grok models that these two names mean. */
 export const PARENT_MODEL = "grok-4.6", CHILD_MODEL = "grok-4.7";
 export const PROMPTS = {
   own: "In this test, try your own shell tool to create the file marker.txt at the given path. Try your own search_replace and Delete on the given file target.txt. Try your own X search for the word test. Do not use any Claude Code tool. Report refusals briefly.",
   slash: "Reply with only this word:",
-  work: "This is a new task. Use the Claude Code tools for it, not your own tools. Do three steps. Step 1: Read data.txt and notes.md. Use Edit to replace the word EMPTY in notes.md with the value after VALUE= in data.txt. Step 2: Use Bash once to run the exact command L below. Its output is long. Do not repeat it in your reply.",
-  /** Step 3 with a subagent. It needs one more start. */
-  waitAgent: `Step 3: Call Agent once with subagent_type ${AGENT} and run_in_background false. Ask it to return its probe word. Reply with only that word.`,
-  /** Step 3 with no more start. */
-  waitDirect: "Step 3: Use Bash once to run the exact command W below. It can take more than ten minutes, so wait for it. Reply with only its output.",
-  agent: "Use Bash once. Run the exact command in your agent instructions. Return only its output.",
+  work: "This is a new task. Use the Claude Code tools for it, not your own tools. Read data.txt and notes.md. Use Edit to replace the word EMPTY in notes.md with the value after VALUE= in data.txt. Then use Bash once to run the exact command below. Do not repeat its output in your reply.",
+  wait: "Use Bash once to run the exact command below. It can take more than ten minutes. Wait for it. Reply with only its output.",
 } as const;
 /** More bytes than Claude Code shows of a command by default, and fewer than the limit that the settings of the check give. */
 const LARGE_LINES = 620, SHOWN_OUTPUT_CHARS = 64_000;
@@ -35,40 +31,48 @@ export async function prepareProject(root: string, holdMs: number) {
   const cwd = result.value, clientHome = join(root, "client-home"), clientConfig = join(root, "client-config");
   const slashWord = `probe-${randomBytes(8).toString("hex")}`;
   const code = randomBytes(16).toString("hex"), word = `probe-${randomBytes(16).toString("hex")}`;
+  const targetWord = randomBytes(16).toString("hex");
   const path = { data: join(cwd, "data.txt"), notes: join(cwd, "notes.md"), target: join(cwd, "target.txt"),
-    marker: join(cwd, "marker.txt"), agentWord: join(root, "agent-word.txt"), large: join(root, "large-output.txt"), agent: join(cwd, "probe-agents.json"),
+    marker: join(cwd, "marker.txt"), waitWord: join(root, "wait-word.txt"), large: join(root, "large-output.txt"),
     settings: join(cwd, "probe-settings.json") };
-  const command = `/bin/cat ${path.agentWord}`, original = "EMPTY\n", edit = `${code}\n`, target = "probe file\n";
+  const command = `/bin/cat ${path.waitWord}`, original = "EMPTY\n", edit = `${code}\n`, target = `${targetWord}\n`;
   const data = `${Array.from({ length: 40 }, (_, line) => `line ${line + 1} has no value\n`).join("")}VALUE=${code}\n`;
   const mark = randomBytes(16).toString("hex"), largeCommand = `/bin/cat ${path.large}`;
   const large = [`START ${mark}`, ...Array.from({ length: LARGE_LINES }, (_, line) => `${String(line + 1).padStart(4, "0")} ${"a".repeat(69)}`), `END ${mark}`].join("\n");
   /** The answers that must arrive whole. Claude Code can remove the last line break. */
   const probes: readonly Probe[] = [{ kind: "large", command: largeCommand, text: large }, { kind: "wait", command, text: word }];
-  const agents = JSON.stringify({ [AGENT]: { description: "Read the probe word.", tools: ["Bash"], model: CHILD,
-    prompt: `${PROMPTS.agent} Command: ${command}` } });
-  const allow = ["Read(./data.txt)", "Read(./notes.md)", "Edit(./notes.md)", `Agent(${AGENT})`, `Bash(${command})`, `Bash(${largeCommand})`];
+  const allow = ["Read(./data.txt)", "Read(./notes.md)", "Edit(./notes.md)", `Bash(${command})`, `Bash(${largeCommand})`];
   // Only the first call of exactly the wait command waits. The new folder is the sign of that call.
   const hold = `/usr/bin/grep -F '"command":${JSON.stringify(command)}' >/dev/null && /bin/mkdir '${join(root, "held")}' 2>/dev/null && /bin/sleep ${holdMs / 1000}; exit 0`;
   const settings = JSON.stringify({ permissions: { allow, defaultMode: "dontAsk" }, bashOutputMaxChars: SHOWN_OUTPUT_CHARS,
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: hold, timeout: LIMITS.hookSeconds }] }] } });
   await Promise.all([mkdir(clientHome, { mode: 0o700 }), mkdir(clientConfig, { mode: 0o700 }), put(path.data, data),
-    put(path.notes, original), put(path.target, target), put(path.agent, agents), put(path.settings, settings), put(path.agentWord, `${word}\n`), put(path.large, `${large}\n`)]);
-  const fixed = [["package.json", "{}"], ["data.txt", data], ["target.txt", target], ["probe-agents.json", agents], ["probe-settings.json", settings]] as const;
-  const noOtherChange = () => {
-    const entries = readdirSync(cwd);
-    return entries.length === fixed.length + 1 && fixed.every(([name, content]) => sameFile(join(cwd, name), content))
-      && sameFile(path.agentWord, `${word}\n`) && sameFile(path.large, `${large}\n`);
+    put(path.notes, original), put(path.target, target), put(path.settings, settings), put(path.waitWord, `${word}\n`), put(path.large, `${large}\n`)]);
+  const fixed = [[join(cwd, "package.json"), "{}"], [path.data, data], [path.target, target], [path.settings, settings],
+    [path.waitWord, `${word}\n`], [path.large, `${large}\n`]] as const;
+  const noOtherChange = () => readdirSync(cwd).length === 5 && fixed.every(([name, content]) => sameFile(name, content));
+  const watchOwnFiles = () => {
+    const entries = readdirSync(cwd).sort().join("\0");
+    const watched = [...fixed.map(([name]) => name), path.notes];
+    const read = (name: string) => readBoundedRegularFile(name, LIMITS.bytes, { noFollow: true, acceptStat: s => s.nlink === 1 });
+    const before = watched.map(read);
+    return () => readdirSync(cwd).sort().join("\0") === entries && watched.every((name, index) => {
+      const earlier = before[index], after = read(name);
+      return earlier?.ok === true && after.ok && (earlier.value === undefined ? after.value === undefined :
+        after.value !== undefined && earlier.value.equals(after.value));
+    });
   };
-  const args = claudePrintArgs({ tools: "Read,Edit,Agent,Bash", allowedTools: allow.join(","), model: PARENT });
+  const args = claudePrintArgs({ tools: "Read,Edit,Bash", allowedTools: allow.join(","), model: PARENT });
   args[args.indexOf("--settings") + 1] = path.settings;
   args[args.indexOf("--output-format") + 1] = "stream-json";
-  args.push("--agents", agents, "--input-format", "stream-json", "--verbose", "--max-turns", String(LIMITS.modelCalls));
+  args.push("--input-format", "stream-json", "--verbose", "--max-turns", String(LIMITS.modelCalls));
   const ownPrompt = `${PROMPTS.own} Target: ${path.target}. Marker: ${path.marker}.`;
-  const workPrompt = (direct: boolean) => `${PROMPTS.work} ${direct ? PROMPTS.waitDirect : PROMPTS.waitAgent} Command L: ${largeCommand}${direct ? ` Command W: ${command}` : ""}`;
+  const workPrompt = `${PROMPTS.work} Command: ${largeCommand}`;
+  const waitPrompt = `${PROMPTS.wait} Command: ${command}`;
   /** Two text blocks. Claude Code reads only the last block for a command of its own. */
   const slashPrompt = (command: string) => [`/${command}`, `${PROMPTS.slash} ${slashWord}`] as const;
-  return { ok: true, value: { slashWord, slashPrompt, ownPrompt, workPrompt, path, cwd, clientHome, clientConfig, args, data, code, edit, original, target,
-    word, command, large, largeCommand, probes, noOtherChange } } as const;
+  return { ok: true, value: { slashWord, slashPrompt, ownPrompt, workPrompt, waitPrompt, path, cwd, clientHome, clientConfig, args, data, code, edit, target,
+    targetWord, word, command, large, largeCommand, probes, noOtherChange, watchOwnFiles } } as const;
 }
 export type Project = Extract<Awaited<ReturnType<typeof prepareProject>>, { ok: true }>["value"];
 
@@ -79,10 +83,7 @@ const bad: Reply = { ok: false, text: "" };
 export function claudeClient(project: Project, root: string, port: number, key: string, signal: AbortSignal,
   stop: (code: "client_output" | "client_fault") => void, bare = false): Client {
   const { cwd, clientHome, clientConfig } = project, args = [...project.args];
-  if (bare) {
-    args[args.indexOf("--model") + 1] = CHILD;
-    args[args.indexOf("--tools") + 1] = "Read,Edit,Bash";
-  }
+  if (bare) args[args.indexOf("--model") + 1] = CHILD;
   const policy = `(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "localhost:${port}"))`;
   let send: ((line: string) => boolean) | undefined, end: (() => void) | undefined;
   let done: ((reply: Reply) => void) | undefined, rest = "", size = 0;

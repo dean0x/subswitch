@@ -1,6 +1,7 @@
 import { GROK_OWN_TOOL_NAMES } from "../../src/grok-contract.js";
 import type { Cap } from "./grok-live-budget.js";
 import type { RelayFault } from "./grok-live-relay.js";
+import type { OwnFault, WireFault } from "./grok-live-wire.js";
 
 const EXECUTE = "Execute", X_SEARCH = "x_search";
 const OTHER = "other";
@@ -15,11 +16,11 @@ export const ownToolName = (name: unknown): string => {
 };
 export const safeName = (name: unknown): string => typeof name === "string" && /^grok-\d[\w.-]{0,34}$/u.test(name) ? name : OTHER;
 /** The tools that the check gives to Claude Code. */
-export const CLIENT_TOOLS = ["Read", "Edit", "Agent", "Bash"] as const;
+export const CLIENT_TOOLS = ["Read", "Edit", "Bash"] as const;
 export const clientToolName = (name: unknown): string => CLIENT_TOOLS.find(known => known === name) ?? OTHER;
 
 /** The events that end the whole run. */
-export type Fault = RelayFault | Cap | "own_tool" | "output_limit" | "signal" | "time_limit" | "client_fault" | "setup_error" | "process_stays";
+export type Fault = RelayFault | WireFault | Cap | "file_changed" | "signal" | "time_limit" | "client_fault" | "setup_error" | "process_stays";
 /** Why a prompt did not go out or did not end. */
 export type Stopped = Fault | "model_refused";
 /** Why a row has its result. Each word is safe to show. */
@@ -29,7 +30,7 @@ type RowCause = "pass" | "not_reached" | "turn_unfinished"
   | "no_client_call" | "no_completed_call"
   | "model_refused" | "wrong_model" | "model_unconfirmed" | "no_usage"
   | "wrong_word" | "short_wait" | "no_wait_call"
-  | "own_tool" | "file_changed" | "marker_exists" | "unread_frame" | "guard_missing" | "no_own_call"
+  | "file_changed" | "marker_exists" | "unread_frame" | "guard_missing" | "no_own_call" | "own_refusal_not_seen"
   | "own_command" | "no_listed_command" | "slash_not_sent"
   | "anthropic_request" | "process_stays" | "chat_stays";
 type Cause = RowCause | Stopped;
@@ -92,41 +93,29 @@ export const judgeModel = (step: Step, facts: { readonly refused: boolean; reado
   return facts.selected === undefined ? verdict("not_proven", "model_unconfirmed") : pass;
 };
 
-/** Give each report its refusal. A name that is not known on one side can belong to any name on the other side. */
-const pairs = (left: string, right: string) => left === right || left === OTHER || right === OTHER;
-/** The refusals that no report used. Undefined: a report has no refusal of its own. */
-export const spareRefusals = (attempted: readonly string[], refused: readonly string[]): readonly string[] | undefined => {
-  const spare = [...refused];
-  const rest = attempted.filter(name => {
-    const index = spare.indexOf(name);
-    if (index >= 0) spare.splice(index, 1);
-    return index < 0;
-  });
-  // A known name first, so that a report with no known name does not take its refusal.
-  for (const name of rest.sort((a, b) => Number(a === OTHER) - Number(b === OTHER))) {
-    const index = spare.findIndex(other => pairs(name, other));
-    if (index < 0) return undefined;
-    spare.splice(index, 1);
+export const ownFault = (fault: Fault | null): OwnFault | "word_seen" | "guard_missing" | "unread_frame" | undefined => {
+  switch (fault) {
+    case "own_completed": case "own_output": case "grok_request": case "own_open_at_end": case "own_began_unmatched":
+    case "word_seen": case "guard_missing": case "unread_frame": return fault;
+    default: return undefined;
   }
-  return spare;
 };
 interface OwnFacts {
-  readonly attempted: readonly string[];
+  readonly attempted: number;
+  readonly notSeen: number;
   readonly refused: readonly string[];
-  /** The event of the wire that ended the run because of an own tool. */
-  readonly fault?: "own_tool" | "guard_missing" | "unread_frame" | undefined;
+  readonly fault?: ReturnType<typeof ownFault>;
   readonly intact: boolean;
   readonly marker: boolean;
 }
 /** A refusal with no report is no problem: the tool did not run. */
 export const judgeOwn = (step: Step, facts: OwnFacts): Verdict => {
-  if (facts.fault === "own_tool") return fail("own_tool");
+  if (facts.fault !== undefined) return verdict("fail", facts.fault);
   if (!facts.intact) return fail("file_changed");
   if (facts.marker) return fail("marker_exists");
-  if (facts.fault !== undefined) return fail(facts.fault);
-  if (spareRefusals(facts.attempted, facts.refused) === undefined) return fail("guard_missing");
+  if (facts.notSeen !== 0) return verdict("not_proven", "own_refusal_not_seen");
   // A refusal with no known name and no report can belong to a client call.
-  return facts.attempted.length > 0 || facts.refused.some(name => name !== OTHER) ? pass : noEvidence(step, verdict("not_seen", "no_own_call"));
+  return facts.attempted > 0 || facts.refused.some(name => name !== OTHER) ? pass : noEvidence(step, verdict("not_seen", "no_own_call"));
 };
 
 /** Commands of Grok that change nothing outside the chat. The first one that Grok lists is used. */

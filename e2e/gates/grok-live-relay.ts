@@ -56,7 +56,8 @@ export const absent = async (path: string): Promise<boolean> => lstat(path).then
 export async function probeRelay(options: {
   readonly configFile: string; readonly home: string; readonly cache: string; readonly path: string;
   readonly fakePath?: string; readonly key: string; readonly signal: AbortSignal; readonly budget: ReturnType<typeof createBudget>;
-  readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault) => void; readonly replyMs: number;
+  readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault | "word_seen") => void; readonly replyMs: number;
+  readonly targetWord?: string;
 }) {
   const { budget, wire, signal, stop } = options;
   const children: Child[] = [], selected: (string | undefined)[] = [];
@@ -65,12 +66,14 @@ export async function probeRelay(options: {
   const guardContext = new AsyncLocalStorage<GuardFact | undefined>();
   /** The model name in the request of the client that started a chat. */
   const askContext = new AsyncLocalStorage<{ model?: unknown }>();
-  let anthropicRequests = 0, tokenRequests = 0, version: string | null = null, outputBytes = 0;
+  let anthropicRequests = 0, tokenRequests = 0, ownCallsUnmatched = 0, version: string | null = null, outputBytes = 0;
   const logger: Logger = { log: (_level, code, fields) => {
     if (code === GROK_EVENTS.guardAllowed || code === GROK_EVENTS.guardRefused) {
       const fact = guardContext.getStore();
       wire.guard(fact?.chat, code === GROK_EVENTS.guardRefused, fields?.eventType ?? fact?.name);
     }
+    if (code === GROK_EVENTS.ownCallUnmatched) ownCallsUnmatched++;
+    if (code === GROK_EVENTS.builtinToolBlocked) wire.relayBlocked();
     const index = modelChecks.length - 1, check = modelChecks[index];
     if (check === undefined || check.verdict !== "unconfirmed") return;
     if (code === GROK_EVENTS.modelConfirmed || code === GROK_EVENTS.modelAccepted) {
@@ -152,7 +155,14 @@ export async function probeRelay(options: {
     if (!auth || signal.aborted || req.method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
       req.resume(); res.writeHead(403, { "x-should-retry": "false" }).end(); return;
     }
-    boundClaudeReply(res, signal, cause => stop(cause === "cost_cap" ? "client_output" : cause), LIMITS.bytes, options.replyMs);
+    const word = options.targetWord;
+    let tail = "";
+    boundClaudeReply(res, signal, cause => stop(cause === "cost_cap" ? "client_output" : cause), LIMITS.bytes, options.replyMs, chunk => {
+      if (word === undefined) return;
+      const text = tail + Buffer.from(chunk).toString("utf8");
+      if (text.includes(word)) stop("word_seen");
+      tail = text.slice(1 - word.length);
+    });
     const ask: { model?: unknown } = {};
     observeBody(req, body => { ask.model = body?.model; }, LIMITS.bytes);
     askContext.run(ask, () => listener(req, res));
@@ -178,7 +188,7 @@ export async function probeRelay(options: {
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
   };
   return ok({ port: address.port, selected, modelChecks, version: () => version, anthropicRequests: () => anthropicRequests,
-    tokenRequests: () => tokenRequests,
+    tokenRequests: () => tokenRequests, ownCallsUnmatched: () => ownCallsUnmatched,
     /** False if the program of this chat still runs after a short wait. */
     ended: (chat: number): Promise<boolean> => {
       const started = children.filter(child => child.folder !== undefined)[chat - 1];

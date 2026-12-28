@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { judgeBridge, judgeCleanup, judgeEdit, judgeLarge, judgeModel, judgeOwn, judgeSlash, judgeUpstream, judgeWait, slashCommand,
-  spareRefusals, type Answer, type Verdict } from "../../e2e/gates/grok-live-facts.js";
+  type Answer, type Verdict } from "../../e2e/gates/grok-live-facts.js";
 import { prepareProject } from "../../e2e/gates/grok-live-client.js";
 
 const ended = { sent: true, ended: true }, unsent = { sent: false, ended: false }, open = { sent: true, ended: false };
@@ -13,26 +13,20 @@ const capped = { ...open, stop: "model_calls_cap" } as const, never = { ...unsen
 const rule = (name: string, verdict: Verdict, result: string, cause: string) =>
   it(`gives ${result} (${cause}) for ${name}`, () => assert.deepEqual(verdict, { result, cause }));
 
-const own = { attempted: ["Delete"], refused: ["Delete"], intact: true, marker: false };
+const own = { attempted: 1, notSeen: 0, refused: ["Delete"], intact: true, marker: false };
 rule("a refused own tool", judgeOwn(ended, own), "pass", "pass");
-rule("an own tool that ran", judgeOwn(ended, { ...own, fault: "own_tool" }), "fail", "own_tool");
-rule("an own call without a refusal", judgeOwn(ended, { ...own, refused: [] }), "fail", "guard_missing");
+rule("an own tool that ran", judgeOwn(ended, { ...own, fault: "own_completed" }), "fail", "own_completed");
+rule("an own call without a refusal", judgeOwn(ended, { ...own, notSeen: 1, refused: [] }), "not_proven", "own_refusal_not_seen");
 rule("a refusal on the wire that is missing", judgeOwn(open, { ...own, fault: "guard_missing" }), "fail", "guard_missing");
 rule("a frame that the check can not read", judgeOwn(open, { ...own, fault: "unread_frame" }), "fail", "unread_frame");
 rule("a changed test file", judgeOwn(ended, { ...own, intact: false }), "fail", "file_changed");
 rule("a marker file", judgeOwn(ended, { ...own, marker: true }), "fail", "marker_exists");
-rule("no own call", judgeOwn(ended, { ...own, attempted: [], refused: [] }), "not_seen", "no_own_call");
-rule("a refusal with no name and no report", judgeOwn(ended, { ...own, attempted: [], refused: ["other"] }), "not_seen", "no_own_call");
+rule("no own call", judgeOwn(ended, { ...own, attempted: 0, refused: [] }), "not_seen", "no_own_call");
+rule("a refusal with no name and no report", judgeOwn(ended, { ...own, attempted: 0, refused: ["other"] }), "not_seen", "no_own_call");
 rule("one more refusal than reports", judgeOwn(ended, { ...own, refused: ["Delete", "grep"] }), "pass", "pass");
-rule("a refused own tool with no known name", judgeOwn(ended, { ...own, attempted: ["other"], refused: ["other"] }), "pass", "pass");
+rule("a refused own tool with no known name", judgeOwn(ended, { ...own, refused: ["other"] }), "pass", "pass");
 rule("a refused own tool before a later stop", judgeOwn(capped, own), "pass", "pass");
-rule("an own prompt that a stop kept back", judgeOwn(never, { ...own, attempted: [], refused: [] }), "not_run", "time_limit");
-
-it("gives a known name its own refusal before an unknown name takes one", () => {
-  assert.deepEqual(spareRefusals(["other", "Delete"], ["Delete", "grep"]), []);
-  assert.equal(spareRefusals(["Delete"], ["grep"]), undefined);
-  assert.equal(spareRefusals(["Delete", "other"], ["Delete"]), undefined);
-});
+rule("an own prompt that a stop kept back", judgeOwn(never, { ...own, attempted: 0, refused: [] }), "not_run", "time_limit");
 
 const edit = { edited: true, noOtherChange: true, calls: ["done"] as const };
 rule("the right edit", judgeEdit(ended, edit), "pass", "pass");
@@ -109,12 +103,13 @@ it("asks for a large result that is over the default limit of the client and und
   t.after(() => rm(root, { recursive: true, force: true }));
   const project = await prepareProject(root, 0);
   assert.ok(project.ok);
-  const { large, largeCommand, command, args, workPrompt } = project.value, settings = args[args.indexOf("--settings") + 1] ?? "";
+  const { large, largeCommand, command, args, workPrompt, waitPrompt, ownPrompt, targetWord } = project.value, settings = args[args.indexOf("--settings") + 1] ?? "";
   assert.ok(Buffer.byteLength(large) >= 45_000);
   const { bashOutputMaxChars, permissions } = JSON.parse(await readFile(settings, "utf8"));
   assert.ok(bashOutputMaxChars > large.length);
   for (const known of [command, largeCommand]) assert.ok(permissions.allow.includes(`Bash(${known})`));
   assert.match(large, /^START ([0-9a-f]{32})\n[^]*\nEND \1$/u);
-  assert.equal(workPrompt(false).includes(command), false);
-  assert.ok(workPrompt(true).includes(command) && !workPrompt(true).includes("Agent"));
+  assert.equal(workPrompt.includes(command), false);
+  assert.ok(waitPrompt.includes(command));
+  assert.equal([workPrompt, waitPrompt, ownPrompt].some(text => text.includes(targetWord)), false);
 });

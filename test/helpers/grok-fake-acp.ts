@@ -45,6 +45,7 @@ export type GrokFakeStep =
   /** A tool of Grok. With no `end`, the hooks decide. `title` is the report name, if it is not the hook name. */
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
       readonly end?: "completed" | "failed" | "unfinished"; readonly waitToReportFailure?: true;
+      readonly before?: Fields;
       /** The text of the last report. */
       readonly text?: string }
   | { readonly do: "list"; readonly tools: readonly string[] }
@@ -287,9 +288,9 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     const full = options.full === true
       ? { _meta: { "x.ai/tool": { name } }, title: name, rawInput } : {};
     update("tool_call", { toolCallId, title: name, rawInput, ...full, ...(options.full === true ? { status: "pending" } : {}) });
-    const status = (value: string, text?: string): void => update("tool_call_update", { ...full, toolCallId, status: value,
+    const status = (value: string, text?: string, more?: Fields): void => update("tool_call_update", { ...full, toolCallId, status: value,
       ...(endTitle === undefined || value === "in_progress" ? {} : { title: endTitle }),
-      ...(text !== undefined ? { content: [{ type: "content", content: { type: "text", text } }] } : {}) });
+      ...(text !== undefined ? { content: [{ type: "content", content: { type: "text", text } }] } : {}), ...more });
     // The program can report this before it asks the hook.
     if (options.full === true) status("in_progress");
     return status;
@@ -339,11 +340,10 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
       case "own": {
         const input = step.input ?? {};
         const status = report(step.title ?? step.name, input);
-        if (step.end === "unfinished") status("in_progress");
-        else {
-          if (step.waitToReportFailure === true) await awaitGate("call");
-          status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"), step.text);
-        }
+        if (step.before !== undefined || step.end === "unfinished") status("in_progress", undefined, step.before);
+        if (step.end === "unfinished") return undefined;
+        if (step.waitToReportFailure === true) await awaitGate("call");
+        status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"), step.text);
         return undefined;
       }
       case "list": list(step.tools); return undefined;

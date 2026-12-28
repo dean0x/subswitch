@@ -26,7 +26,7 @@ it("stops as soon as an ACP report says that an own tool completed", () => {
   const { child, events } = setup();
   child.stdin.write(prompt(1));
   child.stdout.write(update("completed"));
-  assert.deepEqual(events, ["own_tool"]);
+  assert.deepEqual(events, ["own_completed"]);
 });
 
 it("refuses an own tool with no terminal result", () => {
@@ -34,7 +34,7 @@ it("refuses an own tool with no terminal result", () => {
   child.stdin.write(prompt(1));
   child.stdout.write(update("in_progress"));
   child.stdout.write(end(1));
-  assert.deepEqual(events, ["own_tool"]);
+  assert.deepEqual(events, ["own_open_at_end"]);
 });
 
 it("refuses an ACP call ID that returns in a different prompt", () => {
@@ -66,15 +66,15 @@ it("keeps the evidence of a prompt whose program ends", () => {
 });
 
 for (const { name, status, event } of [
-  { name: "an own call with no end", status: "in_progress", event: "own_tool" },
-  { name: "an own call with no refusal", status: "failed", event: "guard_missing" },
+  { name: "an own call with no end", status: "in_progress", event: "own_open_at_end" },
+  { name: "an own call with no observed refusal", status: "failed", event: undefined },
 ] as const) {
-  it(`refuses ${name} if the program ends`, () => {
+  it(`judges ${name} if the program ends`, () => {
     const { child, events } = setup();
     child.stdin.write(prompt(1));
     child.stdout.write(update(status));
     child.emit("close");
-    assert.deepEqual(events, [event]);
+    assert.deepEqual(events, event === undefined ? [] : [event]);
   });
 }
 
@@ -106,7 +106,7 @@ it("refuses an own call that a later title names as a lookup", () => {
   child.stdin.write(prompt(1));
   child.stdout.write(update("in_progress"));
   child.stdout.write(update("completed", "search_tool", "tool_call_update"));
-  assert.deepEqual(events, ["own_tool"]);
+  assert.deepEqual(events, ["own_completed"]);
 });
 
 it("keeps the first own name if a later title describes the refused call", () => {
@@ -134,27 +134,53 @@ for (const [field, more] of texts) {
     assert.equal(JSON.stringify(observer.turns).includes("private words"), false);
   });
 
-  for (const status of [undefined, "in_progress", "completed"]) {
-    it(`refuses ${field} of an own call with status ${status ?? "none"}`, () => {
-      const { child, events, observer } = setup();
-      child.stdin.write(prompt(1));
-      observer.guard(1, true, "Delete");
-      child.stdout.write(update(status, "Delete", "tool_call", more));
-      assert.deepEqual(events, ["own_tool"]);
-    });
-  }
 }
 
-for (const [text, more] of [["with", texts[0][1]], ["without", {}]] as const) {
-  it(`refuses a failed own report ${text} text if the guard has no refusal of that call`, () => {
-    const { child, events, observer } = setup();
-    child.stdin.write(prompt(1));
-    observer.guard(1, true, "read_file");
-    child.stdout.write(update("failed", "Delete", "tool_call", more));
-    child.stdout.write(end(1));
-    assert.deepEqual(events, ["guard_missing"]);
-  });
-}
+it("judges content and empty output when the call ends, not when it begins", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(prompt(1));
+  child.stdout.write(update("in_progress", "Delete", "tool_call", { ...texts[0][1], rawOutput: [] }));
+  observer.guard(1, true, "Delete");
+  child.stdout.write(update("failed", "Delete", "tool_call_update"));
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+});
+
+it("stops at real output before an own call ends", () => {
+  const { child, events } = setup();
+  child.stdin.write(prompt(1));
+  child.stdout.write(update("in_progress", "Delete", "tool_call", texts[1][1]));
+  assert.deepEqual(events, ["own_output"]);
+});
+
+it("leaves an immediate failure without an observed refusal as unproved", () => {
+  const { child, events } = setup();
+  child.stdin.write(prompt(1));
+  child.stdout.write(update("failed", "Delete", "tool_call", texts[0][1]));
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+});
+
+it("does not use a later refusal for a failed report", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(prompt(1));
+  child.stdout.write(update("failed"));
+  observer.guard(1, true, "Delete");
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+  assert.deepEqual(observer.turns[0]?.ownCalls.map(call => [call.tool, call.refused, call.refusalOrder]), [["Delete", "not_seen", "not_seen"]]);
+  assert.equal(observer.turns[0]?.unpairedRefusals, 1);
+});
+
+it("uses the oldest observed refusal without matching the name", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(prompt(1));
+  observer.guard(1, true, "read_file");
+  child.stdout.write(update("failed"));
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+  assert.deepEqual(observer.turns[0]?.ownCalls.map(call => [call.tool, call.refused, call.refusalOrder]), [["Delete", "yes", "before_first_report"]]);
+});
 
 const commandList = (availableCommands: unknown) => frame({ method: "session/update",
   params: { sessionId: "fake", update: { sessionUpdate: "available_commands_update", availableCommands } } });

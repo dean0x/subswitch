@@ -3,18 +3,41 @@ import { isRpcId, isToolReportLike, parseRpc, toolCallId } from "../../src/acp-r
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { grokProfile } from "../../src/grok-profile.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { clientToolName, ownToolName, safeName, SLASH_COMMANDS, spareRefusals, type Answer } from "./grok-live-facts.js";
+import { clientToolName, ownToolName, safeName, SLASH_COMMANDS, type Answer } from "./grok-live-facts.js";
+import { GROK_LOOKUP_TOOL } from "../../src/grok-contract.js";
 import { modelAnswerReader } from "./grok-live-model.js";
 
 type Budget = ReturnType<typeof createBudget>;
-type Stop = (cause: "unread_frame" | "output_limit" | "own_tool" | "guard_missing") => void;
+export type OwnFault = "own_completed" | "own_output" | "grok_request" | "own_open_at_end" | "own_began_unmatched";
+export type WireFault = OwnFault | "unread_frame" | "output_limit" | "guard_missing" | "word_seen";
+export type MethodGroup = "file" | "terminal" | "permission" | "elicitation" | "other";
+type Stop = (cause: WireFault, methodGroup?: MethodGroup) => void;
 type Meter = ReturnType<Budget["begin"]>;
 /** A Bash command of the check with a known output. The output must arrive whole. */
 export interface Probe { readonly kind: "large" | "wait"; readonly command: string; readonly text: string }
 /** One tool call in the order of the wire. It has no input and no text. */
 export interface SeenTool { readonly tool: string; readonly probe: Probe["kind"] | null; bytes: number | null; millis: number | null; answer: Answer | null }
+type FieldKind = "none" | "empty" | "text" | "other";
+interface OwnState {
+  readonly status: "none" | "pending" | "in_progress" | "completed" | "failed" | "other";
+  readonly content: FieldKind;
+  readonly rawOutput: FieldKind;
+  readonly ourRefusal: boolean;
+  readonly afterStop: boolean;
+}
+export interface OwnCall {
+  readonly place: number;
+  readonly tool: string;
+  readonly states: OwnState[];
+  readonly afterStop: boolean;
+  refused: "yes" | "not_seen";
+  refusalOrder: "before_first_report" | "before_failed" | "not_seen";
+}
 export type Turn = { readonly chat: number; readonly at: number; readonly meter: Meter;
   elapsed: number; keys: string[]; exact: number | null; ended: boolean; readonly attempted: string[]; readonly refused: string[];
+  readonly ownCalls: OwnCall[];
+  unpairedRefusals: number;
+  beganUnmatched: boolean;
   /** The names of the own calls whose failed report had text. The text itself is not kept. */
   readonly failedWithText: string[];
   /** The calls of a client tool that a report ended as completed. */
@@ -42,18 +65,49 @@ const bridgeAnswer = (body: string): { readonly text: string; readonly failed: b
   return { text: parts.map(part => object(part)?.text).filter(text => typeof text === "string").join("\n"), failed: result.isError === true };
 };
 const DECLINED = "Subswitch did not accept this tool call.";
+const fieldKind = (value: unknown): FieldKind => {
+  if (value == null) return "none";
+  if (value === "" || (typeof value === "object" && Object.keys(value).length === 0)) return "empty";
+  if (typeof value === "string" || (Array.isArray(value) && value.some(item => typeof object(object(item)?.content)?.text === "string"))) return "text";
+  return "other";
+};
+const ownState = (update: ObjectValue, afterStop: boolean): OwnState => {
+  const { status, rawOutput, content } = update;
+  const text = Array.isArray(content) && content.length === 1 ? object(object(content[0])?.content)?.text : content;
+  return {
+    status: status == null ? "none" : status === "pending" || status === "in_progress" || status === "completed" || status === "failed" ? status : "other",
+    content: fieldKind(content), rawOutput: fieldKind(rawOutput), ourRefusal: text === "refused" || rawOutput === "refused", afterStop,
+  };
+};
+const hasValue = (kind: FieldKind) => kind === "text" || kind === "other";
+const methodGroup = (method: string): MethodGroup => {
+  if (method.startsWith("fs/")) return "file";
+  if (method.startsWith("terminal/")) return "terminal";
+  if (method === "session/request_permission") return "permission";
+  return method === "elicitation/create" ? "elicitation" : "other";
+};
 
-export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly Probe[] = () => []) => {
+export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly Probe[] = () => [],
+  stopped: () => boolean = () => false, word: () => string | undefined = () => undefined) => {
+  let order = 0;
+  const refusals = new WeakMap<Turn, number[]>();
   const turns: Turn[] = [];
   const models = new Map<number, ReturnType<typeof modelAnswerReader>>();
   const capabilities = new Map<string, number>();
+  const bridges = new Map<number, string>();
   const running = new Map<number, Turn>();
   /** The commands of Grok itself that each chat listed, only names of the fixed list. */
   const commands = new Map<number, Set<string>>();
   const guard = (chat: number | undefined, refused: boolean, name: unknown) => {
     const turn = chat === undefined ? undefined : running.get(chat);
     if (turn === undefined) { stop("guard_missing"); return; }
-    if (refused) turn.refused.push(ownToolName(name));
+    const slots = refusals.get(turn);
+    if (refused && slots !== undefined && name !== GROK_LOOKUP_TOOL
+      && !(typeof name === "string" && name.startsWith(`${bridges.get(turn.chat)}__`))) {
+      turn.refused.push(ownToolName(name));
+      slots.push(++order);
+      turn.unpairedRefusals = slots.length;
+    }
     budget.decision(turn.meter);
   };
 
@@ -82,21 +136,28 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
   const attach = (child: ChildProcessWithoutNullStreams, chat: number, asked?: string) => {
     const model = modelAnswerReader(asked);
     models.set(chat, model);
-    const calls = new Map<string, { parts: ObjectValue; failed: boolean; own: string | undefined }>();
+    type Call = { parts: ObjectValue; failed: boolean; own: OwnCall | undefined; first: number; states: OwnState[]; place: number };
+    const calls = new Map<string, Call>();
     const seen = new Set<string>();
     const partial = grokProfile.client.partialCalls;
     let id: unknown, foreign = "", bridge = "", ended = false;
-    /** The end of a prompt. Each own call must have a failed end and a refusal. */
+    const recordOwn = (active: Turn, call: Call): OwnCall => {
+      const own: OwnCall = { tool: ownToolName(toolName(call.parts)), place: call.place, states: call.states,
+        refused: "not_seen", refusalOrder: "not_seen", afterStop: call.states[0]?.afterStop === true };
+      active.ownCalls.push(own);
+      active.tools.push(plainTool(own.tool));
+      return own;
+    };
     const settle = (active: Turn) => {
       active.elapsed = performance.now() - active.at;
       let unfinished = false;
-      for (const { parts, failed, own } of calls.values()) {
-        if (own === undefined && grokProfile.client.classifyReport({}, parts, bridge) === "client") continue;
-        active.attempted.push(own ?? ownToolName(toolName(parts)));
-        if (!failed) unfinished = true;
+      for (const call of calls.values()) {
+        if (call.own === undefined && grokProfile.client.classifyReport({}, call.parts, bridge) === "client") continue;
+        const own = call.own ?? recordOwn(active, call);
+        active.attempted.push(own.tool);
+        if (!call.failed) unfinished = true;
       }
-      if (unfinished) stop("own_tool");
-      else if (spareRefusals(active.attempted, active.refused) === undefined) stop("guard_missing");
+      if (unfinished) stop("own_open_at_end");
       running.delete(chat); id = undefined; ended = true;
     };
     const receive = (row: ObjectValue) => {
@@ -126,22 +187,34 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         const failed = update.status === "failed";
         // As in the route, a call that once named an own tool stays an own call. A later title can not change that.
         const named = classification !== "client" && toolName(parts) !== undefined && !partial.awaitsInput(parts, bridge);
-        const own = prior?.own ?? (named ? ownToolName(toolName(parts)) : undefined);
-        calls.set(key, { parts, failed, own });
-        if (own !== undefined && prior?.own === undefined) active.tools.push(plainTool(own));
-        else if (prior === undefined && toolName(parts) === LOOKUP) active.tools.push(plainTool("lookup"));
-        if (classification === "client" && own === undefined) {
+        const state = ownState(update, stopped());
+        const call: Call = { parts, failed, own: prior?.own, first: prior?.first ?? ++order,
+          place: prior?.place ?? calls.size + 1, states: prior?.states ?? [] };
+        const began = call.states.some(row => row.status === "in_progress" || hasValue(row.content) || hasValue(row.rawOutput));
+        call.states.push(state);
+        if (call.own === undefined && (named || (classification !== "client" && (failed || state.status === "completed")))) {
+          call.own = recordOwn(active, call);
+        } else if (prior === undefined && toolName(parts) === LOOKUP) active.tools.push(plainTool("lookup"));
+        calls.set(key, call);
+        if (classification === "client" && call.own === undefined) {
           // A lookup of tools has the same class, but it calls no client tool.
           if (update.status === "completed" && grokProfile.client.bridgeTool(parts, bridge) !== undefined) active.bridged.add(key);
           return;
         }
-        const hasText = update.rawOutput != null || update.content != null;
-        // A failed report can have the text of the refusal. The end of the prompt demands that refusal.
-        if (failed && hasText) active.failedWithText.push(own ?? ownToolName(toolName(parts)));
-        else if (hasText || update.status === "completed") stop("own_tool");
+        if (failed && call.own !== undefined) {
+          const slots = refusals.get(active);
+          const refusal = slots?.shift();
+          if (refusal !== undefined) {
+            call.own.refused = "yes";
+            call.own.refusalOrder = refusal < call.first ? "before_first_report" : "before_failed";
+            active.unpairedRefusals = slots?.length ?? 0;
+          } else active.beganUnmatched ||= began;
+          if (hasValue(state.content) || hasValue(state.rawOutput)) active.failedWithText.push(call.own.tool);
+        } else if (state.status === "completed") stop("own_completed");
+        else if (hasValue(state.rawOutput)) stop("own_output");
         return;
       }
-      if (typeof row.method === "string" && isRpcId(row.id)) { stop("own_tool"); return; }
+      if (typeof row.method === "string" && isRpcId(row.id)) { stop("grok_request", methodGroup(row.method)); return; }
       if (id === undefined || row.id !== id || active === undefined) return;
       const result = object(row.result), usage = object(object(result?._meta)?.usage), count = usage?.modelCalls;
       active.ended = result?.stopReason === "end_turn";
@@ -163,6 +236,8 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         from = to + 1;
         let row: ObjectValue | undefined;
         try { row = parseRpc(Buffer.from(utf8.decode(line))); } catch { /* Invalid frame. */ }
+        const secret = word();
+        if (secret !== undefined && (line.includes(secret) || (row !== undefined && JSON.stringify(row).includes(secret)))) stop("word_seen");
         if (row?.jsonrpc !== "2.0") stop("unread_frame");
         else receive(row);
       }
@@ -184,6 +259,7 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         const server = Array.isArray(servers) ? object(servers[0]) : undefined;
         if (typeof server?.name !== "string") { stop("unread_frame"); return false; }
         bridge = server.name;
+        bridges.set(chat, bridge);
         const headers = Array.isArray(server.headers) ? server.headers.map(object) : [];
         const capability = headers.find(header => header?.name === CAPABILITY_HEADER)?.value;
         if (typeof capability === "string") capabilities.set(capability, chat);
@@ -194,12 +270,15 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         if (meter === undefined) return false;
         ended = false; calls.clear(); id = row.id; foreign = params.sessionId;
         const turn: Turn = { chat, at: performance.now(), meter, elapsed: 0, keys: [], exact: null, ended: false, attempted: [], refused: [],
-          failedWithText: [], bridged: new Set(), tools: [], slash: startsWithSlash(params.prompt) };
+          ownCalls: [], unpairedRefusals: 0, beganUnmatched: false, failedWithText: [], bridged: new Set(), tools: [], slash: startsWithSlash(params.prompt) };
+        refusals.set(turn, []);
         running.set(chat, turn);
         turns.push(turn);
       }
       return Reflect.apply(write, child.stdin, [chunk, ...args]) === true;
     };
   };
-  return { attach, guard, bridgeCall, turns, models, commands };
+  // A guard request can reach the relay without a decision in the log. Only the relay can reject this turn.
+  const relayBlocked = () => stop(turns.some(turn => turn.beganUnmatched) ? "own_began_unmatched" : "own_open_at_end");
+  return { attach, guard, bridgeCall, relayBlocked, turns, models, commands };
 };

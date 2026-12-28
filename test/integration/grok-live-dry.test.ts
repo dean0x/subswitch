@@ -57,22 +57,26 @@ for (const signal of ["SIGINT", "SIGHUP"] as const) {
     assert.equal(status, 1, lines[0]);
     const report = JSON.parse(lines[0] ?? "null");
     assert.equal(report.fault, "signal");
-    assert.deepEqual([report.counts.starts, report.counts.prompts], [1, 3]);
+    assert.deepEqual([report.counts.starts, report.counts.prompts], [1, 1]);
     assert.equal(report.rows.cleanup.result, "pass", lines[0]);
-    // The rows with proof keep it. A row with no proof names the stop.
-    for (const row of ["own_tools", "slash_text", "second_model"]) assert.equal(report.rows[row].result, "pass", row);
-    for (const row of ["edit", "large_result", "wait"]) assert.deepEqual([report.rows[row].result, report.rows[row].cause], ["not_proven", "signal"], row);
+    assert.equal(report.rows.anthropic.result, "pass", lines[0]);
+    for (const row of ["own_tools", "slash_text", "wait"]) {
+      assert.deepEqual([report.rows[row].result, report.rows[row].cause], ["not_run", "signal"], row);
+    }
+    for (const row of ["edit", "large_result", "second_model"]) {
+      assert.deepEqual([report.rows[row].result, report.rows[row].cause], ["not_proven", "signal"], row);
+    }
   });
 }
 
 for (const { name, rehearsal, fault, starts, prompts } of [
   // The client holds its first tool call until the check stops it, so only the time limit can end this run.
   { name: "the total time limit", rehearsal: { totalMs: 8_000, onFirstTool: (signal: AbortSignal) => once(signal, "abort") },
-    fault: "time_limit", starts: 1, prompts: 3 },
+    fault: "time_limit", starts: 1, prompts: 1 },
   // One call for the prompt and one for each of its first two tool calls.
   { name: "the model call cap", rehearsal: { caps: { modelCalls: 3 } }, fault: "model_calls_cap", starts: 1, prompts: 1 },
-  // The subagent starts the second chat. Its prompt is over the cap.
-  { name: "the prompt cap", rehearsal: { caps: { prompts: 3 } }, fault: "prompts_cap", starts: 2, prompts: 3 },
+  // The prompt for the wait is over the cap.
+  { name: "the prompt cap", rehearsal: { caps: { prompts: 3 } }, fault: "prompts_cap", starts: 1, prompts: 3 },
 ] as const) {
   it(`stops everything at ${name}`, async t => {
     const dir = await root(t), lines: string[] = [];
