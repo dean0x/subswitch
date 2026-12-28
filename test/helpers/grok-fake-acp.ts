@@ -330,8 +330,13 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
     }
   };
 
-  const prompt = async (id: unknown): Promise<void> => {
+  const prompt = async (id: unknown, blocks: readonly Fields[]): Promise<void> => {
     await connected;
+    // A text that starts with "/" is a command of the program itself. The turn ends and no model sees the text.
+    if (blocks.some(({ text }) => typeof text === "string" && text.trimStart().startsWith("/"))) {
+      send({ id, result: { stopReason: "end_turn" } });
+      return;
+    }
     const turns = options.turns ?? [[{ do: "say", text: "Sample reply" }]];
     const steps = turns[Math.min(prompts++, turns.length - 1)] ?? [];
     pending = id;
@@ -387,7 +392,7 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
         // The protocol has no field for the model name in this reply.
         send({ id, result: options.confirmModel === true ? { _meta: { model: { Ok: model } } } : {} });
         return;
-      case "session/prompt": await prompt(id); return;
+      case "session/prompt": await prompt(id, params.prompt as readonly Fields[]); return;
       default: send({ id, error: { code: -32_601, message: "Method not found" } });
     }
   };

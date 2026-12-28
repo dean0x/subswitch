@@ -5,7 +5,7 @@ description: "Use for the Grok Build route, ACP start and turns, the tool guard,
 category: architecture
 directories: [src, test/helpers, test/unit, test/integration]
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Grok Build route
@@ -22,6 +22,7 @@ updated: 2026-12-28
 - **KB-INV-9** Read a call name from `_meta["x.ai/tool"].name` before `title`. Merge partial reports by call ID. Keep identity parts, not tool arguments, in `partialCalls` in `src/grok-profile.ts`.
 - **KB-INV-10** Keep the Grok profile options local. Do not change ACP defaults for Antigravity or Devin. `test/unit/acp-golden.test.ts` pins Antigravity bytes.
 - **KB-INV-11** Prefer an idle chat if it can give the needed place. Otherwise, only a chat that waits for a tool result can give its place. Resume it only with a full batch of its own tool result IDs. See `oldestHeld` and `yieldedResult` in `src/acp-conversation.ts`.
+- **KB-INV-12** Never start a Grok prompt with the text of the user. Grok takes a leading `/` as its own command. The guide or the history preface starts the first message, and `messagePreface` in `src/grok-profile.ts` starts each later one.
 - **KB-AP-1** Do not use an ACP tool report as proof that the hook gave permission. The hook checks before a tool runs; `ownCalls` checks what Grok reports. Keep both controls.
 - **KB-AP-2** Do not admit a new own tool name on the strength of a list or a fake. Require live proof of hook refusal and a failed report first. Add only proven names to `GROK_OWN_TOOL_NAMES`. Never add a web tool.
 - **KB-AP-3** Do not start an installed program in tests. Keep the fake-only start exception in `test/helpers/deny-exec-file.ts` and the loopback guard in `test/helpers/network-guard.mjs`.

@@ -267,6 +267,9 @@ const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => {
   ].join("\n");
 };
 
+/** Grok runs a prompt that starts with "/" as its own command, and the model does not see it. */
+const MESSAGE_PREFACE = "The conversation continues with the text below:";
+
 const finalStatus: Policy["finalStatus"] = () => false;
 /** The engine does not call this for a prompt that the client cancelled. */
 const classifyEnd: AcpConversationPolicy<undefined, GrokProfileError>["classifyEnd"] = (end, { textBytes, calls, lostCall }) => {
@@ -314,6 +317,7 @@ const conversation = {
   classifyReport,
   namesOwnTool,
   toolGuide,
+  messagePreface: MESSAGE_PREFACE,
 } satisfies Policy;
 
 export const grokProfile = { client, conversation, messageIdPrefix: "msg_grok_", usageStem: "grok-usage", events: GROK_EVENTS } as const;
