@@ -122,7 +122,8 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
     turn.tools.push(seen);
     return {
       answered: (body: string): void => {
-        const answer = bridgeAnswer(body);
+        const answer = bridgeAnswer(body), secret = word();
+        if (secret !== undefined && (body.includes(secret) || answer?.text.includes(secret) === true)) { stop("word_seen"); return; }
         if (answer === undefined) return;
         seen.bytes = Buffer.byteLength(answer.text);
         seen.millis = Math.round(performance.now() - at);
@@ -161,6 +162,7 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
       running.delete(chat); id = undefined; ended = true;
     };
     const receive = (row: ObjectValue) => {
+      if (typeof row.method === "string" && isRpcId(row.id)) { stop("grok_request", methodGroup(row.method)); return; }
       model.received(row);
       const active = running.get(chat);
       if (row.method === "session/update") {
@@ -214,7 +216,6 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         else if (hasValue(state.rawOutput)) stop("own_output");
         return;
       }
-      if (typeof row.method === "string" && isRpcId(row.id)) { stop("grok_request", methodGroup(row.method)); return; }
       if (id === undefined || row.id !== id || active === undefined) return;
       const result = object(row.result), usage = object(object(result?._meta)?.usage), count = usage?.modelCalls;
       active.ended = result?.stopReason === "end_turn";
@@ -237,7 +238,10 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         let row: ObjectValue | undefined;
         try { row = parseRpc(Buffer.from(utf8.decode(line))); } catch { /* Invalid frame. */ }
         const secret = word();
-        if (secret !== undefined && (line.includes(secret) || (row !== undefined && JSON.stringify(row).includes(secret)))) stop("word_seen");
+        if (secret !== undefined && (line.includes(secret) || (row !== undefined && JSON.stringify(row).includes(secret)))) {
+          stop("word_seen");
+          continue;
+        }
         if (row?.jsonrpc !== "2.0") stop("unread_frame");
         else receive(row);
       }

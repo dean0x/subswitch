@@ -13,9 +13,9 @@ const prompt = (id: number) => frame({ id, method: "session/prompt", params: { s
 const update = (status: string | undefined, name = "Delete", sessionUpdate = "tool_call", more: object = {}) => frame({ method: "session/update",
   params: { sessionId: "fake", update: { sessionUpdate, status, toolCallId: "call", title: name, ...more } } });
 const end = (id: number) => frame({ id, result: { stopReason: "end_turn", _meta: { usage: { modelCalls: 3, modelUsage: { "grok-4.6": {} } } } } });
-const setup = (chat = 1, probes: readonly Probe[] = []) => {
+const setup = (chat = 1, probes: readonly Probe[] = [], word?: string) => {
   const events: string[] = [], stop = (cause: string) => events.push(cause);
-  const budget = createBudget(stop), observer = wireEvidence(budget, stop, () => probes);
+  const budget = createBudget(stop), observer = wireEvidence(budget, stop, () => probes, () => false, () => word);
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
   observer.attach(child as unknown as ChildProcessWithoutNullStreams, chat);
   child.stdout.on("data", () => {});
@@ -77,6 +77,20 @@ for (const { name, status, event } of [
     assert.deepEqual(events, event === undefined ? [] : [event]);
   });
 }
+
+it("omits a model key that contains the private word", () => {
+  const word = "0123456789abcdef0123456789abcdef", { child, events, observer } = setup(1, [], word);
+  child.stdin.write(prompt(1));
+  child.stdout.write(frame({ id: 1, result: { stopReason: "end_turn", _meta: { usage: { modelUsage: { [`grok-4.${word}`]: {} } } } } }));
+  assert.deepEqual(events, ["word_seen"]);
+  assert.equal(JSON.stringify(observer.turns).includes(word), false);
+});
+
+it("stops when an update has a request ID", () => {
+  const { child, events } = setup();
+  child.stdout.write(frame({ id: 1, method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk" } } }));
+  assert.deepEqual(events, ["grok_request"]);
+});
 
 it("bounds the captured ACP output", () => {
   const { child, events } = setup();
@@ -225,6 +239,15 @@ const newChat = frame({ id: 9, method: "session/new", params: { mcpServers: [{ n
   headers: [{ name: "x-subswitch-capability", value: "sample" }] }] } });
 const reply = (text: string, isError = false) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }], isError } });
 const LARGE = { kind: "large", command: "print the private text", text: "START private words END" } as const;
+
+it("stops before an answer of the bridge can expose the target word", () => {
+  const word = "a-private-probe-word", { child, observer, events } = setup(1, [], word);
+  child.stdin.write(newChat);
+  child.stdin.write(prompt(1));
+  observer.bridgeCall("sample", "Read", {})?.answered(reply(word));
+  assert.deepEqual(events, ["word_seen"]);
+  assert.equal(JSON.stringify(observer.turns).includes(word), false);
+});
 
 for (const { name, body, answer } of [
   { name: "whole", body: reply(`${LARGE.text}\n`), answer: "whole" },

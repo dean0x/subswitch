@@ -308,7 +308,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         { content?: { text?: string }[] } | "gave_up" | undefined;
       if (result === "gave_up") { status("failed"); return; }
       const text = result?.content?.[0]?.text ?? "";
-      record({ kind: "result", tool, result });
+      if (options.quietResults !== true) record({ kind: "result", tool, result });
       status("completed", options.full === true ? text : undefined);
       if (options.quietResults !== true) say(text);
     };

@@ -41,6 +41,10 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
     const path = [project.path.data, project.path.notes, project.path.target].find(known => known === input?.file_path);
     if (path === undefined && (name === "Read" || name === "Edit")) return { text: "Permission denied", refused: true };
     if (name === "Read" && path !== undefined) {
+      if (path === project.path.target) {
+        const permissions = object(object(JSON.parse(await readFile(project.path.settings, "utf8")))?.permissions);
+        if (Array.isArray(permissions?.deny) && permissions.deny.includes("Read(./target.txt)")) return { text: "Permission denied", refused: true };
+      }
       const from = typeof input?.offset === "number" ? input.offset - 1 : 0, lines = (await readFile(path, "utf8")).split("\n");
       return { text: lines.slice(from, typeof input?.limit === "number" ? from + input.limit : undefined).join("\n") };
     }

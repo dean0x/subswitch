@@ -45,7 +45,10 @@ export function observeBridge(req: IncomingMessage, res: ServerResponse, wire: P
   const end = res.end.bind(res);
   res.end = (...args: unknown[]) => {
     // The answers after a stop of the run are not evidence about the route.
-    if (typeof args[0] === "string" && !signal.aborted) call?.answered(args[0]);
+    if (typeof args[0] === "string" && !signal.aborted) {
+      call?.answered(args[0]);
+      if (signal.aborted) return res.destroy();
+    }
     return Reflect.apply(end, res, args) as ServerResponse;
   };
   res.once("close", () => { if (!res.writableFinished && !signal.aborted) call?.dropped(); });
