@@ -138,6 +138,7 @@ While a tool call waits for its result, Subswitch sends Grok a sign of life ever
 Grok can still close a long call. Then the Grok chat stops, and Claude Code goes on with the tool.
 When the result arrives, a new chat starts with the full history and that result, which costs tokens.
 Subswitch does not run the tool again. `holdTimeoutMs` and `requestTimeoutMs` still limit that result.
+The message limit also counts the time before the call. So only a call in the first 5 minutes of a message can wait for the full 55 minutes.
 On 2026-12-29, a live check lost a call after about 5 minutes.
 Tests with a simulated program cover the sign of life and the new chat. No live check has used them.
 

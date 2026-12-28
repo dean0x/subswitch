@@ -4,6 +4,7 @@ import http from "node:http";
 import { it, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAcpBridge, type AcpBridgeCall, type AcpBridgeTurn } from "../../src/acp-bridge.js";
+import { GROK_DEFAULT_HOLD_MS } from "../../src/grok-contract.js";
 import { ok } from "../../src/result.js";
 
 const PRIMARY = { path: "/sample/mcp", capabilityHeader: "x-sample-capability", requestRefused: "Request refused.",
@@ -318,4 +319,27 @@ it("ends the stream of a revoked call with the notice and reports the loss once"
   assert.deepEqual(eventData(blocks.at(-1) ?? ""),
     { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: PRIMARY.callRefused }] } });
   assert.deepEqual([held.isOpen(), held.answer(TOOL_RESULT), target.lost], [false, false, [false]]);
+});
+
+it("holds a Grok call for 55 minutes with signs of life, and then ends it", async (t) => {
+  const server = await listen(t, [SIGNS]);
+  const target = peer(server.bind({ autoAnswer: false, holdTimeoutMs: GROK_DEFAULT_HOLD_MS }));
+  await target.initialize();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = target.post(frame("tools/call", 1, { name: TOOL.name, arguments: {} }), { ...target.headers(), ...EVENTS });
+  void pending.catch(() => {});
+  const held = await target.firstHeld(pending);
+  t.mock.timers.tick(55 * 60_000 - 1);
+  assert.equal(held.isOpen(), true);
+  t.mock.timers.tick(1);
+  assert.equal(held.isOpen(), false);
+  assert.deepEqual(target.lost, [true]);
+});
+
+it("stops the signs of life when the call ends", async (t) => {
+  const stopped = t.mock.method(globalThis, "clearInterval");
+  const { pending, held } = await heldStream(t);
+  const blocks = await readStream(await pending, 2, () => { held.answer(TOOL_RESULT); });
+  assert.ok(blocks.length >= 3);
+  assert.equal(stopped.mock.callCount(), 1);
 });

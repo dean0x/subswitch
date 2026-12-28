@@ -496,11 +496,14 @@ export const createAcpConversations = <E extends string, H = never>(
   const yieldHeld = (slot: Slot): void => {
     if (stopResumable(slot, undefined, false)) deps.reportHeldYield?.();
   };
-  /** The agent gave up a call. The client still runs its tool, so a held chat stays resumable until the hold limit. */
-  const giveUp = (slot: Slot, error: Failure): void => {
+  /**
+   * The agent gave up a call, ended its prompt or exited. The client still runs its tool, so a held chat stays resumable
+   * until the hold limit. Returns false if the chat can not resume. It then still runs.
+   */
+  const giveUp = (slot: Slot, error: Failure): boolean => {
     const held = slot.state.type === "held" ? slot.state : undefined;
     const until = held === undefined || limits.holdTimeoutMs === undefined ? undefined : held.since + limits.holdTimeoutMs;
-    if (policy.resumeDroppedCalls !== true || !stopResumable(slot, error, true, until)) stop(slot, error);
+    return policy.resumeDroppedCalls === true && stopResumable(slot, error, true, until);
   };
   const stopAt = (slot: Slot, source: AcpStopSource, error: Failure = "acp_protocol"): void => {
     slot.stopSource ??= source;
@@ -823,7 +826,10 @@ export const createAcpConversations = <E extends string, H = never>(
     }
     dropPending(slot, turn);
     if (slot.turn !== turn) return;
-    if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
+    if (turn.entries.size > 0 || state.type === "answering") {
+      if (!giveUp(slot, "result_not_used")) stop(slot, "result_not_used");
+      return;
+    }
     const reply = replyOf(state);
     if (reply === undefined) return;
     const classified = policy.classifyEnd(result.value, { textBytes: promptOutputBytes(turn), calls: turn.requests.size, lostCall: turn.lostCall });
@@ -986,8 +992,7 @@ export const createAcpConversations = <E extends string, H = never>(
           const entries = slot.state.type === "answering" ? slot.state.entries : turn.entries.values();
           const error = (event.expired ? policy.expiredHoldError : undefined) ?? "result_not_used";
           for (const { call } of entries) if (call === event.call) {
-            if (event.expired) stop(slot, error);
-            else giveUp(slot, error);
+            if (event.expired || !giveUp(slot, error)) stop(slot, error);
             break;
           }
         }
@@ -1006,7 +1011,10 @@ export const createAcpConversations = <E extends string, H = never>(
         } else if (event.reason === undefined) violate(slot, "permission_refused", event.id);
         else stop(slot, event.reason);
         break;
-      case "failure": stop(slot, event.error, true, true, event.detail, event.retryAfterSeconds); break;
+      case "failure":
+        // Only the end of the program keeps the calls. A chat with another fault never resumes.
+        if (event.error !== "process_exited" || !giveUp(slot, event.error)) stop(slot, event.error, true, true, event.detail, event.retryAfterSeconds);
+        break;
       case "shutdown": stop(slot, "relay_shutting_down"); break;
       default: { const unreachable: never = event; return unreachable; }
     }
@@ -1092,12 +1100,12 @@ export const createAcpConversations = <E extends string, H = never>(
     // The split lists only this route's IDs. A result of another route cannot resume this turn.
     const count = suffix.flatMap(blocksOf).filter(block => block.type === "tool_result").length;
     if (count !== ids.length) return undefined;
-    // After the hold limit the IDs have the same state as the IDs of an expired hold.
-    if (record.until !== undefined && now() >= record.until) {
-      for (const id of ids) recentIds.set(id, policy.expiredHoldError);
-      return undefined;
-    }
-    return record;
+    // After a limit the IDs give its error, and a new message starts a new chat.
+    const past = (limit: number | undefined): boolean => limit !== undefined && now() >= limit;
+    const messageEnded = past(record.budget.end);
+    if (!messageEnded && !past(record.until)) return record;
+    for (const id of ids) recentIds.set(id, messageEnded ? "turn_timeout" : policy.expiredHoldError);
+    return undefined;
   };
 
   const submit = (canonicalModel: string, input: unknown, reply: Reply): AcpSubmitResult<E> => {
@@ -1230,11 +1238,7 @@ export const createAcpConversations = <E extends string, H = never>(
     }
     const previous = policy.restartKeepsLimits && replaced?.state.type === "held" ? replaced.turn : undefined;
     const budget = yielded === undefined ? previous && budgetOf(previous) : { ...yielded.budget };
-    if (yielded !== undefined) {
-      const { end } = yielded.budget;
-      if (end !== undefined && now() >= end) return err("turn_timeout");
-      for (const id of lostIds) recentIds.set(id, undefined);
-    }
+    if (yielded !== undefined) for (const id of lostIds) recentIds.set(id, undefined);
     const slot: Slot = { id: `${policy.conversationIdPrefix}${++next}`, model, tools: { names, digest: body.toolDigest },
       systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply }, skips: 0 };
     start(slot, body, key.value, text.value, reply, evict, budget, yieldPlace);
