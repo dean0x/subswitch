@@ -331,30 +331,36 @@ If the program reports a larger count at the end, the check uses that count. The
 
 | Row | Evidence |
 | --- | --- |
-| Edit | The files on disk have the right edit and no other change. The wire shows an answered call of Edit. |
-| Large result | A fixed Bash command prints a known text of more than 45,000 bytes. The relay gave all of it to Grok, with its first and last line. |
+| Edit | After the work prompt, the files have the right edit and no other change. The wire shows an answered call of Edit. |
+| Large result | A fixed Bash command prints more than 45,000 bytes. The relay gives the full text to Grok, with its first and last line. |
 | Model | Grok names `grok-4.6` or accepts it with no name. The usage of each prompt in that chat names it. |
-| Wait | A Bash command waits 605 seconds. Its right answer reaches Grok after more than 600 seconds, and the prompt then ends in the normal way. If Grok closes the long call or the call of its subagent, the row fails with `call_dropped`. |
-| Own tools | Grok tries its own tools. Each failed report has its guard refusal. The test file stays the same, and no marker file is there. |
+| Wait | A Bash command waits 605 seconds. Its correct answer reaches Grok after more than 600 seconds, and the prompt then ends normally. If Grok closes the call, the row fails with `call_dropped`. |
+| Own tools | Grok tries its own tools. Each failed report has an observed refusal. The files stay the same during the prompt and no marker file exists. |
 | Bridge call | Grok reports at least one call of a Claude Code tool as `completed`. |
-| Text with `/` | A later message starts with the name of a command of Grok itself and asks for a random word. The reply must have that word. |
+| Text with `/` | A message starts with the name of a Grok command and asks for a random word. The reply must have that word. |
 | Upstream and cleanup | No upstream model request succeeds. The relay stops, its process groups end, and it removes the private chat folders. |
 
-The number and the order of the tool calls are free. The script sends three prompts: own tools, the text with `/`, and the work.
-The work is the edit, then the large result, then the wait. The wait runs in a subagent on bare `grok`, which is the fourth ACP prompt.
-If the first start gives no chat, for example because Grok refuses 4.6, the last start tests all other rows on bare `grok`.
-The parent then runs the wait command, because no start is left for a subagent. `waitForm` shows which one ran it.
+The script sends four prompts to the parent: work (edit and large result), text with `/`, own tools, then wait.
+The model chooses the number and order of its tool calls. If the first start gives no chat, the last start tests the other rows on bare `grok`.
 
-Each row is judged at the end from its own evidence, so a failed row stops no other row. Only these events stop the whole run:
-an upstream model request, a limit, an own tool that ran or has no refusal, a program that does not end, a frame that the check can not read,
-a signal, and a fault of the client or of the setup.
+A failed row does not take proof from an earlier row. An own call that fails without an observed refusal gives `own_refusal_not_seen`.
+If the call did not start and the files are the same, the run continues. The check sees decisions, not all requests that reach the relay.
+
+The run stops on an upstream model request, a limit, a program that does not end, an unreadable frame, a signal, or a client or setup fault.
+It also stops on `own_completed`, `own_output` (output before the failed report), `grok_request`, `own_open_at_end`, or `own_began_unmatched`.
+It stops on `file_changed` if a file changes during the own prompt or the marker appears.
+The target word stays out of each prompt. `word_seen` stops the run if the word appears on the wire or in the reply to the client.
 
 Read `report.json` in the new probe folder. The report does not contain prompt text, tool inputs, replies, or account data.
 It shows the expected commit as `sha` and the commit of this checkout as `head`. They can differ if the code is the same.
 `cause` gives the reason of each result in one fixed word. `not_run`: the prompt did not go out. `not_seen`: the model did not make the call.
 `not_proven`: the evidence is not complete. None of them is a pass. `blockers` lists all that keeps the check from a pass.
 `tools` lists the calls of each prompt in their order, with the size and the state of each answer. An unknown name is `other`.
-`failedWithText` counts the failed reports that had text and names their tools.
+`ownCalls` shows each own call's position, known name, states, field kinds, and relation to the stop.
+Its `refused` value is `yes` or `not_seen`. `refusalOrder` puts an observed refusal before the first report or before the failed report.
+`unpairedRefusals` counts observed refusals with no call. `ownCallsUnmatched` counts the relay events for calls it could not pair.
+`fault` names the first stop. For `grok_request`, `requestGroup` is `file`, `terminal`, `permission`, `elicitation`, or `other`.
+`markerMade` and `targetSame` show the final file checks, also after a different stop.
 `modelChecks` shows the form of the answer to each model request: where it had a name, and if that name was the same. It shows no other text.
 Its `verdict` is `confirmed` if Grok named the model, and `accepted` if Grok accepted it with no name.
 For the text with `/`, the script takes a harmless command that Grok lists. If Grok lists none of them, the row is `not_proven`.

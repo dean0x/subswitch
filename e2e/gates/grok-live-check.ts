@@ -36,7 +36,8 @@ const next: Readonly<Record<Row, Next>> = { edit: "stop_no_merge", bridge_call: 
 const nextOf = (row: Row, { result, cause }: Verdict): Next =>
   row === "wait" && cause !== "short_wait" && (result === "fail" || result === "not_proven") ? "stop_no_merge" : next[row];
 const SHOWN_TOOLS = 40, REPORT_BYTES = 128 * 1024;
-type PromptName = "work" | "slash" | "own" | "wait";
+const PROMPT_ORDER = ["work", "slash", "own", "wait"] as const;
+type PromptName = typeof PROMPT_ORDER[number];
 
 /** Changes for a rehearsal with the fake program. A live run ignores them. */
 interface Rehearsal extends FakeClientOptions {
@@ -235,7 +236,7 @@ async function run(options: RunOptions) {
 export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, out: (text: string) => void,
   rehearsal: Rehearsal = {}): Promise<number> {
   if (args.length === 1 && args[0] === "--print") {
-    out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, prompts: PROMPTS }));
+    out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, order: PROMPT_ORDER, prompts: PROMPTS }));
     return 0;
   }
   const [flag, scratchFlag, root, extra, expected] = args;

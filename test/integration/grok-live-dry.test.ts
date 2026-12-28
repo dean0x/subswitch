@@ -22,6 +22,7 @@ it("prints the go line and caps without setup", async () => {
   const printed = JSON.parse(lines[0] ?? "null");
   assert.equal(printed.goFile, "grok-live-2.go");
   assert.equal(printed.caps.modelCalls, 40);
+  assert.deepEqual(printed.order, ["work", "slash", "own", "wait"]);
 });
 
 it("refuses CI before it touches the scratch folder", async t => {
