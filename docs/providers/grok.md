@@ -127,6 +127,13 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 
 At a limit, a new chat can take the place of the chat with the longest wait for a tool result (2 minutes minimum).
 That chat starts again with its full history when its tool results arrive, which costs tokens.
+
+While a tool call waits for its result, Subswitch sends Grok a sign of life every 15 s.
+Grok can still close a long call. Then the Grok chat stops, and Claude Code goes on with the tool.
+When the result arrives, a new chat starts with the full history and that result, which costs tokens.
+Subswitch does not run the tool again. `holdTimeoutMs` and `requestTimeoutMs` still limit that result.
+On 2026-12-29, a live check lost a call after about 5 minutes.
+Tests with a simulated program cover the sign of life and the new chat. No live check has used them.
 If no place is free, the relay returns the busy reply: HTTP 503 with a wait time of 15 s.
 Nothing ran for that request, so Claude Code can send it again by itself. Claude Code sets the number of tries.
 
