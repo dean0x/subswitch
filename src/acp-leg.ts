@@ -34,6 +34,7 @@ export interface AcpLegRuntime<W extends Workspace, E extends string, H> {
   readonly controls: {
     readonly checkControls: (workspace: W, phase: Parameters<Session<E, H>["checkControls"]>[0]) => Promise<Result<void, Code<E>>>;
     readonly afterPrompt: (workspace: W) => Promise<Result<void, Code<E>>>;
+    readonly checkOwnCalls?: (workspace: W) => boolean;
     readonly readStopEvidence: (workspace: W) => Promise<H>;
     readonly initialStopEvidence: H;
   };
@@ -266,7 +267,9 @@ const startSession = <W extends Workspace, E extends string, H>(
       const checked = await controls.afterPrompt(workspace);
       return checked.ok ? result : checked;
     };
+    const { checkOwnCalls } = controls;
     return ok({ bridgeName: workspace.bridgeName, checkControls, prompt,
+      ...(checkOwnCalls === undefined ? {} : { checkOwnCalls: () => checkOwnCalls(workspace) }),
       ...(acp.resolvedModel === undefined ? {} : { resolvedModel: acp.resolvedModel }),
       revoke: binding.value.revoke, cancel: acp.cancel, stop, hookEvidence: () => hookEvidence,
       ...(child.errorOutputBytes === undefined ? {} : { errorOutputBytes: child.errorOutputBytes }) });

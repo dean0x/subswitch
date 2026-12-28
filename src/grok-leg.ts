@@ -164,6 +164,7 @@ export const createGrokLeg = (options: GrokLegOptions) => {
           chat.guard.endPrompt();
           return chat.checks.endPrompt() ? ok(undefined) : err("builtin_tool_blocked");
         },
+        checkOwnCalls: workspace => chats.get(workspace.bridgeName)?.checks.endPrompt() === true,
         readStopEvidence: async () => undefined, initialStopEvidence: undefined,
       };
       return ok({ workspaces, controls, runner: startRunner(ready.value), stateDir, port });

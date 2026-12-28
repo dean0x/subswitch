@@ -5,7 +5,7 @@ import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { GROK_EVENTS } from "../../src/provider-events.js";
 import { writeFakeGrok, type GrokFakeOptions } from "../helpers/grok-fake-acp.js";
-import { callsOf, failedWith, grokRelay, idOf, next, requestsOf, run, startsOf, textOf, toolRequest, toolResult, user,
+import { callsOf, ended, failedWith, grokRelay, idOf, next, requestsOf, run, startsOf, textOf, toolRequest, toolResult, user,
   type GrokRelay } from "../helpers/grok-relay-fixture.js";
 
 const RESULT = "LONG-RESULT";
@@ -64,6 +64,28 @@ it("ends a result that comes after the hold limit, also after the program droppe
   assert.equal((await f.post({ ...toolRequest, messages: again })).status, 200);
   assert.equal(startsOf(await f.records()).length, 2);
 });
+
+for (const [label, fake, giveUp] of [
+  ["drops the call", { callLimitMs: 300 }, () => {}],
+  ["exits", {}, (f: GrokRelay) => {
+    const [program] = f.programs;
+    assert.ok(program !== undefined && !ended(program));
+    program.kill("SIGKILL");
+  }],
+] as const) {
+  it(`stops the chat if the program ${label} and one of its own tools has no end report`, async t => {
+    const own = { do: "own", name: "run_terminal_command", input: { command: "true" }, end: "unfinished" } as const;
+    const f = await grokRelay(t, { fake: { turns: [[own, run]], ...fake } });
+    const first = await f.post(toolRequest);
+    assert.deepEqual([first.status, callsOf(first).length], [200, 1]);
+    giveUp(f);
+    const blocked = () => f.logs.some(line => line.includes(GROK_EVENTS.builtinToolBlocked));
+    for (let i = 0; i < 200 && !blocked(); i++) await delay(25);
+    assert.ok(blocked(), "The relay did not log the tool of the program");
+    failedWith(await f.post({ ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first), RESULT)]) }), "result_not_used");
+    assert.equal(startsOf(await f.records()).length, 1);
+  });
+}
 
 it("refuses a result for a dropped call with a changed history", async t => {
   const f = await limited(t);

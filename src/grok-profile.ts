@@ -247,7 +247,7 @@ export const createGrokChecks = (bridge: string, logger: Pick<Logger, "log">, ta
     } satisfies Pick<AcpProfile<GrokProfileError>, "checkSession" | "sessionModel" | "promptUsage">,
     /** True if the last tool list passes. From then on, a list that does not pass ends the chat. */
     admitPrompt: (): boolean => prompting ||= listPasses,
-    /** At the end of a prompt: true if no report shows that an own tool ran. */
+    /** At the end of a prompt, or before a stopped chat can resume: true if no report shows that an own tool ran. */
     endPrompt: calls.end,
   };
 };

@@ -15,8 +15,9 @@
  * precise than expected:
  *
  *   1. `CodexHandlerDeps<P>` sharing one type parameter between `providerId` and `auth`
- *      is what fails the WIRING SITE. That diagnostic survives the brand's removal —
- *      inference still fixes the parameter from one field and rejects the other.
+ *      is what fails the WIRING SITE. Inference fixes the parameter from `providerId`
+ *      and rejects `auth`. This diagnostic also needs the brand: without the `provider`
+ *      field, TypeScript 7.1 accepts the call and the directive there goes unused.
  *   2. The `provider: P` field is what keeps `ProviderCredential`/`ProviderAuth` VALUES
  *      from being interchangeable anywhere else — passed to a helper, stored in a table,
  *      returned from a factory — where no shared parameter is doing the work. Without it,
@@ -56,13 +57,13 @@ const wiringAnotherProvidersCredentialIsACompileError = <P extends ProviderId, Q
   otherProvidersAuth: ProviderAuth<Q>,
 ): void => {
   createCodexHandler({
-    // @ts-expect-error the handler's id and its credential must name the same provider.
-    // Inference fixes the parameter from `auth`, so the mismatch surfaces here.
     providerId,
     provider,
     pingIntervalMs,
     loginCommand,
     logger,
+    // @ts-expect-error the handler's id and its credential must name the same provider.
+    // Inference fixes the parameter from `providerId`, so the mismatch surfaces here.
     auth: otherProvidersAuth,
     cache,
   });
