@@ -75,14 +75,18 @@ it("gives two calls of one window to the client together, and separate calls one
   assert.deepEqual(callsOf(second).map(call => call.name), ["Bash"]);
 });
 
-it("serves the selected model when the program confirms it in the reply metadata", async t => {
-  const f = await relay(t, [[{ do: "say", text: "Selected model reply" }]], { confirmModel: true });
-  const reply = await f.post({}, { id: "grok:grok-4.6" });
-  assert.deepEqual([reply.status, textOf(reply)], [200, "Selected model reply"]);
-});
+for (const [label, options] of [
+    ["accepts the model request with no name", {}], ["names it in the reply metadata", { confirmModel: true }],
+] as const) {
+  it(`serves a model that is not the current one when the program ${label}`, async t => {
+    const f = await relay(t, [[{ do: "say", text: "Selected model reply" }]], options);
+    const reply = await f.post({}, { id: "grok:grok-4.6" });
+    assert.deepEqual([reply.status, textOf(reply)], [200, "Selected model reply"]);
+  });
+}
 
-it("sends no prompt for a model that the program does not confirm, and names the other listed models", async t => {
-  const f = await relay(t, [[{ do: "say", text: "no" }]]);
+it("sends no prompt for a model that the program refuses, and names the other listed models", async t => {
+  const f = await relay(t, [[{ do: "say", text: "no" }]], { modelError: -32_602 });
   const reply = await f.post({}, { id: "grok:grok-4.6" });
   assert.deepEqual([reply.status, reply.error], [409,
     "Grok did not confirm the model grok-4.6 for this chat. Listed models: grok:grok-4.7."]);

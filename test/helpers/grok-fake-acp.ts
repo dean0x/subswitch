@@ -72,6 +72,8 @@ export interface GrokFakeOptions {
   readonly model?: string;
   /** Confirm the selected model in the reply metadata. */
   readonly confirmModel?: boolean;
+  /** Answer the model request with an error of this code. */
+  readonly modelError?: number;
   /** The steps of each prompt. The last entry serves all later prompts. */
   readonly turns?: readonly (readonly GrokFakeStep[])[];
   /** Ignore the end of the input and SIGTERM. */
@@ -374,10 +376,13 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
         return;
       }
       case "session/set_model":
-        if (options.confirmModel === true && typeof params.modelId === "string") {
-          model = params.modelId;
-          send({ id, result: { _meta: { model: { Ok: model } } } });
-        } else send({ id, result: {} });
+        if (options.modelError !== undefined || typeof params.modelId !== "string") {
+          send({ id, error: { code: options.modelError ?? -32_602, message: "Model not available" } });
+          return;
+        }
+        model = params.modelId;
+        // The protocol has no field for the model name in this reply.
+        send({ id, result: options.confirmModel === true ? { _meta: { model: { Ok: model } } } : {} });
         return;
       case "session/prompt": await prompt(id); return;
       default: send({ id, error: { code: -32_601, message: "Method not found" } });

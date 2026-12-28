@@ -125,7 +125,8 @@ it("serves the current model when nothing else names the model", async t => {
 });
 
 const unconfirmed: readonly (readonly [string, Script])[] = [
-  ["the model is not the current one and the reply names none", { model: other }],
+  ["the reply names no model and an update before it names another model", { model: other,
+    beforeModelReply: [update("config_option_update", { currentModelId: wanted })] }],
   ["the reply names another model", { modelReply: { models: { currentModelId: other } } }],
   ["the reply reports an error instead of a model name", { model: other, modelReply: { _meta: { model: { Err: other } } } }],
   ["the error names the current model", { modelReply: { _meta: { model: { Err: wanted } } } }],
@@ -149,8 +150,6 @@ const unconfirmed: readonly (readonly [string, Script])[] = [
     modelReply: { currentModelId: other, models: { currentModelId: wanted } },
   }],
   ["an update before the reply names another model", { beforeModelReply: [update("config_option_update", { currentModelId: other })] }],
-  ["the session names no current model and the reply names none", { current: null }],
-  ["the current model is another one that no list shows", { current: "auto-smart" }],
 ];
 for (const [label, script] of unconfirmed) {
   it(`sends no prompt when ${label}, and names the listed Grok models`, async t => {
@@ -177,6 +176,40 @@ for (const [label, script] of confirmed) {
     const f = client(t, script);
     assert.ok((await f.open()).ok);
     assert.equal(f.acp.resolvedModel(), other);
+    assert.deepEqual(f.rows, [{ event: "grok_model_confirmed", fields: { model: other } }]);
+  });
+}
+
+const accepted: readonly (readonly [string, Script])[] = [
+  ["the model is not the current one", { model: other }],
+  ["the reply has empty metadata", { model: other, modelReply: { _meta: {} } }],
+  ["the reply reports a success with no name in its metadata", { model: other, modelReply: { _meta: { model: { Ok: null } } } }],
+  ["the session names no current model", { current: null }],
+  ["the current model is a different one", { current: "auto-smart" }],
+  ["only a second session names a model", { model: other,
+    beforeModelReply: [update("config_option_update", { currentModelId: other }, "second")] }],
+];
+for (const [label, script] of accepted) {
+  it(`serves a listed model after a success reply with no name when ${label}, and does not call it named`, async t => {
+    const f = client(t, script);
+    assert.ok((await f.open()).ok);
+    assert.deepEqual(f.rows, [{ event: "grok_model_accepted", fields: { model: script.model ?? wanted } }]);
+    assert.equal(f.acp.resolvedModel(), undefined);
+  });
+}
+
+for (const [label, script] of [
+  ["the list is empty", { model: other, listed: [] }],
+  ["the list has only a name in a wrong form", { model: other, listed: ["not a name"] }],
+  ["the list is empty and only a second session names the model", { model: other, listed: [],
+    beforeModelReply: [update("config_option_update", { currentModelId: other }, "second")] }],
+] as const) {
+  it(`refuses a success reply with no name when ${label}`, async t => {
+    const f = client(t, script);
+    assert.deepEqual(await f.open(), err("model_unavailable"));
+    assert.deepEqual(f.failures, [{ error: "model_unavailable", detail: `Grok did not confirm the model ${other} for this chat.` }]);
+    assert.deepEqual(f.rows, []);
+    assert.equal(f.stopped(), true);
   });
 }
 
@@ -186,20 +219,17 @@ it("serves the current model when the reply gives the model in an unknown form",
   assert.equal(f.acp.resolvedModel(), wanted);
 });
 
-it("does not take the model name of a second session as the confirmation", async t => {
-  const f = client(t, { model: other, beforeModelReply: [update("config_option_update", { currentModelId: other }, "second")] });
-  assert.deepEqual(await f.open(), err("model_unavailable"));
-});
-
-it("ends a running chat when a later update names another model", async t => {
-  const f = client(t);
-  assert.ok((await f.open()).ok);
-  const turn = f.prompt();
-  f.send(update("config_option_update", { currentModelId: other }));
-  f.finish();
-  assert.deepEqual(await turn, err("model_unavailable"));
-  assert.equal(f.stopped(), true);
-});
+for (const [proof, model, another] of [["named", wanted, other], ["accepted with no name", other, wanted]] as const) {
+  it(`ends a running chat when a later update names another model than the one that was ${proof}`, async t => {
+    const f = client(t, { model });
+    assert.ok((await f.open()).ok);
+    const turn = f.prompt();
+    f.send(update("config_option_update", { currentModelId: another }));
+    f.finish();
+    assert.deepEqual(await turn, err("model_unavailable"));
+    assert.equal(f.stopped(), true);
+  });
+}
 
 const badLists: readonly (readonly [string, unknown])[] = [
   ["an unknown own name", [...PROVEN, "new_tool"]],
