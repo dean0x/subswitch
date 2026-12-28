@@ -11,11 +11,11 @@ import {
 } from "./cli-process.js";
 import { checkDevinState } from "./devin-workspace.js";
 import {
-  GROK_ENV, GROK_HOMEBREW_CASK, GROK_HOOK_LIMIT_S, GROK_MIN_VERSION, GROK_OWN_TOOL_NAMES, GROK_VERSION_LINE,
+  GROK_ENV, GROK_HOMEBREW_CASK, GROK_HOOK_LIMIT_S, GROK_LOOKUP_TOOL, GROK_MIN_VERSION, GROK_OWN_TOOL_NAMES, GROK_VERSION_LINE,
   GROK_SHELL, GROK_VERSION_MAX_BYTES, GROK_VERSION_TIMEOUT_MS, grokStartArgs,
 } from "./grok-contract.js";
 import type { GrokErrorCode } from "./grok-errors.js";
-import { GROK_HOOK_ALLOW, GROK_HOOK_DENY, GROK_LOOKUP_TOOL, grokGuardFiles, hookCommand } from "./grok-guard.js";
+import { GROK_HOOK_ALLOW, GROK_HOOK_DENY, grokGuardFiles, hookCommand } from "./grok-guard.js";
 import type { GrokCommandFolders, GrokWorkspace } from "./grok-workspace.js";
 import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";

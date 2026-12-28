@@ -6,7 +6,7 @@ import { bodyBytes } from "./acp-bridge.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { isBridgeName, parseJson } from "./acp-rpc.js";
 import { quoted } from "./devin-workspace.js";
-import { GROK_CURL, GROK_GREP, GROK_GUARD_PATH, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
+import { GROK_CURL, GROK_GREP, GROK_GUARD_PATH, GROK_LOOKUP_TOOL, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
 import type { Logger } from "./logger.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { GROK_EVENTS } from "./provider-events.js";
@@ -64,7 +64,9 @@ export interface GrokGuardRecord {
   readonly started: () => boolean;
   /** Use up the permission for exactly this call. */
   readonly take: (name: string, input: ObjectValue) => boolean;
-  /** Forget the allowed calls of the prompt that ended. */
+  /** Use the oldest slot for a request that the guard did not allow. */
+  readonly takeRefusal: () => boolean;
+  /** Forget the tool requests of the prompt that ended. */
   readonly endPrompt: () => void;
   readonly end: () => void;
 }
@@ -80,8 +82,6 @@ const MAX_HELD_CALLS = 64;
 const MAX_DEPTH = 64;
 const SILENT_MS = 10_000;
 const REFUSED = "refused";
-/** The tool with which Grok looks up the tools of a server. */
-export const GROK_LOOKUP_TOOL = "GetDynamicTools";
 const PROVEN_NAMES: ReadonlySet<string> = new Set<string>([...GROK_OWN_TOOL_NAMES, GROK_LOOKUP_TOOL]);
 
 /** Grok can replace a value `$file:<path>` with the text of the file. A value that is too deep to check counts as one. */
@@ -156,11 +156,25 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
     let calls: Call[] = [];
     let chat: Entry | undefined;
     let armed = false, started = false, requests = 0, generation = 0;
+    // Keep positions only for uploads in progress. The counters include slots for requests that ended.
+    const pendingSlots = new Map<IncomingMessage, number>();
+    let slots = 0, usedSlots = 0;
+    const clearSlots = (): void => { pendingSlots.clear(); slots = 0; usedSlots = 0; };
+    const removeSlot = (req: IncomingMessage): void => {
+      const position = pendingSlots.get(req);
+      if (position === undefined || position <= usedSlots) return;
+      for (const [pending, later] of pendingSlots) if (later > position) pendingSlots.set(pending, later - 1);
+      slots--;
+    };
 
-    const decide = (event: ObjectValue): string => {
+    const decide = (event: ObjectValue, req: IncomingMessage): string => {
       const permitted = permit(event, bridgeName, tools);
       if (armed) {
-        const name = typeof event.toolName === "string" && PROVEN_NAMES.has(event.toolName) ? { eventType: event.toolName } : undefined;
+        const tool = event.toolName;
+        if (permitted !== undefined || tool === GROK_LOOKUP_TOOL || (typeof tool === "string" && tool.startsWith(`${bridgeName}__`))) {
+          removeSlot(req);
+        }
+        const name = typeof tool === "string" && PROVEN_NAMES.has(tool) ? { eventType: tool } : undefined;
         logger.log("info", permitted === undefined ? GROK_EVENTS.guardRefused : GROK_EVENTS.guardAllowed, name);
       }
       if (permitted === undefined) return REFUSED;
@@ -172,8 +186,10 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
     };
 
     const serve: Entry["serve"] = async (hook, req, res) => {
+      const position = armed && hook === "PreToolUse" && slots < Number.MAX_SAFE_INTEGER ? ++slots : undefined;
       if (requests >= maxHeldCalls + ACP_FIXED_LIMITS.mcpOpenRequestReserve) { reject(req, res, 429); return; }
       requests++;
+      if (position !== undefined) pendingSlots.set(req, position);
       // An upload can outlast the self-test or its prompt. Never carry it into the next one.
       const owner = generation;
       try {
@@ -190,10 +206,10 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
           reply(res, 400, REFUSED);
           return;
         }
-        if (hook === "PreToolUse") { reply(res, 200, decide(event)); return; }
+        if (hook === "PreToolUse") { reply(res, 200, decide(event, req)); return; }
         if (armed) started = true;
         reply(res, 200, "noted");
-      } finally { requests--; }
+      } finally { pendingSlots.delete(req); requests--; }
     };
 
     const end = (): void => {
@@ -201,6 +217,7 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
       ends.delete(end);
       if (chat !== undefined) entries.delete(chat);
       calls = [];
+      clearSlots();
       started = false;
     };
 
@@ -239,7 +256,12 @@ export const createGrokGuard = ({ logger }: { readonly logger: Logger }): GrokGu
         calls = calls.toSpliced(index, 1);
         return true;
       },
-      endPrompt: () => { generation++; calls = []; },
+      takeRefusal: () => {
+        if (usedSlots >= slots) return false;
+        usedSlots++;
+        return true;
+      },
+      endPrompt: () => { generation++; calls = []; clearSlots(); },
       end,
     };
   };

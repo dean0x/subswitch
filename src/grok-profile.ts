@@ -3,8 +3,7 @@ import type { AcpPartialCalls, AcpProfile, AcpProfileFault, AcpReportClass } fro
 import { isToolName, isToolReportLike, toolCallId } from "./acp-rpc.js";
 import { admitPermission, lostResults } from "./devin-profile.js";
 import { grokErrorReply, grokPeerError, type GROK_ERRORS } from "./grok-errors.js";
-import { GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
-import { GROK_LOOKUP_TOOL } from "./grok-guard.js";
+import { GROK_LOOKUP_TOOL, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
 import { isGrokModelId } from "./grok-models.js";
 import type { Logger } from "./logger.js";
 import { object, ownValue, type ObjectValue } from "./plain-object.js";
@@ -180,14 +179,17 @@ const modelCheck = (logger: Pick<Logger, "log">) => {
   };
 };
 
+const hasOutput = (value: unknown): boolean => value !== "" && !isEmpty(value);
+
 /** Keep the state of each call. A later report can name nothing, so a client call stays known. */
-const ownCalls = (bridge: string) => {
-  type Call = { readonly parts: ObjectValue; readonly client: boolean; readonly own: boolean; readonly failed: boolean };
+const ownCalls = (bridge: string, takeRefusal: () => boolean, logger: Pick<Logger, "log">) => {
+  type Call = { readonly parts: ObjectValue; readonly client: boolean; readonly own: boolean; readonly failed: boolean; readonly began: boolean };
   const calls = new Map<string, Call>();
   /** A call that the relay can not follow. It has no proof of a failed end. */
   let lost = false;
+  let unmatched = false;
   return {
-    observe: (update: ObjectValue): void => {
+    observe: (update: ObjectValue, foreign: boolean): void => {
       const id = toolCallId(update.toolCallId);
       const prior = id === undefined ? undefined : calls.get(id);
       const parts = partialCalls.merge(update, prior?.parts, bridge);
@@ -196,26 +198,32 @@ const ownCalls = (bridge: string) => {
       if (id === undefined || (prior === undefined && calls.size >= MAX_TRACKED_CALLS)) { lost ||= !client && !failed; return; }
       // A call with no name or no input can still become a client call. Each other call stays a call of Grok.
       const own = prior?.own === true || (!client && nameOf(parts) !== undefined && !awaitsInput(parts));
-      calls.set(id, { parts, client, own, failed });
+      if (update.status === "failed" && prior?.failed !== true && (own || !client) && (foreign || !takeRefusal())) {
+        if (prior?.began === true) unmatched = true;
+        else logger.log("info", GROK_EVENTS.ownCallUnmatched);
+      }
+      const began = prior?.began === true || update.status === "in_progress" || hasOutput(update.content) || hasOutput(update.rawOutput);
+      calls.set(id, { parts, client, own, failed, began });
     },
     end: (): boolean => {
-      const clean = !lost && [...calls.values()].every(call => call.failed || (call.client && !call.own));
+      const clean = !lost && !unmatched && [...calls.values()].every(call => call.failed || (call.client && !call.own));
       calls.clear();
       lost = false;
+      unmatched = false;
       return clean;
     },
   };
 };
 
 /** The state of one chat: its model, its tool list and the calls of Grok. Each chat has its own. */
-export const createGrokChecks = (bridge: string, logger: Pick<Logger, "log">) => {
+export const createGrokChecks = (bridge: string, logger: Pick<Logger, "log">, takeRefusal: () => boolean) => {
   const model = modelCheck(logger);
-  const calls = ownCalls(bridge);
+  const calls = ownCalls(bridge, takeRefusal, logger);
   let listPasses = false;
   let prompting = false;
   const checkSession: NonNullable<AcpProfile<GrokProfileError>["checkSession"]> = (kind, frame, wanted, foreign = false) => {
     if (kind === "update") {
-      if (isToolReportLike(frame.sessionUpdate)) calls.observe(frame);
+      if (isToolReportLike(frame.sessionUpdate)) calls.observe(frame, foreign);
       const passes = passingList(frame, bridge);
       if (passes !== undefined) {
         if (prompting && !passes) return { error: "tool_list_changed" };
@@ -239,7 +247,7 @@ export const createGrokChecks = (bridge: string, logger: Pick<Logger, "log">) =>
     } satisfies Pick<AcpProfile<GrokProfileError>, "checkSession" | "sessionModel" | "promptUsage">,
     /** True if the last tool list passes. From then on, a list that does not pass ends the chat. */
     admitPrompt: (): boolean => prompting ||= listPasses,
-    /** At the end of a prompt: true if each call of Grok failed. */
+    /** At the end of a prompt: true if no report shows that an own tool ran. */
     endPrompt: calls.end,
   };
 };

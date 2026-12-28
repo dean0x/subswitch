@@ -46,7 +46,7 @@ const client = (t: TestContext, script: Script = {},
   t.after(() => { stdin.destroy(); stdout.destroy(); });
   const sent: ObjectValue[] = [], failures: { error: string; detail: string | undefined }[] = [];
   const { rows, logger } = logged();
-  const checks = createGrokChecks(bridge, logger);
+  const checks = createGrokChecks(bridge, logger, () => false);
   let stopped = false;
   const send = (...frames: readonly object[]) => stdout.write(frames.map(frame => `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`).join(""));
   stdin.on("data", (line: Buffer) => {
@@ -407,6 +407,80 @@ for (const [label, frames, clean] of tracked) {
     assert.equal(f.checks.endPrompt(), true, "The next prompt starts with no call");
   });
 }
+
+const ownPrompt = () => {
+  const { rows, logger } = logged();
+  let refusals = 0;
+  const checks = createGrokChecks(bridge, logger, () => {
+    if (refusals === 0) return false;
+    refusals--;
+    return true;
+  });
+  const report = (fields: ObjectValue, toolCallId = "a") => checks.client.checkSession("update", {
+    sessionUpdate: "tool_call_update", toolCallId, ...fields,
+  }, wanted);
+  return { rows, report, end: checks.endPrompt, refuse: () => { refusals++; } };
+};
+
+for (const evidence of [{ status: "in_progress" }, { content: ["output"] }, { rawOutput: { text: "output" } }]) {
+  it(`refuses an unmatched failure after ${Object.keys(evidence)[0]}`, () => {
+    const f = ownPrompt();
+    f.report({ title: "read_file", ...evidence });
+    f.report({ status: "failed" });
+    assert.equal(f.end(), false);
+  });
+}
+
+for (const empty of [[], {}, "", null]) {
+  it(`logs one unmatched failure after empty output ${JSON.stringify(empty)}`, () => {
+    const f = ownPrompt();
+    f.report({ title: "PRIVATE-NAME", content: empty, rawOutput: empty });
+    f.report({ status: "failed", rawOutput: "PRIVATE-OUTPUT" });
+    f.report({ status: "failed" });
+    assert.equal(f.end(), true);
+    assert.deepEqual(f.rows, [{ event: "grok_own_call_unmatched", fields: undefined }]);
+  });
+}
+
+it("matches a refused own call even if it reported that it was in progress", () => {
+  const f = ownPrompt();
+  f.report({ title: "read_file", status: "in_progress" });
+  f.refuse();
+  f.report({ status: "failed" });
+  assert.equal(f.end(), true);
+  assert.deepEqual(f.rows, []);
+});
+
+it("uses a refusal for an immediate failure and does not use it again", () => {
+  const f = ownPrompt();
+  f.refuse();
+  f.report({ title: "read_file", status: "failed" });
+  assert.deepEqual(f.rows, []);
+  f.report({ title: "read_file", status: "in_progress" }, "b");
+  f.report({ status: "failed" }, "b");
+  assert.equal(f.end(), false);
+});
+
+it("does not use a later refusal for an earlier failure", () => {
+  const f = ownPrompt();
+  f.report({ title: "read_file", status: "failed" });
+  f.report({ title: "read_file", status: "in_progress" }, "b");
+  f.refuse();
+  f.report({ status: "failed" }, "b");
+  assert.equal(f.end(), true);
+  assert.deepEqual(f.rows, [{ event: "grok_own_call_unmatched", fields: undefined }]);
+});
+
+it("does not spend an own call's refusal on a failed lookup or bridge report", () => {
+  const f = ownPrompt();
+  f.refuse();
+  f.report({ title: "search_tool", status: "failed" }, "lookup");
+  f.report({ title: "use_tool", rawInput: ours, status: "failed" }, "bridge");
+  f.report({ title: "read_file", status: "in_progress" });
+  f.report({ status: "failed" });
+  assert.equal(f.end(), true);
+  assert.deepEqual(f.rows, []);
+});
 
 const limits = { maxHeldCalls: 4, maxConversations: 4, maxLiveProcesses: 4, maxActivePrompts: 4, conversationIdleMs: 60_000,
   toolCallWindowMs: 10, startTimeoutMs: 1_000, requestTimeoutMs: 3_000, streamIdleTimeoutMs: 2_500, maxPromptBytes: 64 * 1024,

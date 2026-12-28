@@ -81,7 +81,8 @@ The web, image and subagent tools of Grok do not run.
 Before each start, Subswitch tests its tool guard. If the test fails, Grok does not start.
 The guard needs `/bin/sh`, `/usr/bin/curl` and `/usr/bin/grep`.
 If Grok does not load the guard, the relay does not send your message. Your organization can turn off Grok hooks.
-If a call of a tool of Grok itself does not fail, the relay stops the chat.
+The relay stops the chat if an own tool completes or stays open at the end of a prompt.
+It also stops the chat if an own tool fails after it began and the guard has no request to match.
 Subswitch refuses a tool call with a `file` or `tool_input_file` key in its input.
 It also refuses a call with an input that Grok shortens for its hook.
 Subswitch did not test the connectors of a Grok account.

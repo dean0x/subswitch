@@ -13,6 +13,7 @@ import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js
 import { GROK_HOMEBREW_CASK, GROK_MIN_VERSION } from "../../src/grok-contract.js";
 import { GROK_MODEL_QUALIFIER, GROK_MODELS } from "../../src/grok-models.js";
 import { PROVIDER_IDS } from "../../src/models.js";
+import { GROK_EVENTS } from "../../src/provider-events.js";
 import { REMOVED_ROUTE_TEXTS } from "../../src/provider-opt-in.js";
 
 const REPO = new URL("../../", import.meta.url);
@@ -67,6 +68,11 @@ const assertClaims = (heading: string, claims: readonly string[]): void => {
   const text = section(heading);
   for (const claim of claims) assert.ok(text.includes(claim), `${SECTION_PAGES[heading]} ${heading}: missing ${claim}`);
 };
+
+it("documents the unmatched Grok failure event and its lack of fields", () => {
+  const text = readPage("docs/logging.md");
+  assert.ok(new RegExp(`\`${GROK_EVENTS.ownCallUnmatched}\`[^\\n]+has no fields\\.`).test(text), "Document the event with no fields");
+});
 
 const fallbackHeading = "### Switch to Claude when a provider sign-in fails";
 const zaiHeading = "## Z.ai (GLM Coding Plan)";

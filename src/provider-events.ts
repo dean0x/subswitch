@@ -331,6 +331,7 @@ export const GROK_EVENTS = {
   modelConfirmed: "grok_model_confirmed",
   modelDiffers: "grok_model_differs",
   modelUnavailable: "grok_model_unavailable",
+  ownCallUnmatched: "grok_own_call_unmatched",
   permissionDenied: "grok_permission_denied",
   permissionUnanswerable: "grok_permission_unanswerable",
   processCap: "grok_process_cap",

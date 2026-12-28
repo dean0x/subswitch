@@ -44,7 +44,7 @@ export type GrokFakeStep =
   | { readonly do: "lookup"; readonly end?: "failed"; readonly endTitle?: string }
   /** A tool of Grok. With no `end`, the hooks decide. `title` is the report name, if it is not the hook name. */
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
-      readonly end?: "completed" | "failed" | "unfinished";
+      readonly end?: "completed" | "failed" | "unfinished"; readonly waitToReportFailure?: true;
       /** The text of the last report. */
       readonly text?: string }
   | { readonly do: "list"; readonly tools: readonly string[] }
@@ -340,7 +340,10 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         const input = step.input ?? {};
         const status = report(step.title ?? step.name, input);
         if (step.end === "unfinished") status("in_progress");
-        else status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"), step.text);
+        else {
+          if (step.waitToReportFailure === true) await awaitGate("call");
+          status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"), step.text);
+        }
         return undefined;
       }
       case "list": list(step.tools); return undefined;

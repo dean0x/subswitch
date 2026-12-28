@@ -121,7 +121,7 @@ export const createGrokLeg = (options: GrokLegOptions) => {
     errors: GROK_ERRORS, events, messageIdPrefix, limits,
     bind: guardedBind(bridge.bind, name => chats.get(name)?.guard),
     createClient: (child, deps) => createAcpClient<GrokLegError>(child,
-      { ...grokProfile.client, ...(chats.get(deps.bridgeName)?.checks ?? createGrokChecks(deps.bridgeName, logger)).client },
+      { ...grokProfile.client, ...(chats.get(deps.bridgeName)?.checks ?? createGrokChecks(deps.bridgeName, logger, () => false)).client },
       { ...deps, tools: deps.permissionTools, ...(clock === undefined ? {} : { clock }) }),
     createConversations: deps => createAcpConversations(limits, {
       ...deps, ...(clock === undefined ? {} : { now: clock.now, schedule: (ms, run) => clock.schedule(run, ms) }),
@@ -142,8 +142,8 @@ export const createGrokLeg = (options: GrokLegOptions) => {
         create: async tools => {
           const created = await create(tools);
           if (!created.ok) return created;
-          const { bridgeName } = created.value;
-          chats.set(bridgeName, { guard: created.value.guard, checks: createGrokChecks(bridgeName, logger) });
+          const { bridgeName, guard } = created.value;
+          chats.set(bridgeName, { guard, checks: createGrokChecks(bridgeName, logger, guard.takeRefusal) });
           return created;
         },
         check: checkControls, markPending, markStarted,
