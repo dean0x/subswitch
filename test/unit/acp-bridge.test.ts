@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
 import { it, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createAcpBridge, type AcpBridgeCall, type AcpBridgeTurn } from "../../src/acp-bridge.js";
 import { ok } from "../../src/result.js";
 
@@ -36,7 +37,8 @@ const listen = async (t: TestContext, configs = [PRIMARY]) => {
   const address = server.address();
   assert.ok(address && typeof address === "object");
   let next = 0;
-  return { bind: (options: { entry?: number; autoAnswer?: boolean; maxHeldCalls?: number; maxTurnCalls?: number; callBudget?: { bridgeCalls: number } } = {}) => {
+  return { bind: (options: { entry?: number; autoAnswer?: boolean; maxHeldCalls?: number; maxTurnCalls?: number; holdTimeoutMs?: number;
+    callBudget?: { bridgeCalls: number } } = {}) => {
     const entry = entries[options.entry ?? 0];
     assert.ok(entry);
     const calls: AcpBridgeCall[] = [];
@@ -51,7 +53,7 @@ const listen = async (t: TestContext, configs = [PRIMARY]) => {
     }, lost: (_call, expired?: boolean) => lost.push(expired), fail: (error) => failures.push(error) };
     const joined = entry.bridge.bind({ port: address.port, bridgeName: "ssabcdefghijklmnop",
       process: { exited: new Promise(() => {}) }, conversationId: `sample-${++next}`, maxHeldCalls: options.maxHeldCalls ?? 1,
-      maxTurnCalls: options.maxTurnCalls ?? 5, holdTimeoutMs: options.autoAnswer === false ? 100 : 2_500, currentTurn: () => turn });
+      maxTurnCalls: options.maxTurnCalls ?? 5, holdTimeoutMs: options.holdTimeoutMs ?? (options.autoAnswer === false ? 100 : 2_500), currentTurn: () => turn });
     if (!joined.ok) return joined;
     const { server: descriptor, revoke } = joined.value;
     assert.equal(new URL(descriptor.url).origin, `http://127.0.0.1:${address.port}`);
@@ -251,4 +253,69 @@ it("applies the inherited bridge count without inheriting request IDs", async (t
   await declined(await replacement.call(2), 2);
   assert.deepEqual(replacement.failures, ["too_many_tool_calls"]);
   assert.equal(budget.bridgeCalls, 2);
+});
+
+const EVENTS = { accept: "application/json, text/event-stream" };
+const SIGNS = { ...PRIMARY, keepAliveMs: 20 };
+/** Send one call that an event stream can answer, and keep it held. */
+const heldStream = async (t: TestContext, options: { config?: typeof PRIMARY; accept?: Record<string, string>; meta?: object } = {}) => {
+  const server = await listen(t, [options.config ?? SIGNS]);
+  const target = peer(server.bind({ autoAnswer: false, holdTimeoutMs: 2_500 }));
+  await target.initialize();
+  const params = { name: TOOL.name, arguments: {}, ...(options.meta === undefined ? {} : { _meta: options.meta }) };
+  const pending = target.post(frame("tools/call", 1, params), { ...target.headers(), ...(options.accept ?? EVENTS) });
+  return { target, pending, held: await target.firstHeld(pending) };
+};
+/** Read the stream until it has this many blocks, then give the whole text at its end. */
+const readStream = async (response: Response, blocks: number, then: () => void): Promise<string[]> => {
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  const decoder = new TextDecoder();
+  let text = "", done = false;
+  for await (const part of response.body ?? []) {
+    text += decoder.decode(part, { stream: true });
+    if (!done && text.split("\n\n").length > blocks) { done = true; then(); }
+  }
+  return text.split("\n\n").filter(Boolean);
+};
+const eventData = (block: string): unknown => {
+  assert.ok(block.startsWith("event: message\ndata: "), block);
+  return JSON.parse(block.slice("event: message\ndata: ".length));
+};
+
+it("sends progress on a held call with a token, and then the result", async (t) => {
+  const { pending, held } = await heldStream(t, { meta: { progressToken: "token-1" } });
+  const blocks = await readStream(await pending, 2, () => { held.answer(TOOL_RESULT); });
+  const events = blocks.map(eventData);
+  assert.deepEqual(events.at(-1), { jsonrpc: "2.0", id: 1, result: TOOL_RESULT });
+  const progress = events.slice(0, -1) as { method: string; params: { progressToken: string; progress: number } }[];
+  assert.ok(progress.length >= 2);
+  assert.deepEqual(progress.map(({ method, params }) => [method, params.progressToken, params.progress]),
+    progress.map((_, index) => ["notifications/progress", "token-1", index + 1]));
+});
+
+for (const [label, meta] of [["no token", undefined], ["a token of a wrong form", { progressToken: { a: 1 } }]] as const) {
+  it(`sends only comments on a held call with ${label}`, async (t) => {
+    const { pending, held } = await heldStream(t, meta === undefined ? {} : { meta });
+    const blocks = await readStream(await pending, 2, () => { held.answer(TOOL_RESULT); });
+    assert.deepEqual(eventData(blocks.at(-1) ?? ""), { jsonrpc: "2.0", id: 1, result: TOOL_RESULT });
+    assert.ok(blocks.length >= 3 && blocks.slice(0, -1).every((block) => block.startsWith(":")), blocks.join("|"));
+  });
+}
+
+for (const [label, options] of [["a client that takes only JSON", { accept: { accept: "application/json" } }],
+  ["a bridge with no signs of life", { config: PRIMARY }]] as const) {
+  it(`answers a late result with one JSON object for ${label}`, async (t) => {
+    const { pending, held } = await heldStream(t, options);
+    await delay(80);
+    held.answer(TOOL_RESULT);
+    await answered(await pending, 1);
+  });
+}
+
+it("ends the stream of a revoked call with the notice and reports the loss once", async (t) => {
+  const { target, pending, held } = await heldStream(t);
+  const blocks = await readStream(await pending, 1, target.revoke);
+  assert.deepEqual(eventData(blocks.at(-1) ?? ""),
+    { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: PRIMARY.callRefused }] } });
+  assert.deepEqual([held.isOpen(), held.answer(TOOL_RESULT), target.lost], [false, false, [false]]);
 });

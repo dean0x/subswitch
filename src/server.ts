@@ -588,6 +588,7 @@ export const liveGrokCommandDeps = (home: string, env: Readonly<NodeJS.ProcessEn
 type GrokProviderDeps = Partial<AcpPrepareTest<GrokPrepared, GrokLegError>> & {
   readonly io?: GrokServerIo;
   readonly now?: () => number;
+  readonly keepAliveMs?: number;
 };
 
 const prepareLiveGrok = async (provider: Config["providers"]["grok"], sweep: () => boolean,
@@ -1098,7 +1099,7 @@ export const buildDeps = (config: Config, logger: Logger = createConsoleLogger(c
   if (!ollamaRuntime.ok) return err("Invalid Ollama address");
   const agyMcp = createAgyMcp();
   const devinMcp = createDevinBridge();
-  const grokMcp = createGrokBridge();
+  const grokMcp = createGrokBridge(routingOptions.providerDeps?.grok?.keepAliveMs);
   const grokGuard = createGrokGuard({ logger });
   const lifecycle = createProviderLifecycle(
     (ownedPort, sweep) => bindAgyProvider(ownedPort, sweep, logger, agyMcp, routingOptions.providerDeps?.agy),

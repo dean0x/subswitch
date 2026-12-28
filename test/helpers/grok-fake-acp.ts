@@ -78,10 +78,14 @@ export interface GrokFakeOptions {
   readonly turns?: readonly (readonly GrokFakeStep[])[];
   /** Ignore the end of the input and SIGTERM. */
   readonly stays?: boolean;
+  /** Drop a tool call if no byte of its answer arrives for this long. The prompt then does not end. */
+  readonly callIdleLimitMs?: number;
+  /** Drop a tool call at this total time, also while bytes arrive. The prompt then does not end. */
+  readonly callLimitMs?: number;
 }
 
 export interface GrokFakeRecord {
-  readonly kind: "start" | "request" | "hook" | "report" | "result" | "reply" | "cancel";
+  readonly kind: "start" | "request" | "hook" | "report" | "result" | "reply" | "cancel" | "progress" | "dropped";
   readonly [field: string]: unknown;
 }
 
@@ -218,15 +222,48 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
   let model = options.model ?? "grok-4.7";
   const answers = new Map<unknown, () => void>();
 
-  const mcp = async (method: string, params: object, notify = false): Promise<unknown> => {
+  /** An answer is one JSON object, or an event stream that ends with it. */
+  const answerOf = async (reply: Response, received: () => void): Promise<{ result?: unknown }> => {
+    const decoder = new TextDecoder();
+    let text = "";
+    for await (const part of reply.body ?? []) { received(); text += decoder.decode(part, { stream: true }); }
+    if (reply.headers.get("content-type")?.startsWith("text/event-stream") !== true) return JSON.parse(text) as { result?: unknown };
+    const frames = text.split("\n").filter(line => line.startsWith("data: "))
+      .map(line => JSON.parse(line.slice(6)) as { id?: unknown; method?: string; params?: Fields; result?: unknown });
+    for (const frame of frames) if (frame.method === "notifications/progress") record({ kind: "progress", ...frame.params });
+    return frames.find(frame => frame.id !== undefined) ?? {};
+  };
+  const mcp = async (method: string, params: object, notify = false, signal?: AbortSignal,
+    received = (): void => {}): Promise<unknown> => {
     if (server === undefined) return undefined;
-    const reply = await fetch(server.url, { method: "POST", headers: { "content-type": "application/json",
+    const reply = await fetch(server.url, { method: "POST", ...(signal === undefined ? {} : { signal }),
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
       ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
       ...(mcpSession === undefined ? {} : { "mcp-session-id": mcpSession }) },
     body: JSON.stringify({ jsonrpc: "2.0", method, params, ...(notify ? {} : { id: ++mcpId }) }) });
     mcpSession ??= reply.headers.get("mcp-session-id") ?? undefined;
     if (notify) { await reply.arrayBuffer(); return undefined; }
-    return ((await reply.json()) as { result?: unknown }).result;
+    return (await answerOf(reply, received)).result;
+  };
+  /** A call of a tool of the client, under the limits of this program. */
+  const toolCall = async (params: object): Promise<{ readonly result: unknown } | "dropped"> => {
+    const abort = new AbortController(), drop = (): void => { abort.abort(); };
+    const total = options.callLimitMs === undefined ? undefined : setTimeout(drop, options.callLimitMs);
+    let idle: NodeJS.Timeout | undefined;
+    const received = (): void => {
+      if (options.callIdleLimitMs === undefined) return;
+      clearTimeout(idle);
+      idle = setTimeout(drop, options.callIdleLimitMs);
+    };
+    received();
+    try {
+      // The sparsest form asks for no progress. A program with an idle limit asks for it.
+      const asked = options.callIdleLimitMs === undefined ? params : { ...params, _meta: { progressToken: `fake-progress-${mcpId}` } };
+      return { result: await mcp("tools/call", asked, false, abort.signal, received) };
+    } catch (error) {
+      if (abort.signal.aborted) return "dropped";
+      throw error;
+    } finally { clearTimeout(total); clearTimeout(idle); }
   };
   const connect = async (): Promise<void> => {
     await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "grok", version: "2" } });
@@ -263,18 +300,21 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
   };
 
   const wrap = (tool: string, input: Fields) => ({ tool_name: `${server?.name}__${tool}`, tool_input: input });
-  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall }: GrokFakeCall): Promise<() => Promise<void>> => {
+  /** The returned run is false if the program dropped the call. */
+  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall }: GrokFakeCall): Promise<() => Promise<boolean>> => {
     const wrapper = wrap(tool, input);
     const status = report("use_tool", wrapper);
-    if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => status("failed");
+    if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => { status("failed"); return true; };
     return async () => {
       if (waitToCall === true) await awaitGate("call");
-      const result = await mcp("tools/call", { name: tool, arguments: sends ?? input }) as
-        { content?: { text?: string }[] } | undefined;
+      const call = await toolCall({ name: tool, arguments: sends ?? input });
+      if (call === "dropped") { record({ kind: "dropped", tool }); return false; }
+      const result = call.result as { content?: { text?: string }[] } | undefined;
       const text = result?.content?.[0]?.text ?? "";
       record({ kind: "result", tool, result });
       status("completed", text);
       say(text);
+      return true;
     };
   };
 
@@ -283,17 +323,16 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
     switch (step.do) {
       case "say": say(step.text); return undefined;
       case "think": update("agent_thought_chunk", { content: { type: "text", text: step.text } }); return undefined;
-      case "call": await (await clientCall(step))(); return undefined;
+      case "call": return await (await clientCall(step))() ? undefined : "open";
       case "permit": {
         const wrapper = wrap(step.tool, step.input ?? {});
         await refused(wrapper.tool_name, wrapper);
         return undefined;
       }
       case "calls": {
-        const runs: (() => Promise<void>)[] = [];
+        const runs: (() => Promise<boolean>)[] = [];
         for (const call of step.calls) runs.push(await clientCall(call));
-        await Promise.all(runs.map(run => run()));
-        return undefined;
+        return (await Promise.all(runs.map(run => run()))).every(Boolean) ? undefined : "open";
       }
       case "lookup": {
         const status = report("search_tool", { query: "tools" }, step.endTitle);
