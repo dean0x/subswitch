@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { utimesSync } from "node:fs";
+import { chmod } from "node:fs/promises";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { workspaceClock } from "../../src/acp-workspace.js";
 import { GROK_ERRORS } from "../../src/grok-errors.js";
+import { grokGuardFiles } from "../../src/grok-guard.js";
 import { err } from "../../src/result.js";
 import { withChangedInput } from "../fixtures/changed-input.js";
 import type { GrokFakeOptions, GrokFakeRecord, GrokFakeStep } from "../helpers/grok-fake-acp.js";
@@ -41,8 +46,25 @@ const until = async (records: () => Promise<readonly GrokFakeRecord[]>, ready: (
   }
   assert.fail("The program did not give the signal");
 };
+type Relay = Awaited<ReturnType<typeof grokRelay>>;
 const relay = (t: TestContext, turns: readonly (readonly GrokFakeStep[])[], fake: GrokFakeOptions = {}) =>
   grokRelay(t, { fake: { turns, ...fake } });
+const changeControl = async (f: Relay, file: keyof ReturnType<typeof grokGuardFiles>): Promise<void> => {
+  await chmod(grokGuardFiles(join(await f.chatDir(), "plugin"))[file], 0o600);
+};
+const exitsBeforeClose = async (f: Relay, child: ChildProcess | undefined): Promise<void> => {
+  assert.ok(child, "No program started");
+  if (!ended(child)) await once(child, "exit", { signal: AbortSignal.timeout(4_000) });
+  assert.ok(f.server.listening);
+};
+const startHookRan = (records: readonly GrokFakeRecord[]): boolean =>
+  records.some(record => record.kind === "hook" && record["event"] === "SessionStart");
+const releaseStartOnWait = (t: TestContext, f: Relay, beforeProof?: () => Promise<void>) =>
+  t.mock.method(workspaceClock, "wait", async () => {
+    await beforeProof?.();
+    await f.release("start");
+    await until(f.records, startHookRan);
+  }, { times: 1 });
 /** The history of the client after a reply, and then its next message. */
 const next = (history: readonly object[], reply: Reply, content: string | readonly object[]): object[] =>
   [...history, { role: "assistant", content: reply.content }, user(content)];
@@ -81,6 +103,32 @@ it("continues the same process and prompt after a tool result, also when the cli
   assert.deepEqual(hooks(records).map(record => record["denied"]), [false]);
 });
 
+it("waits for the late start proof and serves a full tool report that precedes the hook decision", async t => {
+  const f = await relay(t, [[read]], { lateStartHook: true, full: true });
+  const waiting = releaseStartOnWait(t, f);
+  const first = await f.post(toolRequest);
+  assert.deepEqual([first.status, first.stop, callsOf(first).map(call => call.name)], [200, "tool_use", ["Read"]]);
+  const reply = await f.post({ ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first))]) });
+  assert.deepEqual([reply.status, textOf(reply), waiting.mock.callCount()], [200, "answer", 1]);
+  const events = (await f.records()).flatMap(record => {
+    if (record.kind === "report") return [record["status"]];
+    if (record.kind === "hook") return [record["event"], ...(record["event"] === "PreToolUse" ? [record["denied"]] : [])];
+    return record.kind === "request" && record["method"] === "session/prompt" ? ["prompt"] : [];
+  });
+  assert.deepEqual(events, ["SessionStart", "prompt", "pending", "in_progress", "PreToolUse", false, "completed"]);
+});
+
+it("ends the chat if a hook file changes while the relay waits for the start proof", async t => {
+  const f = await relay(t, [[{ do: "say", text: "no" }]], { lateStartHook: true });
+  const waiting = releaseStartOnWait(t, f, () => changeControl(f, "reply"));
+  failedWith(await f.post(), "controls_unavailable");
+  await exitsBeforeClose(f, f.programs[0]);
+  const records = await f.records();
+  assert.equal(waiting.mock.callCount(), 1);
+  assert.ok(startHookRan(records));
+  assert.equal(requestsOf(records, "session/prompt").length, 0);
+});
+
 it("uses the same process for a second user turn", async t => {
   const f = await relay(t, [[{ do: "say", text: "one" }], [{ do: "say", text: "two" }]]);
   const first = await f.post();
@@ -110,18 +158,75 @@ it("goes on after a lookup of tools and after a tool of the program that the gua
     [["GetDynamicTools", false], ["GetDynamicTools", false], ["read_file", true]]);
 });
 
+it("gives the client no bridge call or result when the hook refuses an offered tool", async t => {
+  const f = await relay(t, [[{ ...read, input: { path: "$file:fixture" } }, { do: "say", text: "done" }]]);
+  const reply = await f.post(toolRequest);
+  assert.deepEqual([reply.status, textOf(reply), callsOf(reply)], [200, "done", []]);
+  const records = await f.records();
+  assert.deepEqual(hooks(records).map(record => [String(record["toolName"]).endsWith("__Read"), record["denied"]]),
+    [[true, true]]);
+  assert.deepEqual(results(records), []);
+});
+
+it("does not use a permission from an earlier prompt for a later call", async t => {
+  const f = await relay(t, [[{ do: "permit", tool: run.tool, input: run.input }, { do: "say", text: "one" }],
+    [{ ...run, hook: false }, { do: "wait" }]]);
+  const first = await f.post(toolRequest);
+  assert.deepEqual([first.status, textOf(first), callsOf(first)], [200, "one", []]);
+  const reply = await f.post({ ...toolRequest, messages: next([user("hello")], first, "again") });
+  failedWith(reply, "controls_unavailable");
+  assert.deepEqual(callsOf(reply), []);
+  const records = await f.records();
+  assert.deepEqual(hooks(records).map(record => [String(record["toolName"]).endsWith("__Bash"), record["denied"]]),
+    [[true, false]]);
+  assert.deepEqual([startsOf(records).length, requestsOf(records, "session/prompt").length], [1, 2]);
+});
+
+it("sends no next prompt after a control file changes in an idle chat", async t => {
+  const f = await relay(t, [[{ do: "say", text: "one" }]]);
+  const first = await f.post();
+  assert.equal(first.status, 200);
+  await changeControl(f, "reply");
+  failedWith(await f.post({ messages: next([user("hello")], first, "again") }), "controls_unavailable");
+  await exitsBeforeClose(f, f.programs[0]);
+  assert.equal(requestsOf(await f.records(), "session/prompt").length, 1);
+});
+
+it("gives the client no tool call after a hook file changes between the hook decision and the call", async t => {
+  const f = await relay(t, [[{ ...read, waitToCall: true }]]);
+  const posted = f.post(toolRequest);
+  await until(f.records, records => hooks(records).length === 1);
+  assert.equal(hooks(await f.records())[0]?.["denied"], false);
+  await changeControl(f, "hooks");
+  await f.release("call");
+  const reply = await posted;
+  failedWith(reply, "controls_unavailable");
+  assert.deepEqual(callsOf(reply), []);
+  await exitsBeforeClose(f, f.programs[0]);
+});
+
+it("sends no tool result to the program after a control file changes while the call waits", async t => {
+  const f = await relay(t, [[read]]);
+  const first = await f.post(toolRequest);
+  assert.deepEqual([first.status, first.stop, callsOf(first).length], [200, "tool_use", 1]);
+  await changeControl(f, "curl");
+  const reply = await f.post({ ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first))]) });
+  failedWith(reply, "controls_unavailable");
+  await exitsBeforeClose(f, f.programs[0]);
+  assert.deepEqual(results(await f.records()), []);
+});
+
 const unguarded: readonly (readonly [string, GrokFakeStep])[] = [
   ["with no record of the guard", { ...read, hook: false }],
   ["with another input than the guard saw", { ...read, sends: { path: "b" } }],
 ];
 for (const [label, step] of unguarded) {
-  it(`never gives the client a call ${label}, ends the chat and stops its process`, async t => {
+  it(`never gives the client a call ${label} and stops the process before relay shutdown`, { timeout: 12_000 }, async t => {
     const f = await relay(t, [[step, { do: "wait" }]]);
     const reply = await f.post(toolRequest);
     failedWith(reply, "controls_unavailable");
     assert.deepEqual(callsOf(reply), []);
-    await f.close();
-    assert.deepEqual(f.programs.map(ended), [true]);
+    await exitsBeforeClose(f, f.programs[0]);
   });
 }
 
@@ -161,7 +266,8 @@ it("serves the selected model when the program confirms it in the reply metadata
 it("sends no prompt for a model that the program does not confirm, and names the other listed models", async t => {
   const f = await relay(t, [[{ do: "say", text: "no" }]]);
   const reply = await f.post({}, { id: "grok:grok-4.6" });
-  assert.deepEqual([reply.status, reply.error], [409, "Grok did not list grok-4.6. Listed models: grok-4.7."]);
+  assert.deepEqual([reply.status, reply.error], [409,
+    "Grok did not confirm the model grok-4.6 for this chat. Listed models: grok:grok-4.7."]);
   const records = await f.records();
   assert.equal(requestsOf(records, "session/prompt").length, 0);
   assert.deepEqual(requestsOf(records, "session/set_model").map(record => (record["params"] as { modelId: string }).modelId),
@@ -215,7 +321,7 @@ it("answers a compaction after an idle chat and in place of a held tool result",
   assert.equal(startsOf(await held.records()).length, 2);
 });
 
-it("cancels the prompt when the client leaves, and starts a new chat for the next message", async t => {
+it("stops the process when the client leaves, and starts a new chat for the next message", { timeout: 12_000 }, async t => {
   const f = await relay(t, [[{ do: "wait" }]]);
   const abort = new AbortController();
   const left = f.post({}, { signal: abort.signal }).then(() => "answered", () => "left");
@@ -223,11 +329,11 @@ it("cancels the prompt when the client leaves, and starts a new chat for the nex
   abort.abort();
   assert.equal(await left, "left");
   await until(f.records, records => records.some(record => record.kind === "cancel"));
+  await exitsBeforeClose(f, f.programs[0]);
   const second = f.post({ messages: [user("hello"), user("again")] }).then(() => "answered", () => "left");
   await until(f.records, records => startsOf(records).length === 2 && requestsOf(records, "session/prompt").length === 2);
   await f.close();
   await second;
-  assert.deepEqual(f.programs.map(ended), [true, true]);
 });
 
 it("refuses the ninth chat and lets the eight others continue", async t => {

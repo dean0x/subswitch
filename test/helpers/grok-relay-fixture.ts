@@ -13,7 +13,7 @@ import { createConsoleLogger } from "../../src/logger.js";
 import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { cleanUp } from "./clean-up.js";
-import { writeFakeGrok, type GrokFakeOptions, type GrokFakeRecord } from "./grok-fake-acp.js";
+import { writeFakeGrok, type GrokFakeGate, type GrokFakeOptions, type GrokFakeRecord } from "./grok-fake-acp.js";
 import { hideHostPrograms } from "./host-programs.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -125,12 +125,16 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
       ...(signal === undefined ? {} : { signal }),
       body: JSON.stringify({ model: id, stream: false, max_tokens: 64, messages: [{ role: "user", content: "hello" }], ...extra }) }));
   const advance = (ms: number) => { now += ms; };
+  const chatDir = async (): Promise<string> => {
+    const session = requestsOf(await program.records(), "session/new").at(-1);
+    const cwd = object(session?.["params"])?.cwd;
+    assert.ok(typeof cwd === "string" && cwd.startsWith(`${dir}/`), "The chat folder is outside the folder of the test");
+    return dirname(cwd);
+  };
+  const release = async (gate: GrokFakeGate) => writeFile(join(await chatDir(), "tmp", gate), "");
   /** The two keys of the newest chat, as the files of its hooks hold them. */
   const guardKeys = async (): Promise<readonly string[]> => {
-    const session = requestsOf(await program.records(), "session/new").at(-1);
-    const cwd = (session?.["params"] as { cwd: string }).cwd;
-    assert.ok(cwd.startsWith(`${dir}/`), "The chat folder is outside the folder of the test");
-    const { curl, reply } = grokGuardFiles(join(dirname(cwd), "plugin"));
+    const { curl, reply } = grokGuardFiles(join(await chatDir(), "plugin"));
     const secret = /^header = "[^:"]+: ([^"]+)"$/mu.exec(await readFile(curl, "utf8"))?.[1];
     assert.ok(secret !== undefined);
     return [secret, (await readFile(reply, "utf8")).trim()];
@@ -138,7 +142,7 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   /** Put a program with a sign-in in the place of the first one. */
   const signIn = async () => { await writeFakeGrok(bin, { ...options.fake, signedOut: false }); };
   return { dir, state: join(dir, "subswitch"), port, server, deps, logs, post, fetch: fetchPath, writeUser, advance, close,
-    records: program.records, programs, children, project, guardKeys, signIn,
+    records: program.records, programs, children, project, chatDir, release, guardKeys, signIn,
     /** Post after the time at which the relay reads the config files again. */
     later: (...args: Parameters<typeof post>) => { advance(1_000); return post(...args); },
   };
