@@ -41,7 +41,7 @@ export type GrokFakeStep =
   | { readonly do: "lookup"; readonly end?: "failed"; readonly endTitle?: string }
   /** A tool of Grok. With no `end`, the hooks decide. `title` is the report name, if it is not the hook name. */
   | { readonly do: "own"; readonly name: string; readonly title?: string; readonly input?: Fields;
-      readonly end?: "completed" | "failed" | "unfinished" }
+      readonly end?: "completed" | "failed" | "unfinished"; readonly waitToReportFailure?: true }
   | { readonly do: "list"; readonly tools: readonly string[] }
   /** Start a process in the group of the program. It survives SIGTERM, and writes its pid and then `term` to this port. */
   | { readonly do: "descendant"; readonly port: number }
@@ -305,7 +305,10 @@ export const runFakeGrok = async (options: GrokFakeOptions, log: string, args: r
         const input = step.input ?? {};
         const status = report(step.title ?? step.name, input);
         if (step.end === "unfinished") status("in_progress");
-        else status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"));
+        else {
+          if (step.waitToReportFailure === true) await awaitGate("call");
+          status(step.end ?? (await refused(step.name, input) ? "failed" : "completed"));
+        }
         return undefined;
       }
       case "list": list(step.tools); return undefined;

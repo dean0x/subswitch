@@ -6,7 +6,7 @@ import { bodyBytes } from "./acp-bridge.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { isBridgeName, parseJson } from "./acp-rpc.js";
 import { quoted } from "./devin-workspace.js";
-import { GROK_CURL, GROK_GREP, GROK_GUARD_PATH, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
+import { GROK_CURL, GROK_GREP, GROK_GUARD_PATH, GROK_LOOKUP_TOOL, GROK_OWN_TOOL_NAMES } from "./grok-contract.js";
 import type { Logger } from "./logger.js";
 import { object, type ObjectValue } from "./plain-object.js";
 import { GROK_EVENTS } from "./provider-events.js";
@@ -82,8 +82,6 @@ const MAX_HELD_CALLS = 64;
 const MAX_DEPTH = 64;
 const SILENT_MS = 10_000;
 const REFUSED = "refused";
-/** The tool with which Grok looks up the tools of a server. */
-export const GROK_LOOKUP_TOOL = "GetDynamicTools";
 const PROVEN_NAMES: ReadonlySet<string> = new Set<string>([...GROK_OWN_TOOL_NAMES, GROK_LOOKUP_TOOL]);
 
 /** Grok can replace a value `$file:<path>` with the text of the file. A value that is too deep to check counts as one. */

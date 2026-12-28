@@ -19,6 +19,9 @@ export const GROK_GUARD_PROGRAMS = [GROK_SHELL, GROK_CURL, GROK_GREP] as const;
 export const GROK_HOOK_LIMIT_S = 10;
 export const GROK_MODEL_PATTERN = /^grok-\d[a-z0-9.-]{0,122}$/;
 
+/** The tool with which Grok looks up the tools of a server. */
+export const GROK_LOOKUP_TOOL = "GetDynamicTools";
+
 /** The names of Grok's own tools. A tool list can name them, because the guard refuses each call. No web tool is here. */
 export const GROK_OWN_TOOL_NAMES = [
   "run_terminal_command", "read_file", "search_replace", "list_dir", "grep", "todo_write", "spawn_subagent", "send_feedback",

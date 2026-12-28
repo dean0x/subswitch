@@ -3,11 +3,13 @@ import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { utimesSync } from "node:fs";
 import { chmod } from "node:fs/promises";
+import { request } from "node:http";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { workspaceClock } from "../../src/acp-workspace.js";
 import { GROK_ERRORS } from "../../src/grok-errors.js";
-import { grokGuardFiles } from "../../src/grok-guard.js";
+import { GROK_GUARD_PATH } from "../../src/grok-contract.js";
+import { grokGuardFiles, GROK_EVENT_HEADER, GROK_GUARD_HEADER } from "../../src/grok-guard.js";
 import type { GrokFakeOptions, GrokFakeRecord, GrokFakeStep } from "../helpers/grok-fake-acp.js";
 import { callsOf, ended, failedWith, grokRelay, hooks, idOf, next, read, relay, requestsOf, results, run, startsOf, textOf,
   toolRequest, toolResult, user, type GrokRelay } from "../helpers/grok-relay-fixture.js";
@@ -71,6 +73,34 @@ it("goes on after a lookup of tools and after a tool of the program that the gua
   assert.deepEqual([reply.status, textOf(reply)], [200, "done"]);
   assert.deepEqual(hooks(await f.records()).map(record => [record["toolName"], record["denied"]]),
     [["GetDynamicTools", false], ["GetDynamicTools", false], ["read_file", true]]);
+});
+
+it("goes on if an own call fails before the guard can reply to its hook", { timeout: 12_000 }, async t => {
+  const f = await relay(t, [[{ do: "own", name: "read_file", end: "failed", waitToReportFailure: true },
+    { do: "say", text: "done" }]], { full: true });
+  const posted = f.post(toolRequest);
+  await until(f.records, rows => rows.some(row => row.kind === "report" && row["status"] === "in_progress"));
+  const [secret] = await f.guardKeys();
+  assert.ok(secret !== undefined);
+  const arrived = once(f.server, "request", { signal: AbortSignal.timeout(5_000) });
+  const upload = request({ host: "127.0.0.1", port: f.port, path: GROK_GUARD_PATH, method: "POST",
+    headers: { [GROK_GUARD_HEADER]: secret, [GROK_EVENT_HEADER]: "PreToolUse" } });
+  let replied = false;
+  upload.on("response", () => { replied = true; });
+  upload.on("error", () => {});
+  t.after(() => { upload.destroy(); });
+  upload.write("{");
+  await arrived;
+  await f.release("call");
+  const reply = await posted;
+  assert.deepEqual([reply.status, textOf(reply)], [200, "done"]);
+  assert.equal(replied, false, "The hook must not get a reply before the prompt ends");
+  assert.equal(f.logs.some(line => line.includes("grok_own_call_unmatched")), false);
+});
+
+it("ends the chat if an own call fails after it began and did not ask the guard", async t => {
+  const f = await relay(t, [[{ do: "own", name: "read_file", end: "failed" }, { do: "say", text: "done" }]], { full: true });
+  failedWith(await f.post(toolRequest), "builtin_tool_blocked");
 });
 
 it("gives the client no bridge call or result when the hook refuses an offered tool", async t => {
