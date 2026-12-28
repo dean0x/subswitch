@@ -76,7 +76,9 @@ export const GROK_ERRORS = {
     `Subswitch could not start Grok. Subswitch can try again after ${WAIT_SECONDS} seconds.`),
   controls_unavailable: row(503, event.controlsUnavailable, "Subswitch could not set up the required Grok tool controls."),
   guard_failed: row(503, event.guardFailed,
-    "The tool guard of Subswitch does not work on this computer, so Grok did not start. Run `subswitch doctor`."),
+    "The tool guard did not pass its test. Grok did not start. Run `subswitch doctor` to check that the required programs are present."),
+  guard_timeout: row(503, event.guardTimeout,
+    "The test of the Grok tool guard took too long. Grok did not start. Send your message again."),
   hooks_unconfirmed: row(503, event.hooksUnconfirmed,
     "Grok did not load the tool guard of Subswitch. Your message was not sent. Your organization can turn off Grok hooks."),
   tool_list_unknown: row(503, event.toolListUnknown,
@@ -84,9 +86,12 @@ export const GROK_ERRORS = {
   state_in_repository: row(503, event.stateInRepository,
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."),
   binary_missing: row(503, event.binaryMissing,
-    "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install Grok Build, or set `providers.grok.binaryPath`."),
+    "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. "
+    + "Install Grok Build. If it is installed, set `providers.grok.binaryPath` to its absolute path and restart the relay."),
   launcher_unverified: row(503, event.launcherUnverified,
-    "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access."),
+    "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access. "
+    + "Subswitch can refuse a `grok` on `PATH` in a git repository. "
+    + "If you trust the program, set `providers.grok.binaryPath` to its absolute path and restart the relay."),
   version_unsupported: row(503, event.versionUnsupported,
     `This route needs Grok ${GROK_MIN_VERSION.join(".")} or later. Update Grok, wait ${WAIT_SECONDS} seconds, then send your message again.`),
   version_untested: row(503, event.versionUntested, "This route has no test for this Grok version. Update Subswitch."),

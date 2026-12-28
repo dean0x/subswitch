@@ -3,7 +3,7 @@ import { chmod, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
-import { it, type TestContext } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { GROK_HOOK_ALLOW, GROK_HOOK_DENY, grokGuardFiles, hookCommand } from "../../src/grok-guard.js";
 import { createGrokRunner } from "../../src/grok-runner.js";
 import type { GrokWorkspace } from "../../src/grok-workspace.js";
@@ -176,6 +176,33 @@ it("a wrong result of one self-test case stops the start, and the fault records 
   }
   assert.deepEqual(results, CASES.map(([name]) => [name, "guard_failed"]));
   assert.equal(programs(), 0);
+});
+
+const faultHook = (workspace: GrokWorkspace, fault: keyof GrokWorkspace["faultDirs"]): string =>
+  hookCommand(workspace.faultDirs[fault], "PreToolUse");
+
+describe("Grok guard self-test time limit", { concurrency: 3 }, () => {
+  for (const [name, other, expected] of [
+    ["reports a timeout if no case gives a wrong result", undefined, "guard_timeout"],
+    ["reports failure if another case has a wrong exit code", wrong(GROK_HOOK_DENY, 0), "guard_failed"],
+    ["reports failure if another case has a wrong answer", wrong(GROK_HOOK_ALLOW, 2), "guard_failed"],
+  ] as const) {
+    it(name, async t => {
+      const { runner, workspace, watch, programs, port } = await ready(t);
+      const changes = new Map([[faultHook(workspace, "drop"), "sleep 15"]]);
+      if (other !== undefined) changes.set(faultHook(workspace, "wrong"), other);
+      watch.hook = command => changes.get(command) ?? command;
+
+      const started = await runner.start(workspace);
+
+      if (started.ok) { started.value.killGroup(); await started.value.exited; }
+      assert.deepEqual(started, err(expected));
+      assert.equal(programs(), 0);
+      for (const secret of Object.values(workspace.guard.keys.faults)) {
+        assert.equal((await post(port, { secret, event: "PreToolUse" })).status, 404);
+      }
+    });
+  }
 });
 
 it("a guard that does not answer stops the start", async (t) => {

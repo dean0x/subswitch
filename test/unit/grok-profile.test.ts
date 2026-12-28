@@ -517,7 +517,7 @@ it("sets a two-minute wait limit and a fixed event for a yielded Grok chat", () 
 
 it("keeps no start fault that only one request or one start would hit", () => {
   const { keepStartFault } = grokProfile.conversation;
-  for (const error of ["program_changed", "model_unavailable", "prompt_too_large", "relay_shutting_down"] as const) {
+  for (const error of ["program_changed", "model_unavailable", "prompt_too_large", "relay_shutting_down", "guard_timeout"] as const) {
     assert.equal(keepStartFault(error), false, error);
   }
   for (const error of ["grok_not_signed_in", "guard_failed", "version_unsupported", "start_failed"] as const) {

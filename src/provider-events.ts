@@ -319,6 +319,7 @@ export const GROK_EVENTS = {
   guardAllowed: "grok_guard_allowed",
   guardFailed: "grok_guard_failed",
   guardRefused: "grok_guard_refused",
+  guardTimeout: "grok_guard_timeout",
   heldYield: "grok_held_yield",
   holdTimeout: "grok_hold_timeout",
   hooksUnconfirmed: "grok_hooks_unconfirmed",

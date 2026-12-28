@@ -53,12 +53,13 @@ const rows = {
   relay_shutting_down: [503, "The relay will stop."],
   start_failed: [503, "Subswitch could not start Grok. Subswitch can try again after 30 seconds."],
   controls_unavailable: [503, "Subswitch could not set up the required Grok tool controls."],
-  guard_failed: [503, "The tool guard of Subswitch does not work on this computer, so Grok did not start. Run `subswitch doctor`."],
+  guard_failed: [503, "The tool guard did not pass its test. Grok did not start. Run `subswitch doctor` to check that the required programs are present."],
+  guard_timeout: [503, "The test of the Grok tool guard took too long. Grok did not start. Send your message again."],
   hooks_unconfirmed: [503, "Grok did not load the tool guard of Subswitch. Your message was not sent. Your organization can turn off Grok hooks."],
   tool_list_unknown: [503, "Grok did not show a tool list that Subswitch knows. Your message was not sent. Update Subswitch."],
   state_in_repository: [503, "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."],
-  binary_missing: [503, "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install Grok Build, or set `providers.grok.binaryPath`."],
-  launcher_unverified: [503, "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access."],
+  binary_missing: [503, "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Install Grok Build. If it is installed, set `providers.grok.binaryPath` to its absolute path and restart the relay."],
+  launcher_unverified: [503, "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access. Subswitch can refuse a `grok` on `PATH` in a git repository. If you trust the program, set `providers.grok.binaryPath` to its absolute path and restart the relay."],
   version_unsupported: [503, "This route needs Grok 2.0.25 or later. Update Grok, wait 30 seconds, then send your message again."],
   version_untested: [503, "This route has no test for this Grok version. Update Subswitch."],
   program_changed: [503, "The Grok program changed during the start. Send your message again."],
@@ -81,6 +82,10 @@ it("each Grok error row has its exact text and status and stops a retry", () => 
     assert.ok(names.has(row.event), `${code} uses a Grok event`);
     assert.match(row.event, /^grok_/);
   }
+});
+
+it("a guard timeout has its own log event", () => {
+  assert.equal(errors.GROK_ERRORS.guard_timeout.event, "grok_guard_timeout");
 });
 
 it("a model fault gives only Grok choices in the form the user must type", () => {

@@ -279,7 +279,7 @@ const conversation = {
   // An image or a document in a held chat keeps its own text.
   passRequestErrors: true,
   // These faults belong to one request or to one start. They do not stop the start of a different chat.
-  keepStartFault: error => error !== "model_unavailable" && error !== "program_changed"
+  keepStartFault: error => error !== "model_unavailable" && error !== "program_changed" && error !== "guard_timeout"
     && error !== "relay_shutting_down" && error !== "prompt_too_large",
   classifyEnd,
   lostResults,

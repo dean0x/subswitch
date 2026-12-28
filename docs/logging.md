@@ -16,6 +16,7 @@ Each `skipSource` value is a fixed word. If a Devin or Grok chat fails, `errorOu
 
 `grok_held_yield` means a Grok chat that waits for a tool result gave its place to another chat. The event has no fields.
 For Grok, `grok_guard_allowed` and `grok_guard_refused` record tool decisions.
+`grok_guard_failed` means the tool guard did not pass its test. `grok_guard_timeout` means the test took too long.
 `grok_model_confirmed` records the model that the chat confirms. `grok_model_differs` means the usage report lists a different model.
 
 Color behavior is controlled by three environment variables (all standard):

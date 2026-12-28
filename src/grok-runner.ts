@@ -25,7 +25,8 @@ const MAX_HOOKS_FILE_BYTES = 64 * 1024;
 const MAX_HOOK_OUTPUT_BYTES = 4_096;
 
 type LayoutFault = Extract<GrokErrorCode, "binary_missing" | "launcher_unverified">;
-export type GrokStartFault = LayoutFault | Extract<GrokErrorCode, "controls_unavailable" | "guard_failed" | "program_changed"
+type GuardTestFault = "guard_failed" | "guard_timeout";
+export type GrokStartFault = LayoutFault | GuardTestFault | Extract<GrokErrorCode, "controls_unavailable" | "program_changed"
   | "relay_shutting_down" | "start_failed" | "start_timeout" | "version_unsupported" | "version_untested">;
 type ProcessFault = "process_exited" | "acp_protocol" | "start_failed";
 export type GrokProcess = CliProcess<ProcessFault> & { readonly pid: number | undefined };
@@ -59,6 +60,7 @@ export interface GrokRunner {
 const stopping = err("relay_shutting_down" as const);
 const cannotStart = err("start_failed" as const);
 const guardFailed = err("guard_failed" as const);
+const guardTimeout = err("guard_timeout" as const);
 const changed = err("program_changed" as const);
 
 const grokChildEnv = (env: Readonly<NodeJS.ProcessEnv>, binary: string, tmp: string): Readonly<NodeJS.ProcessEnv> =>
@@ -166,26 +168,31 @@ export const createGrokRunner = (binaryPath: string | undefined, io: GrokRunnerI
   };
 
   const passes = async ({ command, event, code, output }: HookCase, cwd: string, env: Readonly<NodeJS.ProcessEnv>,
-    signal?: AbortSignal): Promise<boolean> => {
+    signal?: AbortSignal): Promise<Result<void, GuardTestFault>> => {
     const child = launch(GROK_SHELL, ["-c", command], cwd, env);
-    if (!child.ok) return false;
+    if (!child.ok) return guardFailed;
     child.value.stdin.end(event);
-    const said = await readCliAnyExitOutput<ProcessFault | "guard_failed" | "relay_shutting_down">(child.value, {
+    const said = await readCliAnyExitOutput<ProcessFault | GuardTestFault | "relay_shutting_down">(child.value, {
       timeoutMs: GROK_HOOK_LIMIT_S * 1_000, maxBytes: MAX_HOOK_OUTPUT_BYTES, signal,
-      failed: "guard_failed", aborted: "relay_shutting_down", timeout: "guard_failed", waitForStop: true });
+      failed: "guard_failed", aborted: "relay_shutting_down", timeout: "guard_timeout", waitForStop: true });
+    if (!said.ok) return said.error === "guard_timeout" ? guardTimeout : guardFailed;
     const exit = await child.value.exited;
-    return said.ok && exit.ok && exit.value.code === code && said.value.toString("utf8") === output;
+    return exit.ok && exit.value.code === code && said.value.toString("utf8") === output ? ok(undefined) : guardFailed;
   };
 
   /** Run the hook commands as Grok runs them. The guard is not armed, so this keeps no start proof and no call. */
   const selfTest = async (workspace: GrokWorkspace, env: Readonly<NodeJS.ProcessEnv>, signal?: AbortSignal):
-  Promise<Result<void, "guard_failed" | "controls_unavailable">> => {
+  Promise<Result<void, GuardTestFault | "controls_unavailable">> => {
     if (!hasWrittenHooks(workspace.pluginDir)) return guardFailed;
     const faults = workspace.guard.openFaults();
     if (!faults.ok) return faults;
-    const results = await Promise.all(selfTestCases(workspace).map(test => passes(test, workspace.cwd, env, signal)));
-    faults.value();
-    return results.every(Boolean) ? ok(undefined) : guardFailed;
+    try {
+      const results = await Promise.all(selfTestCases(workspace).map(test => passes(test, workspace.cwd, env, signal)));
+      if (results.some(result => !result.ok && result.error === "guard_failed")) return guardFailed;
+      return results.some(result => !result.ok) ? guardTimeout : ok(undefined);
+    } finally {
+      faults.value();
+    }
   };
 
   return {
