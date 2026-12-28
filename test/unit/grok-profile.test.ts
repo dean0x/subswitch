@@ -335,6 +335,8 @@ const tracked: readonly (readonly [string, readonly object[], boolean])[] = [
   ["a call with no name and no end", [update("tool_call_update", { toolCallId: "a" })], false],
   ["an own call that failed", [update("tool_call", { toolCallId: "a", title: "read_file" }),
     update("tool_call_update", { toolCallId: "a", status: "failed" })], true],
+  ["an own call in a state with an unknown name", [update("tool_call", { toolCallId: "a", title: "read_file" }),
+    update("tool_call_update", { toolCallId: "a", status: "paused" })], false],
   ["a client call with no end", [update("tool_call", { toolCallId: "a", title: "use_tool",
     rawInput: { tool_name: `${bridge}__Read`, tool_input: {} } })], true],
   ["a call that gets our input later", [update("tool_call", { toolCallId: "a", title: "use_tool" }),
