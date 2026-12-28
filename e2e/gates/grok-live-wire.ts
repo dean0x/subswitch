@@ -67,7 +67,8 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const own = prior?.own ?? (named ? ownToolName(toolName(parts)) : undefined);
         calls.set(key, { parts, failed, own });
         if (classification === "client" && own === undefined) {
-          if (update.status === "completed") active.bridged.add(key);
+          // A lookup of tools has the same class, but it calls no client tool.
+          if (update.status === "completed" && grokProfile.client.bridgeTool(parts, bridge) !== undefined) active.bridged.add(key);
           return;
         }
         const hasText = update.rawOutput != null || update.content != null;

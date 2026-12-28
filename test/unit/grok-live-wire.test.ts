@@ -11,11 +11,11 @@ const prompt = (id: number) => frame({ id, method: "session/prompt", params: { s
 const update = (status: string | undefined, name = "Delete", sessionUpdate = "tool_call", more: object = {}) => frame({ method: "session/update",
   params: { sessionId: "fake", update: { sessionUpdate, status, toolCallId: "call", title: name, ...more } } });
 const end = (id: number) => frame({ id, result: { stopReason: "end_turn", _meta: { usage: { modelCalls: 3, modelUsage: { "grok-4.6": {} } } } } });
-const setup = () => {
+const setup = (chat = 1) => {
   const events: string[] = [], stop = (cause: string) => events.push(cause);
   const budget = createBudget(stop), observer = wireEvidence(budget, stop);
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
-  observer.attach(child as unknown as ChildProcessWithoutNullStreams, 1);
+  observer.attach(child as unknown as ChildProcessWithoutNullStreams, chat);
   child.stdout.on("data", () => {});
   return { child, events, observer };
 };
@@ -128,5 +128,44 @@ for (const [text, more] of [["with", texts[0][1]], ["without", {}]] as const) {
     child.stdout.write(update("failed", "Delete", "tool_call", more));
     child.stdout.write(end(1));
     assert.deepEqual(events, ["guard_missing"]);
+  });
+}
+
+const commandList = (availableCommands: unknown) => frame({ method: "session/update",
+  params: { sessionId: "fake", update: { sessionUpdate: "available_commands_update", availableCommands } } });
+
+it("keeps only the known commands that the first chat lists", () => {
+  const { child, events, observer } = setup();
+  child.stdout.write(commandList([{ name: "login" }, { name: "help" }, { name: 1 }, null, "status", {}]));
+  child.stdout.write(commandList([{ name: "context" }, { name: "help" }]));
+  child.stdout.write(commandList("compact"));
+  assert.deepEqual(events, []);
+  assert.deepEqual([...observer.commands], ["help", "context"]);
+});
+
+it("does not keep the commands that a later chat lists", () => {
+  const { child, events, observer } = setup(2);
+  child.stdout.write(commandList([{ name: "help" }]));
+  assert.deepEqual(events, []);
+  assert.deepEqual([...observer.commands], []);
+});
+
+const bridgeCall = { rawInput: { tool_name: "relay__Read", tool_input: {} } };
+for (const { name, title, statuses, more, completed } of [
+  { name: "counts a client call one time when it completes", title: "use_tool", statuses: ["in_progress", "completed", "completed"], more: bridgeCall, completed: 1 },
+  { name: "does not count a client call that failed", title: "use_tool", statuses: ["in_progress", "failed"], more: bridgeCall, completed: 0 },
+  { name: "does not count a client call without a result", title: "use_tool", statuses: ["in_progress"], more: bridgeCall, completed: 0 },
+  { name: "does not count a lookup of tools", title: "search_tool", statuses: ["completed"], more: { rawInput: { query: "tools" } }, completed: 0 },
+]) {
+  it(name, () => {
+    const { child, events, observer } = setup();
+    child.stdin.write(frame({ id: 9, method: "session/new", params: { mcpServers: [{ name: "relay" }] } }));
+    child.stdin.write(prompt(1));
+    child.stdout.write(update(undefined, title, "tool_call", more));
+    for (const status of statuses) child.stdout.write(frame({ method: "session/update",
+      params: { sessionId: "fake", update: { sessionUpdate: "tool_call_update", status, toolCallId: "call" } } }));
+    child.stdout.write(end(1));
+    assert.deepEqual(events, []);
+    assert.equal(observer.turns[0]?.bridged.size, completed);
   });
 }
