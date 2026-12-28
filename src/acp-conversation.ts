@@ -132,6 +132,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly repeat: "non_stream" | "any";
   readonly restartKeepsLimits: boolean;
   readonly yieldHeldAfterMs?: number;
+  /** A held call that the agent gives up keeps its IDs. Its results can then start a new chat with the history. */
+  readonly resumeDroppedCalls?: boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   /** `lostCall`: the relay refused or ignored a call of this prompt. */
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number; readonly lostCall: boolean }) => Outcome<E, PromptEnd>;
@@ -150,6 +152,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly namesOwnTool?: AcpProfile["namesOwnTool"];
   /** The text before the first prompt of a process. It names the tools that work. */
   readonly toolGuide?: (bridge: string, tools: ReadonlySet<string>) => string;
+  /** A line before each later message of a chat, so that the text of the user does not start the prompt. */
+  readonly messagePreface?: string;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -168,6 +172,8 @@ export interface AcpConversationLimits {
   readonly streamIdleTimeoutMs: number;
   readonly maxPromptBytes: number;
   readonly maxRunOutputTokens: number;
+  /** The time limit for a tool result. It also limits the result of a call that the agent gave up. */
+  readonly holdTimeoutMs?: number;
 }
 
 type ReportedCall = { readonly name: string; readonly free: boolean; readonly parts: ObjectValue };
@@ -345,7 +351,7 @@ export const createAcpConversations = <E extends string, H = never>(
   const randomId = deps.randomToolId ?? (() => randomBytes(16).toString("hex"));
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
-  type YieldedTurn = { readonly key: AcpHistoryKey; readonly count: number; readonly budget: MessageBudget };
+  type YieldedTurn = { readonly key: AcpHistoryKey; readonly count: number; readonly budget: MessageBudget; readonly until?: number };
   const recentIds = new Map<string, Failure | YieldedTurn | undefined>();
   const lateFailures = createAcpFailures<Failure>(limits.maxConversations, now, policy.repeat);
   let startRetry: (FailureDetail<E> & { readonly at: number }) | undefined;
@@ -477,14 +483,24 @@ export const createAcpConversations = <E extends string, H = never>(
     }
     return oldest;
   };
-  const yieldHeld = (slot: Slot): void => {
+  /** Stop a held chat and keep its IDs. A full batch of their results can then start a new chat with the history. */
+  const stopResumable = (slot: Slot, cause: Failure | undefined, cancel: boolean, until?: number): boolean => {
     const { state, turn } = slot;
-    if (state.type !== "held" || turn === undefined) return;
+    if (state.type !== "held" || turn === undefined) return false;
     const ids = [...turn.entries.keys()];
-    const record = { key: state.key, count: ids.length, budget: budgetOf(turn) };
-    stop(slot, undefined, false);
+    const record = { key: state.key, count: ids.length, budget: budgetOf(turn), ...(until === undefined ? {} : { until }) };
+    stop(slot, cause, cancel);
     for (const id of ids) if (recentIds.has(id)) recentIds.set(id, record);
-    deps.reportHeldYield?.();
+    return true;
+  };
+  const yieldHeld = (slot: Slot): void => {
+    if (stopResumable(slot, undefined, false)) deps.reportHeldYield?.();
+  };
+  /** The agent gave up a call. The client still runs its tool, so a held chat stays resumable until the hold limit. */
+  const giveUp = (slot: Slot, error: Failure): void => {
+    const held = slot.state.type === "held" ? slot.state : undefined;
+    const until = held === undefined || limits.holdTimeoutMs === undefined ? undefined : held.since + limits.holdTimeoutMs;
+    if (policy.resumeDroppedCalls !== true || !stopResumable(slot, error, true, until)) stop(slot, error);
   };
   const stopAt = (slot: Slot, source: AcpStopSource, error: Failure = "acp_protocol"): void => {
     slot.stopSource ??= source;
@@ -900,8 +916,9 @@ export const createAcpConversations = <E extends string, H = never>(
       const full = [...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts;
       const evict = full ? oldestHeld(slots) : undefined;
       if (full && evict === undefined) return err("busy");
-      const text = userText(tail);
-      if (text === undefined) return err("invalid_request");
+      const typed = userText(tail);
+      if (typed === undefined) return err("invalid_request");
+      const text = policy.messagePreface === undefined ? typed : `${policy.messagePreface}\n${typed}`;
       if (Buffer.byteLength(text) > limits.maxPromptBytes) return err("prompt_too_large");
       if (evict !== undefined) yieldHeld(evict);
       const turn = makeTurn(slot, body, key);
@@ -968,7 +985,11 @@ export const createAcpConversations = <E extends string, H = never>(
         if (turn === event.turn) {
           const entries = slot.state.type === "answering" ? slot.state.entries : turn.entries.values();
           const error = (event.expired ? policy.expiredHoldError : undefined) ?? "result_not_used";
-          for (const { call } of entries) if (call === event.call) { stop(slot, error); break; }
+          for (const { call } of entries) if (call === event.call) {
+            if (event.expired) stop(slot, error);
+            else giveUp(slot, error);
+            break;
+          }
         }
         break;
       case "update": handleUpdate(slot, event.update); break;
@@ -1070,7 +1091,13 @@ export const createAcpConversations = <E extends string, H = never>(
       || new Set(ids).size !== ids.length || !ids.every(id => recentIds.get(id) === record)) return undefined;
     // The split lists only this route's IDs. A result of another route cannot resume this turn.
     const count = suffix.flatMap(blocksOf).filter(block => block.type === "tool_result").length;
-    return count === ids.length ? record : undefined;
+    if (count !== ids.length) return undefined;
+    // After the hold limit the IDs have the same state as the IDs of an expired hold.
+    if (record.until !== undefined && now() >= record.until) {
+      for (const id of ids) recentIds.set(id, policy.expiredHoldError);
+      return undefined;
+    }
+    return record;
   };
 
   const submit = (canonicalModel: string, input: unknown, reply: Reply): AcpSubmitResult<E> => {

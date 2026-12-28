@@ -54,6 +54,8 @@ export interface RelayOptions {
   readonly fake?: GrokFakeOptions;
   /** More keys for the Grok block. */
   readonly settings?: object;
+  /** The time between two signs of life on a held tool call. */
+  readonly keepAliveMs?: number;
   /** Write a user config with no Grok block. */
   readonly noBlock?: true;
   readonly limits?: object;
@@ -105,6 +107,7 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   const logger = createConsoleLogger(config.logLevel, line => logs.push(line), false);
   const built = buildTestDeps(config, logger, { providerDeps: { grok: {
     now: () => now, io: { home: dir, env: { PATH: bin, HOME: dir, XDG_CACHE_HOME: dir }, spawn: spawnChild },
+    ...(options.keepAliveMs === undefined ? {} : { keepAliveMs: options.keepAliveMs }),
   } } });
   assert.ok(built.ok);
   const deps = built.value, check = deps.watchConfig(prepared.value, { monotonic: () => now });

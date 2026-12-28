@@ -2838,17 +2838,17 @@ const loadUser = (raw: object) =>
   loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {}, readFile: () => JSON.stringify(raw) });
 
 describe("the Grok route config", () => {
-  it("has the limits of 8 processes, 8 prompts, a 30 minute hold and a 60 minute message", () => {
+  it("has the limits of 8 processes, 8 prompts, a 55 minute hold and a 60 minute message", () => {
     const loaded = loadUser({});
     assert.ok(loaded.ok);
     const { grok } = loaded.value.config.providers;
     assert.deepEqual([grok.maxLiveProcesses, grok.maxActivePrompts, grok.holdTimeoutMs, grok.requestTimeoutMs],
-      [8, 8, 1_800_000, 3_600_000]);
+      [8, 8, 3_300_000, 3_600_000]);
     assert.equal("termsNotice" in grok, false);
     assert.deepEqual(aliasesByProvider(loaded.value.config).grok, {});
   });
 
-  for (const [key, limit] of [["maxLiveProcesses", 16], ["maxActivePrompts", 16], ["holdTimeoutMs", 1_800_000],
+  for (const [key, limit] of [["maxLiveProcesses", 16], ["maxActivePrompts", 16], ["holdTimeoutMs", 3_300_000],
     ["requestTimeoutMs", 3_600_000]] as const) {
     it(`accepts providers.grok.${key} up to ${limit}`, () => {
       assert.ok(loadUser({ providers: { grok: { [key]: limit } } }).ok);

@@ -92,10 +92,14 @@ export interface GrokFakeOptions {
   readonly stays?: boolean;
   /** The program ends itself after this time. */
   readonly lifetimeMs?: number;
+  /** Drop a tool call if no byte of its answer arrives for this long. The prompt then does not end. */
+  readonly callIdleLimitMs?: number;
+  /** Drop a tool call at this total time, also while bytes arrive. The prompt then does not end. */
+  readonly callLimitMs?: number;
 }
 
 export interface GrokFakeRecord {
-  readonly kind: "start" | "request" | "hook" | "report" | "result" | "reply" | "cancel";
+  readonly kind: "start" | "request" | "hook" | "report" | "result" | "reply" | "cancel" | "progress" | "dropped";
   readonly [field: string]: unknown;
 }
 
@@ -176,14 +180,19 @@ const runHook = (hook: Hook, event: object): Promise<{ code: number | null; out:
   child.on("close", code => done({ code, out }));
 });
 
-/** Send one POST. It needs no time limit, because a tool call can wait for many minutes. `fetch` ends such a request after five. */
-const post = (url: string, headers: Readonly<Record<string, string>>, body: string, limitMs?: number): Promise<{ session: string | undefined; text: string }> =>
+/**
+ * Send one POST. `fetch` ends a request with no reply headers after five minutes, and a tool call can wait longer.
+ * `received` runs for each part of the reply.
+ */
+const post = (url: string, headers: Readonly<Record<string, string>>, body: string, signal?: AbortSignal,
+  received = (): void => {}): Promise<{ session: string | undefined; stream: boolean; text: string }> =>
   new Promise((resolve, reject) => {
-    const sent = httpRequest(url, { method: "POST", headers, ...(limitMs === undefined ? {} : { signal: AbortSignal.timeout(limitMs) }) }, reply => {
+    const sent = httpRequest(url, { method: "POST", headers, ...(signal === undefined ? {} : { signal }) }, reply => {
       let text = "";
-      reply.setEncoding("utf8").on("data", part => { text += String(part); }).on("error", reject).on("end", () => {
+      reply.setEncoding("utf8").on("data", part => { received(); text += String(part); }).on("error", reject).on("end", () => {
         const session = reply.headers["mcp-session-id"];
-        resolve({ session: typeof session === "string" ? session : undefined, text });
+        resolve({ session: typeof session === "string" ? session : undefined,
+          stream: reply.headers["content-type"]?.startsWith("text/event-stream") === true, text });
       });
     });
     sent.on("error", reject);
@@ -253,14 +262,49 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   let model = options.model ?? "grok-4.7";
   const answers = new Map<unknown, () => void>();
 
-  const mcp = async (method: string, params: object, notify = false, limitMs?: number): Promise<unknown> => {
+  /** An answer is one JSON object, or an event stream that ends with it. */
+  const answerOf = (stream: boolean, text: string): { result?: unknown } => {
+    if (!stream) return JSON.parse(text) as { result?: unknown };
+    const frames = text.split("\n").filter(line => line.startsWith("data: "))
+      .map(line => JSON.parse(line.slice(6)) as { id?: unknown; method?: string; params?: Fields; result?: unknown });
+    for (const frame of frames) if (frame.method === "notifications/progress") record({ kind: "progress", ...frame.params });
+    return frames.find(frame => frame.id !== undefined) ?? {};
+  };
+  const mcp = async (method: string, params: object, notify = false, signal?: AbortSignal,
+    received = (): void => {}): Promise<unknown> => {
     if (server === undefined) return undefined;
-    const { session, text } = await post(server.url, { "content-type": "application/json",
+    const { session, stream, text } = await post(server.url, { "content-type": "application/json", accept: "application/json, text/event-stream",
       ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
       ...(mcpSession === undefined ? {} : { "mcp-session-id": mcpSession }) },
-    JSON.stringify({ jsonrpc: "2.0", method, params, ...(notify ? {} : { id: ++mcpId }) }), limitMs);
+    JSON.stringify({ jsonrpc: "2.0", method, params, ...(notify ? {} : { id: ++mcpId }) }), signal, received);
     mcpSession ??= session;
-    return notify ? undefined : (JSON.parse(text) as { result?: unknown }).result;
+    return notify ? undefined : answerOf(stream, text).result;
+  };
+  /**
+   * A call of a tool of the client, under the limits of this program. `gave_up`: the call passed its own time, and the
+   * prompt goes on. `dropped`: the call passed a limit of the program, and the prompt does not end.
+   */
+  const toolCall = async (params: object, givesUpMs: number | undefined): Promise<{ readonly result: unknown } | "gave_up" | "dropped"> => {
+    const abort = new AbortController();
+    let cause: "gave_up" | "dropped" = "dropped";
+    const drop = (): void => { abort.abort(); };
+    const own = givesUpMs === undefined ? undefined : setTimeout(() => { cause = "gave_up"; drop(); }, givesUpMs);
+    const total = options.callLimitMs === undefined ? undefined : setTimeout(drop, options.callLimitMs);
+    let idle: NodeJS.Timeout | undefined;
+    const received = (): void => {
+      if (options.callIdleLimitMs === undefined) return;
+      clearTimeout(idle);
+      idle = setTimeout(drop, options.callIdleLimitMs);
+    };
+    received();
+    try {
+      // The sparsest form asks for no progress. A program with an idle limit asks for it.
+      const asked = options.callIdleLimitMs === undefined ? params : { ...params, _meta: { progressToken: `fake-progress-${mcpId}` } };
+      return { result: await mcp("tools/call", asked, false, abort.signal, received) };
+    } catch (error) {
+      if (abort.signal.aborted) return cause;
+      throw error;
+    } finally { clearTimeout(own); clearTimeout(total); clearTimeout(idle); }
   };
   const connect = async (): Promise<void> => {
     await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "grok", version: "2" } });
@@ -297,20 +341,22 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   };
 
   const wrap = (tool: string, input: Fields) => ({ tool_name: `${server?.name}__${tool}`, tool_input: input });
-  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall, givesUpMs }: GrokFakeCall): Promise<() => Promise<void>> => {
+  /** The returned run is false if the program dropped the call. */
+  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall, givesUpMs }: GrokFakeCall): Promise<() => Promise<boolean>> => {
     const wrapper = wrap(tool, input);
     const status = report("use_tool", wrapper);
-    if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => status("failed");
+    if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => { status("failed"); return true; };
     return async () => {
       if (waitToCall === true) await awaitGate("call");
-      const answered = mcp("tools/call", { name: tool, arguments: sends ?? input }, false, givesUpMs);
-      const result = await (givesUpMs === undefined ? answered : answered.catch(() => "gave_up")) as
-        { content?: { text?: string }[] } | "gave_up" | undefined;
-      if (result === "gave_up") { status("failed"); return; }
+      const call = await toolCall({ name: tool, arguments: sends ?? input }, givesUpMs);
+      if (call === "gave_up") { status("failed"); return true; }
+      if (call === "dropped") { record({ kind: "dropped", tool }); return false; }
+      const result = call.result as { content?: { text?: string }[] } | undefined;
       const text = result?.content?.[0]?.text ?? "";
       if (options.quietResults !== true) record({ kind: "result", tool, result });
       status("completed", options.full === true ? text : undefined);
       if (options.quietResults !== true) say(text);
+      return true;
     };
   };
 
@@ -319,17 +365,16 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     switch (step.do) {
       case "say": say(step.text); return undefined;
       case "think": update("agent_thought_chunk", { content: { type: "text", text: step.text } }); return undefined;
-      case "call": await (await clientCall(step))(); return undefined;
+      case "call": return await (await clientCall(step))() ? undefined : "open";
       case "permit": {
         const wrapper = wrap(step.tool, step.input ?? {});
         await refused(wrapper.tool_name, wrapper);
         return undefined;
       }
       case "calls": {
-        const runs: (() => Promise<void>)[] = [];
+        const runs: (() => Promise<boolean>)[] = [];
         for (const call of step.calls) runs.push(await clientCall(call));
-        await Promise.all(runs.map(run => run()));
-        return undefined;
+        return (await Promise.all(runs.map(run => run()))).every(Boolean) ? undefined : "open";
       }
       case "lookup": {
         const status = report("search_tool", { query: "tools" }, step.endTitle);
@@ -365,8 +410,13 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
     }
   };
 
-  const prompt = async (id: unknown): Promise<void> => {
+  const prompt = async (id: unknown, blocks: readonly Fields[]): Promise<void> => {
     await connected;
+    // A text that starts with "/" is a command of the program itself. The turn ends and no model sees the text.
+    if (blocks.some(({ text }) => typeof text === "string" && text.trimStart().startsWith("/"))) {
+      send({ id, result: { stopReason: "end_turn" } });
+      return;
+    }
     const turns = options.turns ?? [[{ do: "say", text: "Sample reply" }]];
     const steps = turns[Math.min(prompts++, turns.length - 1)] ?? [];
     pending = id;
@@ -424,7 +474,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         // The protocol has no field for the model name in this reply.
         send({ id, result: options.confirmModel === true ? { _meta: { model: { Ok: model } } } : {} });
         return;
-      case "session/prompt": await prompt(id); return;
+      case "session/prompt": await prompt(id, params.prompt as readonly Fields[]); return;
       default: send({ id, error: { code: -32_601, message: "Method not found" } });
     }
   };

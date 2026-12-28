@@ -267,6 +267,9 @@ const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => {
   ].join("\n");
 };
 
+/** Grok runs a prompt that starts with "/" as its own command, and the model does not see it. */
+const MESSAGE_PREFACE = "The conversation continues with the text below:";
+
 const finalStatus: Policy["finalStatus"] = () => false;
 /** The engine does not call this for a prompt that the client cancelled. */
 const classifyEnd: AcpConversationPolicy<undefined, GrokProfileError>["classifyEnd"] = (end, { textBytes, calls, lostCall }) => {
@@ -296,6 +299,8 @@ const conversation = {
   repeat: "any",
   restartKeepsLimits: true,
   yieldHeldAfterMs: GROK_YIELD_HELD_AFTER_MS,
+  // The program can close a long tool call. The client still runs the tool.
+  resumeDroppedCalls: true,
   // An image or a document in a held chat keeps its own text.
   passRequestErrors: true,
   // These faults belong to one request or to one start. They do not stop the start of a different chat.
@@ -314,6 +319,7 @@ const conversation = {
   classifyReport,
   namesOwnTool,
   toolGuide,
+  messagePreface: MESSAGE_PREFACE,
 } satisfies Policy;
 
 export const grokProfile = { client, conversation, messageIdPrefix: "msg_grok_", usageStem: "grok-usage", events: GROK_EVENTS } as const;

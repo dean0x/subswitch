@@ -1,7 +1,10 @@
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 
 export const GROK_DEFAULT_MESSAGE_MS = 3_600_000;
-export const GROK_DEFAULT_HOLD_MS = 1_800_000;
+/** Also the maximum. It leaves time in the message for the reply after a long tool. */
+export const GROK_DEFAULT_HOLD_MS = 3_300_000;
+/** The time between two signs of life on a held tool call. */
+export const GROK_KEEPALIVE_MS = 15_000;
 export const GROK_MIN_VERSION = [2, 0, 25] as const;
 /** `grok`, a version of three numbers, then printable text that has no fixed form. */
 export const GROK_VERSION_LINE =
