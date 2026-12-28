@@ -101,6 +101,8 @@ const readMessage = async (response: Response) => {
   const content = blocks.map(block => { const parsed = object(block); assert.ok(parsed); return parsed; });
   return { id: message.id, stop_reason: message.stop_reason, content };
 };
+/** Two calls of the program must reach the relay in one window, also on a slow computer. */
+const twoCalls = { limits: { toolCallWindowMs: 200 } };
 const firstCall = async (f: Fixture, body = request()) => {
   const response = await f.post(body);
   assert.equal(response.status, 200, await response.clone().text());
@@ -241,7 +243,7 @@ it("TP-51 TP-52 TP-54 TP-56: pings with no text, sends cancel, and uses a new AC
 });
 
 it("TP-46 TP-47 TP-60 TP-94 TP-97 TP-98 TP-172 TP-173: batches two tools and answers the next cycle on the same prompt", async t => {
-  const f = await fixture(t, "cycles");
+  const f = await fixture(t, "cycles", twoCalls);
   const round1 = await firstCall(f);
   assert.deepEqual(round1.content.map(call => call.name), ["Read", "Write"]);
   const [read, write] = round1.ids;
@@ -258,7 +260,7 @@ it("TP-46 TP-47 TP-60 TP-94 TP-97 TP-98 TP-172 TP-173: batches two tools and ans
 });
 
 it("continues a waiting chat when the history has a changed tool input for the same call ID", async t => {
-  const f = await fixture(t, "cycles");
+  const f = await fixture(t, "cycles", twoCalls);
   const round1 = await firstCall(f);
   const [read, write] = round1.ids;
   assert.ok(read && write);
@@ -274,7 +276,7 @@ it("continues a waiting chat when the history has a changed tool input for the s
 });
 
 it("continues a chat when Devin writes a long log to its error output", async t => {
-  const f = await fixture(t, "long-log");
+  const f = await fixture(t, "long-log", twoCalls);
   const { ids, next } = await firstCall(f);
   const [read, write] = ids;
   assert.ok(read && write);
