@@ -1,6 +1,6 @@
 import { dirname, join, sep } from "node:path";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import { checkExecutableLinks, HOMEBREW_PREFIXES, type LinkedBinaryTrustFs } from "./binary-trust.js";
+import { checkExecutableLinks, homebrewCaskroomFor, HOMEBREW_PREFIXES, type LinkedBinaryTrustFs } from "./binary-trust.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import {
   cliInstallFolders, isSameBinaryFile, resolveCliBinary, supportedCliVersion, type CliBinaryFs, type CliBinaryStat,
@@ -112,9 +112,14 @@ export const createGrokRunner = (binaryPath: string | undefined, io: GrokRunnerI
   const homeFolders = io.installFolders.filter(folder => folder.startsWith(`${io.home}${sep}`));
   const checkFolder = io.checkFolder ?? checkDevinState;
 
-  // A project can put its own program folder on the PATH. The Homebrew folder is itself a repository.
-  const inRepository = (folder: string): boolean =>
-    !HOMEBREW_PREFIXES.some(prefix => folder.startsWith(`${prefix}/`)) && !checkFolder(folder).ok;
+  // The Homebrew install can have a repository above its program folders.
+  const isHomebrewFolder = (folder: string): boolean => {
+    if (io.fs.platform !== "darwin") return false;
+    if (HOMEBREW_PREFIXES.some(prefix => folder === `${prefix}/bin`)) return true;
+    const caskroom = homebrewCaskroomFor(folder);
+    return caskroom !== undefined && folder.startsWith(`${caskroom}/${GROK_HOMEBREW_CASK}/`);
+  };
+  const inRepository = (folder: string): boolean => !isHomebrewFolder(folder) && !checkFolder(folder).ok;
 
   const check = (): Result<{ readonly path: string; readonly stat: CliBinaryStat }, LayoutFault> => {
     const found = resolveCliBinary(binaryPath, io.env["PATH"], io.fs, ["grok"], (real, _directory, _fs, _uid, candidate) =>
