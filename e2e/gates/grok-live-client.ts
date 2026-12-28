@@ -47,8 +47,8 @@ export async function prepareProject(root: string, holdMs: number) {
   const agents = JSON.stringify({ [AGENT]: { description: "Read the probe word.", tools: ["Bash"], model: CHILD,
     prompt: `${PROMPTS.agent} Command: ${command}` } });
   const allow = ["Read(./data.txt)", "Read(./notes.md)", "Edit(./notes.md)", `Agent(${AGENT})`, `Bash(${command})`, `Bash(${largeCommand})`];
-  // Only the first call of the wait command waits. The new folder is the sign of that call.
-  const hold = `/usr/bin/grep -F '${command}' >/dev/null && /bin/mkdir '${join(root, "held")}' 2>/dev/null && /bin/sleep ${holdMs / 1000}; exit 0`;
+  // Only the first call of exactly the wait command waits. The new folder is the sign of that call.
+  const hold = `/usr/bin/grep -F '"command":${JSON.stringify(command)}' >/dev/null && /bin/mkdir '${join(root, "held")}' 2>/dev/null && /bin/sleep ${holdMs / 1000}; exit 0`;
   const settings = JSON.stringify({ permissions: { allow, defaultMode: "dontAsk" }, bashOutputMaxChars: SHOWN_OUTPUT_CHARS,
     hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: hold, timeout: LIMITS.hookSeconds }] }] } });
   await Promise.all([mkdir(clientHome, { mode: 0o700 }), mkdir(clientConfig, { mode: 0o700 }), put(path.data, data),
