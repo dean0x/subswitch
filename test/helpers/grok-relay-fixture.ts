@@ -8,12 +8,13 @@ import type { TestContext } from "node:test";
 import type { CliSpawn } from "../../src/cli-process.js";
 import { resolveConfigCandidates } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
+import { GROK_ERRORS } from "../../src/grok-errors.js";
 import { grokGuardFiles } from "../../src/grok-guard.js";
 import { createConsoleLogger } from "../../src/logger.js";
 import { object } from "../../src/plain-object.js";
 import { createProxyServer, listenServer } from "../../src/server.js";
 import { cleanUp } from "./clean-up.js";
-import { writeFakeGrok, type GrokFakeGate, type GrokFakeOptions, type GrokFakeRecord } from "./grok-fake-acp.js";
+import { writeFakeGrok, type GrokFakeGate, type GrokFakeOptions, type GrokFakeRecord, type GrokFakeStep } from "./grok-fake-acp.js";
 import { hideHostPrograms } from "./host-programs.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -147,6 +148,22 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
     later: (...args: Parameters<typeof post>) => { advance(1_000); return post(...args); },
   };
 }
+
+export type GrokRelay = Awaited<ReturnType<typeof grokRelay>>;
+export const relay = (t: TestContext, turns: readonly (readonly GrokFakeStep[])[], fake: GrokFakeOptions = {}) =>
+  grokRelay(t, { fake: { turns, ...fake } });
+/** The history of the client after a reply, and then its next message. */
+export const next = (history: readonly object[], reply: Reply, content: string | readonly object[]): object[] =>
+  [...history, { role: "assistant", content: reply.content }, user(content)];
+export const idOf = (reply: Reply): string => callsOf(reply)[0]?.id ?? "";
+export const failedWith = (reply: Reply, code: keyof typeof GROK_ERRORS): void => {
+  assert.deepEqual([reply.status, reply.error, reply.retry], [GROK_ERRORS[code].status, GROK_ERRORS[code].text, "false"]);
+};
+export const results = (records: readonly GrokFakeRecord[]) => records.filter(record => record.kind === "result");
+export const hooks = (records: readonly GrokFakeRecord[]) =>
+  records.filter(record => record.kind === "hook" && record["event"] === "PreToolUse");
+export const read = { do: "call", tool: "Read", input: { path: "a" } } as const;
+export const run = { do: "call", tool: "Bash", input: { command: "b" } } as const;
 
 export const ended = (child: ChildProcess): boolean => child.signalCode !== null || child.exitCode !== null;
 const killGroup = (pid: number): void => {
