@@ -83,6 +83,7 @@ The guard needs `/bin/sh`, `/usr/bin/curl` and `/usr/bin/grep`.
 If Grok does not load the guard, the relay does not send your message. Your organization can turn off Grok hooks.
 The relay stops the chat if an own tool completes or stays open at the end of a prompt.
 It does the same if Grok drops a tool call, exits or gives its place while an own tool is open.
+A tool search that adds a tool also starts no new chat then.
 It also stops the chat if an own tool fails after it began and the guard has no request to match.
 Subswitch refuses a tool call with a `file` or `tool_input_file` key in its input.
 It also refuses a call with an input that Grok shortens for its hook.

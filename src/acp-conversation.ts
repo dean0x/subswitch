@@ -51,7 +51,7 @@ export interface AcpSession<E extends string = never, H = never> {
   /** The model that the session named. */
   readonly resolvedModel?: () => string | undefined;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
-  /** The last check of the agent's own calls before a stopped chat can resume. False if one possibly ran. */
+  /** The last check of the agent's own calls before a new chat goes on with this one. False if one possibly ran. */
   readonly checkOwnCalls?: () => boolean;
   readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
@@ -492,7 +492,7 @@ export const createAcpConversations = <E extends string, H = never>(
   const stopResumable = (slot: Slot, cause: Failure | undefined, cancel: boolean, until?: number): boolean => {
     const { state, turn } = slot;
     if (state.type !== "held" || turn === undefined) return false;
-    if (slot.session?.checkOwnCalls?.() === false) { violate(slot, "controls_check"); return true; }
+    if (stopOpenOwnCall(slot)) return true;
     const ids = [...turn.entries.keys()];
     const record = { key: state.key, count: ids.length, budget: budgetOf(turn), ...(until === undefined ? {} : { until }) };
     stop(slot, cause, cancel);
@@ -576,6 +576,12 @@ export const createAcpConversations = <E extends string, H = never>(
     slot.violation = { record };
     if (update !== undefined) record?.observe(update);
     stopAt(slot, source, "builtin_tool_blocked");
+  };
+  /** Call this only when nothing else can refuse the new chat. The check clears its reports, so a second one passes. */
+  const stopOpenOwnCall = (slot: Slot): boolean => {
+    if (slot.session?.checkOwnCalls?.() !== false) return false;
+    violate(slot, "controls_check");
+    return true;
   };
   const noteSkip = (slot: Slot, source: AcpSkipSource): void => {
     if (slot.state.type === "dead" || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
@@ -1242,6 +1248,7 @@ export const createAcpConversations = <E extends string, H = never>(
       const guide = policy.toolGuide("ssaaaaaaaaaaaaaaaa", names);
       if (Buffer.byteLength(guide) + 2 + Buffer.byteLength(text.value) > limits.maxPromptBytes) return err("prompt_too_large");
     }
+    if (replaced?.state.type === "held" && stopOpenOwnCall(replaced)) return err("builtin_tool_blocked");
     const previous = policy.restartKeepsLimits && replaced?.state.type === "held" ? replaced.turn : undefined;
     const budget = yielded === undefined ? previous && budgetOf(previous) : { ...yielded.budget };
     if (yielded !== undefined) for (const id of lostIds) recentIds.set(id, undefined);
