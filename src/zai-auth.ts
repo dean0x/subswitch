@@ -8,7 +8,7 @@ export const ZAI_KEY_SPEC = {
   label: ZAI_DISPLAY_NAME,
 } as const satisfies ApiKeySpec;
 
-export const ZAI_KEY_HINT = "Run subswitch login zai, then restart subswitch serve.";
+export const ZAI_KEY_HINT = "Run `subswitch login zai`, then `subswitch restart`. If you use `SUBSWITCH_ZAI_API_KEY`, stop the relay and start it from a shell that has the key.";
 
 export const createZaiAuth = (reader: ReturnType<typeof createApiKeyReader>) =>
   createApiKeyAuth("zai", ZAI_KEY_SPEC, reader, ZAI_KEY_HINT);

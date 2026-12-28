@@ -49,7 +49,7 @@ export async function restartRelay(d: RestartRelayDeps): Promise<ExitCode> {
   const check = await identify();
   if (check.kind !== "verified") return refuse(4, `cannot restart the relay on port ${port}: ${check.kind}`);
   const previous = check.record;
-  if (previous.managedBy === "launchd") return refuse(4, `launchd manages the relay on port ${port}; use the service restart command`);
+  if (previous.managedBy === "launchd") return refuse(4, `launchd manages the relay on port ${port}; run \`launchctl kickstart -k "gui/$(id -u)/com.subswitch.relay"\``);
   if (check.version !== previous.version) return refuse(4, `the relay version on port ${port} does not match its record`);
   if (!check.capabilities.handover) return refuse(3, `the relay on port ${port} does not support handover. Restart when no session is busy.`);
 

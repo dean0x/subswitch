@@ -155,7 +155,8 @@ Reload adds no fields to the health reply or to `doctor --json`.
 - For a relay that Devflow started, run `devflow proxy --disable`, then `devflow proxy --enable`.
 
 `subswitch restart` keeps the port and the environment of the old relay.
-To change the port or an environment variable, run `subswitch stop`, then `subswitch serve --detach` from a shell that has the new value.
+To change an environment variable, run `subswitch stop`, then `subswitch serve --detach` from a shell that has the new value.
+To change the port, run `subswitch stop --port <old port>`, then `subswitch serve --detach`.
 Do this when no session is busy, because a stop ends open replies.
 
 ### Config reference

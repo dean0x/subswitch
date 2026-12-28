@@ -41,7 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `subswitch restart` always starts a new relay, also when the old relay runs the same version. So a new key in Keychain or a changed setting takes effect. Open requests finish first, for up to 900 seconds. The new relay keeps the port and the environment of the old one.
-- The Antigravity and Devin errors for a missing program now name the restart command. After `subswitch login zai` with an environment key, the text now tells you to stop the relay and start it from a shell that has the key.
+- The Antigravity and Devin errors for a missing program now name the restart command. After `subswitch login zai` with an environment key, the text now tells you to stop the relay and start it from a shell that has the key. The Z.ai key errors tell the two cases apart.
 
 ## [0.18.0] - 2026-12-26
 

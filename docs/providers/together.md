@@ -90,8 +90,8 @@ security add-generic-password -s "Subswitch Together API key" -a subswitch -w
 - For other relays, a set `TOGETHER_API_KEY` takes precedence, even if its value is malformed.
 - Each Together handler reads the key on its first request and keeps it in memory.
   If a reload changes the Together settings, the new handler reads the key on its first request.
-  To use a new key without a config change, [stop the relay](../cli.md#stop-a-relay) and start it again.
-  A handover keeps the old relay's environment.
+  To use a new Keychain key without a config change, run `subswitch restart`.
+  A restart keeps the old relay's environment. For a new `TOGETHER_API_KEY`, [stop the relay](../cli.md#stop-a-relay) and start it again.
   For the login service, use the [service restart command](../cli.md#macos-login-service).
   The Keychain read has a 10 s limit. A failed read is not kept: the next Together
   request tries again, so macOS can ask again.

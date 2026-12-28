@@ -1692,7 +1692,7 @@ describe("doctor Z.ai plan", () => {
         off: "not turned on (run `subswitch login zai`)",
         env: "OK (env)",
         keychain: "OK (keychain)",
-        missing: "UNAVAILABLE (Run subswitch login zai, then restart subswitch serve.)",
+        missing: "UNAVAILABLE (Run `subswitch login zai`, then `subswitch restart`. If you use `SUBSWITCH_ZAI_API_KEY`, stop the relay and start it from a shell that has the key.)",
       };
       assert.equal(authText("zai"), expectedAuth[source]);
       assert.equal(authText("together"), 'unconfigured (Set TOGETHER_API_KEY or add the macOS Keychain item "Subswitch Together API key".)');
