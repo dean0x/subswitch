@@ -182,6 +182,18 @@ for (const end of ["completed", "unfinished"] as const) {
   });
 }
 
+it("starts no new chat after a tool search if a tool of the program has no end report", async t => {
+  const own = { do: "own", name: "run_terminal_command", input: { command: "true" }, end: "unfinished" } as const;
+  const f = await relay(t, [[own, { do: "call", tool: "ToolSearch", input: { query: "select:Grep" } }]]);
+  const input_schema = { type: "object" };
+  const request = { tools: [{ name: "Read", input_schema }, { name: "ToolSearch", input_schema }, { name: "Grep", input_schema, defer_loading: true }] };
+  const first = await f.post(request);
+  assert.deepEqual([first.status, callsOf(first).map(({ name }) => name)], [200, ["ToolSearch"]]);
+  const found = toolResult(idOf(first), [{ type: "tool_reference", tool_name: "Grep" }]);
+  failedWith(await f.post({ ...request, messages: next([user("hello")], first, [found]) }), "builtin_tool_blocked");
+  assert.equal(startsOf(await f.records()).length, 1);
+});
+
 it("ends the stream with an error if the last report names an own tool instead of a lookup", async t => {
   const f = await relay(t, [[{ do: "say", text: "first" }, { do: "lookup", endTitle: "read_file" }, { do: "say", text: "last" }]]);
   const response = await f.fetch("/v1/messages", { method: "POST",

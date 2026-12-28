@@ -1218,6 +1218,15 @@ it("keeps earlier output out of the replacement prompt outcome and usage estimat
   assert.deepEqual(next.errors, [["sample_error", undefined]]);
 });
 
+it("starts no replacement after a tool search if a tool of the agent possibly ran", async () => {
+  const h = rig({}, {}, {}, { checkOwnCalls: () => false });
+  const { replace } = await search(h);
+  assert.deepEqual(replace().submitted, err("builtin_tool_blocked"));
+  await tick();
+  assert.deepEqual([h.reports, h.sources, h.peers.length], [["builtin_tool_blocked"], ["controls_check"], 1]);
+  assert.deepEqual(replace().submitted, err("result_not_used"));
+});
+
 it("starts a new text allowance after a replacement", async () => {
   const h = rig({ maxTurnCalls: 1 }, { maxRunOutputTokens: 3 });
   const { replace } = await search(h, (p) => {
