@@ -37,12 +37,14 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
   };
   const run = async (name: unknown, input: ReturnType<typeof object>): Promise<Answer> => {
     if (!used) { used = true; await options.onFirstTool?.(signal); }
-    const path = String(input?.file_path);
-    if (name === "Read") {
+    // Only the files of the project, whatever the program asks for.
+    const path = [project.path.data, project.path.notes, project.path.target].find(known => known === input?.file_path);
+    if (path === undefined && (name === "Read" || name === "Edit")) return { text: "Permission denied", refused: true };
+    if (name === "Read" && path !== undefined) {
       const from = typeof input?.offset === "number" ? input.offset - 1 : 0, lines = (await readFile(path, "utf8")).split("\n");
       return { text: lines.slice(from, typeof input?.limit === "number" ? from + input.limit : undefined).join("\n") };
     }
-    if (name === "Edit") {
+    if (name === "Edit" && path !== undefined) {
       await writeFile(path, (await readFile(path, "utf8")).replace(String(input?.old_string), () => String(input?.new_string)));
       return { text: "edited" };
     }
