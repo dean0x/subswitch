@@ -45,9 +45,10 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual(causes, PASS);
     assert.deepEqual([report.success, report.blockers, report.waitForm], [true, [], "parent"]);
     assert.deepEqual(report.counts, { starts: 1, prompts: 4, modelCalls: 15, versions: 1, selfTests: 6 });
-    const turns = report.reports as { prompt: string; chat: number; startsWithSlash: boolean; refused: number; failedWithText: object;
+    const turns = report.reports as { prompt: string; chat: number; startsWithSlash: boolean; commandLines: string[]; refused: number; failedWithText: object;
       tools: { tool: string; probe: string | null; bytes: number | null; answer: string | null }[] }[];
-    assert.deepEqual(turns.map(turn => [turn.prompt, turn.chat, turn.startsWithSlash]), [["work", 1, false], ["slash", 1, true], ["own", 1, false], ["wait", 1, false]]);
+    assert.deepEqual(turns.map(turn => [turn.prompt, turn.chat, turn.startsWithSlash, turn.commandLines]),
+      [["work", 1, false, []], ["slash", 1, false, ["context"]], ["own", 1, false, []], ["wait", 1, false, []]]);
     assert.equal(turns[2]?.refused, 4);
     assert.deepEqual(turns.map(turn => turn.failedWithText),
       [{ count: 0, names: [] }, { count: 0, names: [] }, { count: 1, names: ["search_replace"] }, { count: 0, names: [] }]);
@@ -147,7 +148,7 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual(causes, { ...PASS, own_tools: "fail:file_changed", wait: "not_run:file_changed" });
   });
 
-  for (const { name, work, rehearsal = {}, change } of [
+  for (const { name, work, rehearsal = {}, change, more = [] } of [
     { name: "a wrong edit", change: { edit: "fail:wrong_edit" },
       work: ({ path, largeCommand }) => [replace(path.notes, "EMPTY", "wrong"), bash(largeCommand), done] },
     { name: "a second changed file", change: { edit: "fail:other_file" },
@@ -159,15 +160,16 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     { name: "another command for the large result", change: { large_result: "not_seen:no_large_call" },
       work: ({ path, code, largeCommand }) => [replace(path.notes, "EMPTY", code), bash(`${largeCommand} | head`), done] },
     { name: "no wait call", change: { wait: "not_seen:no_wait_call" }, rehearsal: { wait: () => [done] } },
-    { name: "a text with a slash that the program runs", rehearsal: { fakeCommand: "runs" }, change: { slash_text: "fail:own_command" } },
+    { name: "a text with a slash that the program runs", rehearsal: { fakeCommand: "runs" }, change: { slash_text: "fail:own_command" },
+      more: ["turn_usage"] },
     { name: "no listed command", rehearsal: { fakeCommand: "none" }, change: { slash_text: "not_proven:no_listed_command" } },
-  ] as readonly { name: string; work?: Work; rehearsal?: Rehearsal; change: object }[]) {
+  ] as readonly { name: string; work?: Work; rehearsal?: Rehearsal; change: object; more?: string[] }[]) {
     it(`keeps each other row after ${name}`, async t => {
       const { status, text, report, causes } = await rehearse(t, { ...rehearsal, ...(work === undefined ? {} : { work }) });
       assert.equal(status, 1, text);
       assert.deepEqual(causes, { ...PASS, ...change });
       assert.equal(report.fault, null);
-      assert.deepEqual(report.blockers, Object.keys(change));
+      assert.deepEqual(report.blockers, [...Object.keys(change), ...more]);
     });
   }
 
@@ -179,6 +181,15 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual(causes, PASS);
     assert.equal(report.reports[0].completedBridgeCalls, 4);
     assert.deepEqual([report.modelChecks[0].verdict, report.modelChecks[0].answer.replyMeta], ["confirmed", "ok_same"]);
+  });
+
+  it("reads a held answer of the bridge that is an event stream", async t => {
+    const { status, text, report, causes } = await rehearse(t, { keepAliveMs: 20 });
+    assert.equal(status, 0, text);
+    assert.deepEqual(causes, PASS);
+    const held = report.reports[3].tools[0];
+    assert.equal(held.answer, "whole", text);
+    assert.ok(held.signs.comment >= 1, text);
   });
 
   it("sends the text with a slash after the work if the program lists only a command that changes the chat", async t => {

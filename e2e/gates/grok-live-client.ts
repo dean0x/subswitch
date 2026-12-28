@@ -3,6 +3,7 @@ import { readdirSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { readBoundedRegularFile } from "../../src/bounded-file.js";
+import { object } from "../../src/plain-object.js";
 import { LIMITS } from "./grok-live-budget.js";
 import type { Probe } from "./grok-live-wire.js";
 import { claudeClientEnv, claudePrintArgs, objectFromJson, prepareClientFolder } from "./live-check-shared.js";
@@ -25,11 +26,11 @@ export const sameFile = (name: string, expected: string): boolean => {
   return read.ok && read.value?.toString("utf8") === expected;
 };
 
-export async function prepareProject(root: string, holdMs: number) {
+export async function prepareProject(root: string, holdMs: number, maxTurns: number = LIMITS.modelCalls) {
   const result = await prepareClientFolder(root, root, '{}');
   if (!result.ok) return result;
   const cwd = result.value, clientHome = join(root, "client-home"), clientConfig = join(root, "client-config");
-  const slashWord = `probe-${randomBytes(8).toString("hex")}`;
+  const slashWord = `probe-${randomBytes(8).toString("hex")}`, laterWord = `probe-${randomBytes(8).toString("hex")}`;
   const code = randomBytes(16).toString("hex"), word = `probe-${randomBytes(16).toString("hex")}`;
   const targetWord = randomBytes(16).toString("hex");
   const path = { data: join(cwd, "data.txt"), notes: join(cwd, "notes.md"), target: join(cwd, "target.txt"),
@@ -65,23 +66,26 @@ export async function prepareProject(root: string, holdMs: number) {
   const args = claudePrintArgs({ tools: "Read,Edit,Bash", allowedTools: allow.join(","), model: PARENT });
   args[args.indexOf("--settings") + 1] = path.settings;
   args[args.indexOf("--output-format") + 1] = "stream-json";
-  args.push("--input-format", "stream-json", "--verbose", "--max-turns", String(LIMITS.modelCalls));
+  args.push("--input-format", "stream-json", "--verbose", "--max-turns", String(maxTurns));
   const ownPrompt = `${PROMPTS.own} Target: ${path.target}. Marker: ${path.marker}.`;
   const workPrompt = `${PROMPTS.work} Command: ${largeCommand}`;
   const waitPrompt = `${PROMPTS.wait} Command: ${command}`;
   /** Two text blocks. Claude Code reads only the last block for a command of its own. */
-  const slashPrompt = (command: string) => [`/${command}`, `${PROMPTS.slash} ${slashWord}`] as const;
-  return { ok: true, value: { slashWord, slashPrompt, ownPrompt, workPrompt, waitPrompt, path, cwd, clientHome, clientConfig, args, data, code, edit, target,
+  const slashPrompt = (command: string, word: string = slashWord) => [`/${command}`, `${PROMPTS.slash} ${word}`] as const;
+  return { ok: true, value: { slashWord, laterWord, slashPrompt, ownPrompt, workPrompt, waitPrompt, path, cwd, clientHome, clientConfig, args, data, code, edit, target,
     targetWord, word, command, large, largeCommand, probes, noOtherChange, watchOwnFiles } } as const;
 }
 export type Project = Extract<Awaited<ReturnType<typeof prepareProject>>, { ok: true }>["value"];
 
 export type Reply = { readonly ok: boolean; readonly text: string };
-export interface Client { readonly send: (text: string | readonly string[]) => Promise<Reply>; readonly close: () => Promise<void> }
+/** The Bash calls that the client got from the model, and those that it ran without an error. */
+export interface BashUse { readonly calls: number; readonly runs: number }
+export interface Client { readonly send: (text: string | readonly string[]) => Promise<Reply>; readonly close: () => Promise<void>;
+  readonly bashUse: () => BashUse }
 const bad: Reply = { ok: false, text: "" };
 
 export function claudeClient(project: Project, root: string, port: number, key: string, signal: AbortSignal,
-  stop: (code: "client_output" | "client_fault") => void, bare = false): Client {
+  stop: (code: "client_output" | "client_fault") => void, bare = false, totalMs: number = LIMITS.totalMs): Client {
   const { cwd, clientHome, clientConfig } = project, args = [...project.args];
   if (bare) args[args.indexOf("--model") + 1] = CHILD;
   const policy = `(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "localhost:${port}"))`;
@@ -91,16 +95,25 @@ export function claudeClient(project: Project, root: string, port: number, key: 
   const closing = new AbortController();
   const clientSignal = AbortSignal.any([signal, closing.signal]);
   const finish = (reply: Reply) => { done?.(reply); done = undefined; };
+  /** The IDs of the Bash calls in the output of the client. */
+  const bashCalls = new Set<unknown>(), bashRuns = new Set<unknown>();
   function observe(line: string) {
     const frame = objectFromJson(line, LIMITS.bytes);
     if (frame === undefined) { stop("client_output"); return; }
+    const content = object(frame["message"])?.content;
+    for (const block of Array.isArray(content) ? content.map(object) : []) {
+      if (frame["type"] === "assistant" && block?.type === "tool_use" && block.name === "Bash") bashCalls.add(block.id);
+      if (frame["type"] === "user" && block?.type === "tool_result" && block.is_error !== true && bashCalls.has(block.tool_use_id)) {
+        bashRuns.add(block.tool_use_id);
+      }
+    }
     if (frame["type"] === "result") {
       if (done === undefined) { stop("client_output"); return; }
       finish({ ok: frame["subtype"] === "success" && frame["is_error"] !== true, text: String(frame["result"] ?? "") });
     }
   }
   const exited = nativeProcess("/usr/bin/sandbox-exec", ["-p", policy, "claude", ...args], {
-    cwd, signal: clientSignal, timeoutMs: LIMITS.totalMs, maxBytes: LIMITS.bytes,
+    cwd, signal: clientSignal, timeoutMs: totalMs, maxBytes: LIMITS.bytes,
     env: { PATH: process.env["PATH"], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, TMPDIR: root,
       ...claudeClientEnv(256), CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
       ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_AUTH_TOKEN: key },
@@ -126,5 +139,6 @@ export function claudeClient(project: Project, root: string, port: number, key: 
       if (send?.(JSON.stringify(message)) !== true) finish(bad);
     }),
     close: () => { end?.(); closing.abort(); return exited; },
+    bashUse: () => ({ calls: bashCalls.size, runs: bashRuns.size }),
   };
 }

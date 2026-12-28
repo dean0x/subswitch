@@ -2,10 +2,16 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { err, ok, type Result } from "../../src/result.js";
-import { LIMITS } from "./grok-live-budget.js";
+import { LIMITS, SMALL_LIMITS } from "./grok-live-budget.js";
 
-export const GO_FILE = "grok-live-2.go";
-export const PHRASE = `start Grok live check part 2: ${LIMITS.starts} starts, ${LIMITS.prompts} prompts, ${LIMITS.modelCalls} model calls, ${LIMITS.totalMs / 1000} seconds`;
+const phrase = (name: string, caps: Readonly<Record<"starts" | "prompts" | "modelCalls" | "totalMs", number>>) =>
+  `start Grok live check ${name}: ${caps.starts} starts, ${caps.prompts} prompts, ${caps.modelCalls} model calls, ${caps.totalMs / 1000} seconds`;
+/** The go file of each mode. A go file of one mode can not start the other mode. */
+export const GO = {
+  full: { file: "grok-live-2.go", phrase: phrase("part 2", LIMITS) },
+  small: { file: "grok-live-small.go", phrase: phrase("small", SMALL_LIMITS) },
+} as const;
+export type Mode = keyof typeof GO;
 const GO_AGE_MS = 24 * 60 * 60 * 1000;
 
 export type GoError = "go_missing" | "go_invalid" | "go_age" | "phrase_mismatch";
@@ -30,12 +36,13 @@ const readGo = (path: string, phrase: string, now: number): Result<GoStat, GoErr
 };
 
 /** Use up the exact file that passed the check. One go is one run. */
-export const consumeGo = (scratch: string): Result<void, GoError> => {
-  const path = join(scratch, GO_FILE), used = `${path}.used-${randomUUID()}`;
-  const checked = readGo(path, PHRASE, Date.now());
+export const consumeGo = (scratch: string, mode: Mode = "full"): Result<void, GoError> => {
+  const { file, phrase } = GO[mode];
+  const path = join(scratch, file), used = `${path}.used-${randomUUID()}`;
+  const checked = readGo(path, phrase, Date.now());
   if (!checked.ok) return checked;
   try { renameSync(path, used); } catch { return err("go_invalid"); }
-  const taken = readGo(used, PHRASE, Date.now());
+  const taken = readGo(used, phrase, Date.now());
   const expected = checked.value;
   return taken.ok && taken.value.dev === expected.dev && taken.value.ino === expected.ino
     && taken.value.mtimeNs === expected.mtimeNs ? ok(undefined) : err("go_invalid");

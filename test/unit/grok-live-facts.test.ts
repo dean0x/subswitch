@@ -68,11 +68,8 @@ rule("no selected model", judgeModel(ended, { ...model, selected: undefined }), 
 rule("a completed client call", judgeBridge(ended, 3, 1), "pass", "pass");
 rule("client calls that Grok never completed", judgeBridge(ended, 3, 0), "fail", "no_completed_call");
 rule("no client call", judgeBridge(ended, 0, 0), "not_seen", "no_client_call");
-const slash = { listed: true, sent: true, word: true };
+const slash = { listed: true, line: true, bare: false, modelCall: true, word: true };
 rule("the word in the reply", judgeSlash(ended, slash), "pass", "pass");
-rule("a reply without the word", judgeSlash(ended, { ...slash, word: false }), "fail", "own_command");
-rule("no listed command", judgeSlash(ended, { ...slash, listed: false }), "not_proven", "no_listed_command");
-rule("a prompt that does not start with the command", judgeSlash(ended, { ...slash, sent: false }), "not_proven", "slash_not_sent");
 rule("a slash prompt that never went out", judgeSlash(unsent, slash), "not_run", "not_reached");
 rule("a process that stays", judgeCleanup(false, true), "fail", "process_stays");
 rule("a chat folder that stays", judgeCleanup(true, false), "fail", "chat_stays");

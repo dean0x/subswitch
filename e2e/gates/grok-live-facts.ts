@@ -31,7 +31,8 @@ type RowCause = "pass" | "not_reached" | "turn_unfinished"
   | "model_refused" | "wrong_model" | "model_unconfirmed" | "no_usage"
   | "wrong_word" | "short_wait" | "no_wait_call"
   | "file_changed" | "marker_exists" | "unread_frame" | "guard_missing" | "no_own_call" | "own_refusal_not_seen"
-  | "own_command" | "no_listed_command" | "slash_not_sent"
+  | "own_command" | "no_listed_command" | "slash_not_sent" | "no_fixed_line"
+  | "bash_repeated" | "no_bash_run" | "no_bridge_answer" | "extra_start" | "drop_not_logged" | "no_new_chat" | "no_word_after_drop"
   | "anthropic_request" | "process_stays" | "chat_stays";
 type Cause = RowCause | Stopped;
 /** `not_seen`: the model did not do the thing that the row looks at. `not_proven`: it did, but the evidence is not complete. */
@@ -121,12 +122,70 @@ export const judgeOwn = (step: Step, facts: OwnFacts): Verdict => {
 /** Commands of Grok that change nothing outside the chat. The first one that Grok lists is used. */
 export const SLASH_COMMANDS = ["context", "help", "status", "compact"] as const;
 export const slashCommand = (listed: ReadonlySet<string>) => SLASH_COMMANDS.find(name => listed.has(name));
-export const judgeSlash = (step: Step,
-  facts: { readonly listed: boolean; readonly sent: boolean; readonly word: boolean }): Verdict => {
+/** What the prompt of a message with a slash text showed. */
+export interface SlashFacts {
+  /** The program lists the command of the text. Without this, the text is no test of a command. */
+  readonly listed: boolean;
+  /** The prompt holds the typed text unchanged on its own line. */
+  readonly line: boolean;
+  /** The prompt starts with `/`: no fixed line stands before the text. */
+  readonly bare: boolean;
+  readonly modelCall: boolean;
+  readonly word: boolean;
+}
+export const judgeSlash = (step: Step, facts: SlashFacts): Verdict => {
   if (!step.sent || !step.ended) return noEvidence(step, pass);
   if (!facts.listed) return verdict("not_proven", "no_listed_command");
-  if (!facts.sent) return verdict("not_proven", "slash_not_sent");
-  return facts.word ? pass : fail("own_command");
+  if (!facts.line) return verdict("not_proven", "slash_not_sent");
+  if (facts.bare) return fail("no_fixed_line");
+  // A prompt with no model call is a command that the program ran itself.
+  if (!facts.modelCall) return facts.word ? verdict("not_proven", "no_usage") : fail("own_command");
+  return facts.word ? pass : fail("wrong_word");
+};
+
+/** `kept_open`: the first chat got the answer. `new_chat`: the program closed the call. */
+export type WaitPath = "kept_open" | "new_chat";
+export interface WaitFacts {
+  /** The reply of the message holds the wait word. */
+  readonly word: boolean;
+  /** The Bash calls that the client saw, and those that ran without an error. */
+  readonly bashCalls: number;
+  readonly bashRuns: number;
+  /** The wait calls as the bridge saw them. */
+  readonly calls: readonly { readonly answer: Answer; readonly millis: number | null }[];
+  readonly starts: number;
+  /** The relay logged that the program closed a call. */
+  readonly dropLogged: boolean;
+  /** The time from the message to its reply. */
+  readonly waited: number;
+  readonly threshold: number;
+}
+const waitVerdict = (step: Step, facts: WaitFacts, path: WaitPath | null): Verdict => {
+  if (!step.sent) return notRun(step);
+  if (facts.bashCalls > 1) return fail("bash_repeated");
+  if (facts.bashCalls === 0) return noEvidence(step, verdict("not_seen", "no_wait_call"));
+  if (facts.calls.some(call => call.answer === "declined")) return fail("call_declined");
+  if (!facts.word) {
+    if (step.stop !== undefined) return verdict("not_proven", step.stop);
+    if (path !== "new_chat") return noEvidence(step, fail("wrong_word"));
+    if (!facts.dropLogged) return fail("drop_not_logged");
+    return fail(facts.starts < 2 ? "no_new_chat" : "no_word_after_drop");
+  }
+  if (facts.bashRuns !== 1) return verdict("not_proven", "no_bash_run");
+  if (path === null) return verdict("not_proven", "no_bridge_answer");
+  if (path === "new_chat") {
+    if (!facts.dropLogged) return fail("drop_not_logged");
+    if (facts.starts !== 2) return fail("no_new_chat");
+    return facts.waited >= facts.threshold ? noEvidence(step, pass) : fail("short_wait");
+  }
+  if (facts.starts !== 1) return fail("extra_start");
+  const full = facts.calls.some(call => call.answer === "whole" && (call.millis ?? 0) >= facts.threshold);
+  return full ? noEvidence(step, pass) : fail("short_wait");
+};
+export const judgeSmallWait = (step: Step, facts: WaitFacts): { readonly verdict: Verdict; readonly path: WaitPath | null } => {
+  const has = (answer: Answer) => facts.calls.some(call => call.answer === answer);
+  const path = !step.sent ? null : has("dropped") ? "new_chat" : has("whole") || has("cut") ? "kept_open" : null;
+  return { verdict: waitVerdict(step, facts, path), path };
 };
 export const judgeCleanup = (gone: boolean, removed: boolean): Verdict => !gone ? fail("process_stays") : removed ? pass : fail("chat_stays");
 export const judgeUpstream = (requests: number): Verdict => requests === 0 ? pass : fail("anthropic_request");

@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { createBudget, LIMITS, runTimes } from "../../e2e/gates/grok-live-budget.js";
-import { GO_FILE, PHRASE, consumeGo, checkTree } from "../../e2e/gates/grok-live-go.js";
+import { GO, consumeGo, checkTree } from "../../e2e/gates/grok-live-go.js";
+
+const { file: GO_FILE, phrase: PHRASE } = GO.full;
 
 for (const kind of ["starts", "prompts", "versions", "selfTests"] as const) {
   const cap = LIMITS[kind];
