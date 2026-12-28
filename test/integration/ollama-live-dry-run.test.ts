@@ -12,11 +12,11 @@ import { describe, it } from "node:test";
 import type { TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { freePorts } from "../../e2e/gates/live-check-shared.js";
 import { ok } from "../../src/result.js";
 import { liveOllamaDeps } from "../../src/server.js";
 import { startFakeUpstream } from "./fake-upstreams.js";
 import { doctorTag, doctorOwner } from "../helpers/ollama-doctor.js";
+import { reserveTestPort } from "../helpers/test-port.js";
 import { ollamaShowReply } from "../fixtures/ollama-replies.js";
 
 const mainPath = "../../e2e/gates/ollama-live-check.js";
@@ -28,6 +28,18 @@ const evidenceRoot = async (t: TestContext) => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "ollama-gate-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
+};
+const reservedPort = async (t: TestContext) => {
+  const { port, release } = await reserveTestPort();
+  t.after(release);
+  return port;
+};
+/** The check releases its ports before it listens on them. No other test process gets these two ports in between. */
+const reservedPorts = async (t: TestContext) => ({ port: await reservedPort(t), relayPort: await reservedPort(t) });
+const dryRun = async (t: TestContext, fakes: object = {}) => {
+  const { runCheck } = await import(mainPath);
+  const ports = await reservedPorts(t);
+  return runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { ...fakes, ports });
 };
 
 it("publishes the dry run as a package command", async () => {
@@ -247,7 +259,7 @@ it("refuses a busy scratch port", async (t) => {
 for (const busy of ["port", "relayPort"] as const) it(`stops the live check before setup with a busy ${busy}`, async (t) => {
   const { runCheck } = await import(mainPath);
   const { SCRATCH_PORT } = await import(safetyPath);
-  const { relayPort } = await freePorts("relayPort");
+  const relayPort = await reservedPort(t);
   let connections = 0;
   const holder = createServer(socket => { connections++; socket.destroy(); });
   holder.listen(busy === "port" ? SCRATCH_PORT : relayPort, "127.0.0.1");
@@ -318,10 +330,9 @@ describe("overflow with a simulated client", () => {
   const SHORT = { messages: [{ role: "user", content: "short" }] };
   /** The first start sends one request. The second start sends `sends` requests, and then gives `events`. */
   const check = async (t: TestContext, events: readonly unknown[], sends = 0) => {
-    const { runCheck } = await import(mainPath);
     const starts: Start[] = [];
     const replies: number[] = [];
-    const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeClient: async (start: Start) => {
+    const report = await dryRun(t, { fakeClient: async (start: Start) => {
       starts.push(start);
       const resumed = start.argv.includes("--resume");
       for (let sent = 0; sent < (resumed ? sends : 1); sent++) {
@@ -368,8 +379,7 @@ for (const [name, fault, direct, failure] of [
   ["passes the overflow cases when the server refuses a long history", undefined, "passed", undefined],
   ["fails the overflow cases when the server cuts a long history and replies with status 200", "cut_prompt", "failed", "case_failed"],
 ] as const) it(name, async (t) => {
-  const { runCheck } = await import(mainPath);
-  const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeFault: fault });
+  const report = await dryRun(t, { fakeFault: fault });
   for (const id of ["overflow", "second_model"]) {
     const row = report?.cases.find((item: { name: string }) => item.name === id);
     assert.deepEqual({ result: row?.result, direct: row?.direct, relayOverflow: row?.relayOverflow, chats: row?.chats },
@@ -397,24 +407,21 @@ it("refuses an extra native path before it reaches the fake server", async (t) =
 });
 
 it("fails the dry gate at the first Anthropic attempt", async (t) => {
-  const { runCheck } = await import(mainPath);
-  const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeFault: "anthropic" });
+  const report = await dryRun(t, { fakeFault: "anthropic" });
   assert.equal(report?.failure, "anthropic_send");
   assert.equal(report?.anthropic, 1);
   assert.equal(report?.success, false);
 });
 
 it("refuses a seventh tool call before the client can act on it", async (t) => {
-  const { runCheck } = await import(mainPath);
-  const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeFault: "tool_cap" });
+  const report = await dryRun(t, { fakeFault: "tool_cap" });
   assert.equal(report?.failure, "case_cap");
   assert.deepEqual(report?.cases.find((row: { name: string }) => row.name === "client")?.tools, 6);
   assert.equal(report?.cases.find((row: { name: string }) => row.name === "client")?.relay, 1);
 });
 
 it("fails on a new top-level client key", async (t) => {
-  const { runCheck } = await import(mainPath);
-  const report = await runCheck({ mode: "dry-run", evidenceRoot: await evidenceRoot(t) }, { fakeFault: "unknown_key" });
+  const report = await dryRun(t, { fakeFault: "unknown_key" });
   assert.equal(report?.failure, "body_keys");
   assert.equal(report?.success, false);
   assert.ok(report?.bodies.some((body: { top: string[] }) => body.top.includes("new_field")));
@@ -469,10 +476,11 @@ describe("fresh native proof", () => {
 
 it("records simulated reload, reuse, body keys, second model and fixed load without text", async (t) => {
   const { main, runCheck, Evidence } = await import(mainPath);
+  const ports = await reservedPorts(t);
   const root = await evidenceRoot(t);
   const code = await main(["--evidence-root", root], {
     env: { CI: "true" }, stdinIsTTY: false, stdoutIsTTY: false, ask: async () => assert.fail("The dry run must not prompt"),
-    out: () => {}, run: async (args: Parameters<typeof runCheck>[0]) => (await runCheck(args))?.success === true,
+    out: () => {}, run: async (args: Parameters<typeof runCheck>[0]) => (await runCheck(args, { ports }))?.success === true,
   });
   assert.equal(code, 0);
   const [folder] = await readdir(root);
