@@ -93,6 +93,7 @@ const DESCENDANT = "fake-descendant";
 
 export interface FakeGrok {
   readonly path: string;
+  readonly networkRefusals: string;
   /** Each record of each run of this program, in order. */
   readonly records: () => Promise<readonly GrokFakeRecord[]>;
 }
@@ -103,14 +104,16 @@ let strippedModule: Promise<string> | undefined;
 export const writeFakeGrok = async (folder: string, options: GrokFakeOptions = {}): Promise<FakeGrok> => {
   strippedModule ??= readFile(new URL("./grok-fake-acp.ts", import.meta.url), "utf8").then(code => stripTypeScriptTypes(code));
   const module = join(folder, "grok-fake-acp.mjs"), log = join(folder, "grok-fake.log"), path = join(folder, "grok");
+  const networkRefusals = join(folder, "grok-network-refusals.log");
   const guard = new URL("./network-guard.mjs", import.meta.url).href;
   await writeFile(module, await strippedModule, { mode: 0o600 });
   await writeFile(path, [`#!${process.execPath}`,
+    `globalThis[Symbol.for("subswitch.test.networkRecord")] = ${JSON.stringify(networkRefusals)};`,
     `import(${JSON.stringify(guard)}).then(() => import(${JSON.stringify(module)}))`,
     `  .then(fake => fake.runFakeGrok(${JSON.stringify(options)}, ${JSON.stringify(log)}, process.argv.slice(2)));`, ""].join("\n"),
   { mode: 0o700 });
   return {
-    path,
+    path, networkRefusals,
     records: async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean)
       .map(line => JSON.parse(line) as GrokFakeRecord),
   };

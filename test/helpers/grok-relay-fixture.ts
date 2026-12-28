@@ -1,7 +1,7 @@
 /** A relay on this machine with the fake `grok` program. It can start no other program than the fake and `/bin/sh`. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
@@ -77,6 +77,8 @@ export async function grokRelay(t: TestContext, options: RelayOptions = {}) {
   await mkdir(bin, { mode: 0o700 });
   cleanUp(t, async () => { await unlock(dir, 0); await rm(dir, { recursive: true, force: true }); });
   const program = await writeFakeGrok(bin, options.fake);
+  cleanUp(t, () => assert.rejects(access(program.networkRefusals), { code: "ENOENT" },
+    "The fake Grok program attempted a connection outside this machine"));
   t.after(hideHostPrograms());
   const children: ChildProcess[] = [];
   const programs: ChildProcess[] = [];
