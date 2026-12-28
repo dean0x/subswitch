@@ -25,7 +25,8 @@ Each error says what to do. Some start errors require a 30 s wait before you ret
 With no `providers.grok.binaryPath`, Subswitch looks for `grok` on the `PATH` of the relay.
 Then it looks in `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 The login service does not use the `PATH` of your shell.
-If Subswitch cannot find Grok, set `providers.grok.binaryPath` to its absolute path and restart the relay.
+If Subswitch cannot find Grok, set `providers.grok.binaryPath` to its absolute path.
+Then [stop the relay and start it again](../configuration.md#apply-a-setting-that-needs-a-restart).
 You or root must own the program and each folder above it. Other users must not have write access.
 On Linux, your private group can have write access.
 See [Program write access](../../SECURITY.md#program-write-access).
@@ -49,7 +50,7 @@ A request for a `grok:` name then gets HTTP 400, and Subswitch starts nothing.
 At a reload, this setting stops the Grok processes at once.
 If you only remove the `providers.grok` block, the route stays on.
 The relay applies a change of `enabled` at the next [config check](../configuration.md#reload-the-config).
-After Grok first starts, a change of another `providers.grok` setting needs a relay restart.
+After Grok first starts, a change of another `providers.grok` setting needs a [stop and a start of the relay](../configuration.md#apply-a-setting-that-needs-a-restart).
 
 After an update, stop the old relay and start it again before you use Grok.
 An old relay can refuse the new config or send a `grok:` request to Anthropic.
@@ -124,7 +125,8 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 
 At a limit, a new chat can take the place of the chat with the longest wait for a tool result (2 minutes minimum).
 That chat starts again with its full history when its tool results arrive, which costs tokens.
-If no place is free then, the relay returns the busy reply.
+If no place is free, the relay returns the busy reply: HTTP 503 with a wait time of 15 s.
+Nothing ran for that request, so Claude Code can send it again by itself. Claude Code sets the number of tries.
 
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |

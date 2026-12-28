@@ -79,7 +79,7 @@ The relay checks reports independently. It checks for own calls even when Grok r
 - The old `providers.cursor` block parses but does nothing. Doctor says: “An old `providers.cursor` block does nothing. You can delete it.” It does not supply settings to Grok. Saved sign-in fallback rows for the removed qualifier or Grok are not used.
 - Auto doctor checks the install layout and guard programs without a process start. Configured text doctor can run the version command in a private folder. Neither checks sign-in. The first direct message starts the chat; `enabled: false` gives a local reply without a start.
 - The version check admits 2.x from `GROK_MIN_VERSION`. A later major has no test and is refused. A new own name in the tool list also prevents prompt admission. Before adding one, prove it in the new version with the route's flags and environment. Show that its hook refuses the call and the report ends as `failed`. A list entry gives no permission to run it.
-- The route does not support images, documents, stop sequences or forced tool choice. `GROK_ERRORS` gives fixed replies and no automatic retry. It does not copy arbitrary peer text into the response.
+- The route does not support images, documents, stop sequences or forced tool choice. `GROK_ERRORS` gives fixed replies. Only `busy` and `process_cap` permit an automatic retry (503 with `retry-after`), because the relay gives them before a start or a prompt. It does not copy arbitrary peer text into the response.
 
 ### Observed with Grok 2.0.25
 

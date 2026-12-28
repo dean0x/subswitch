@@ -35,11 +35,11 @@ const unlock = async (path: string, depth: number): Promise<void> => {
 
 export interface Block { readonly type: string; readonly text?: string; readonly id?: string; readonly name?: string; readonly input?: unknown }
 export interface Reply { readonly status: number; readonly content: readonly Block[]; readonly error: string | undefined; readonly stop: unknown;
-  readonly retry: string | null }
+  readonly retry: string | null; readonly wait: string | null }
 const readReply = async (response: Response): Promise<Reply> => {
   const body = object(await response.json()), message = object(body?.error)?.message;
   return { status: response.status, content: (body?.content ?? []) as readonly Block[], stop: body?.stop_reason,
-    retry: response.headers.get("x-should-retry"), error: typeof message === "string" ? message : undefined };
+    retry: response.headers.get("x-should-retry"), wait: response.headers.get("retry-after"), error: typeof message === "string" ? message : undefined };
 };
 export const textOf = (reply: Reply): string => reply.content.flatMap(block => block.type === "text" ? [block.text] : []).join("");
 export const callsOf = (reply: Reply): readonly Block[] => reply.content.filter(block => block.type === "tool_use");
@@ -159,7 +159,9 @@ export const next = (history: readonly object[], reply: Reply, content: string |
   [...history, { role: "assistant", content: reply.content }, user(content)];
 export const idOf = (reply: Reply): string => callsOf(reply)[0]?.id ?? "";
 export const failedWith = (reply: Reply, code: keyof typeof GROK_ERRORS): void => {
-  assert.deepEqual([reply.status, reply.error, reply.retry], [GROK_ERRORS[code].status, GROK_ERRORS[code].text, "false"]);
+  const { status, text, headers }: { status: number; text: string; headers: Readonly<Record<string, string>> } = GROK_ERRORS[code];
+  assert.deepEqual([reply.status, reply.error, reply.retry, reply.wait],
+    [status, text, headers["x-should-retry"] ?? null, headers["retry-after"] ?? null]);
 };
 export const results = (records: readonly GrokFakeRecord[]) => records.filter(record => record.kind === "result");
 export const hooks = (records: readonly GrokFakeRecord[]) =>

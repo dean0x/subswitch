@@ -4,8 +4,8 @@ import { it } from "node:test";
 import { GROK_ERRORS } from "../../src/grok-errors.js";
 import { err } from "../../src/result.js";
 import { withChangedInput } from "../fixtures/changed-input.js";
-import { callsOf, failedWith, hooks, idOf, next, read, relay, requestsOf, results, run, startsOf, textOf, toolRequest,
-  toolResult, user, type Reply } from "../helpers/grok-relay-fixture.js";
+import { callsOf, failedWith, grokRelay, hooks, idOf, next, read, relay, requestsOf, results, run, startsOf, textOf, toolRequest,
+  toolResult, user, type GrokRelay, type Reply } from "../helpers/grok-relay-fixture.js";
 import { startFakeUpstream, startSubswitch } from "./fake-upstreams.js";
 
 it("PROVIDER-ISOLATION: a grok: turn goes only to the Grok route and reaches no other provider", async t => {
@@ -119,6 +119,43 @@ it("refuses the ninth chat and lets the eight others continue", async t => {
   }));
   assert.deepEqual(second.map(textOf), Array<string>(8).fill("answer done"));
   assert.equal(startsOf(await f.records()).length, 8);
+});
+
+const onePlace = { fake: { turns: [[read, { do: "say", text: " done" }]] }, settings: { maxActivePrompts: 1, maxLiveProcesses: 1 } } as const;
+const counts = async (f: GrokRelay) => {
+  const records = await f.records();
+  return [startsOf(records).length, requestsOf(records, "session/prompt").length, results(records).length];
+};
+
+it("starts nothing for a refused chat, and the same request works one time when a place is free", async t => {
+  const f = await grokRelay(t, onePlace);
+  const first = await f.post(toolRequest);
+  const second = { ...toolRequest, messages: [user("second chat")] };
+  for (let i = 0; i < 2; i++) failedWith(await f.post(second), "process_cap");
+  assert.deepEqual(await counts(f), [1, 1, 0]);
+  assert.equal(textOf(await f.post({ ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first))]) })), "answer done");
+  assert.deepEqual(await counts(f), [1, 1, 1]);
+  const retry = await f.post(second);
+  assert.deepEqual([retry.status, callsOf(retry).length], [200, 1]);
+  assert.deepEqual(await counts(f), [2, 2, 1]);
+});
+
+it("keeps the tool result of a refused return, and the same request uses it one time", async t => {
+  const f = await grokRelay(t, onePlace);
+  const first = await f.post(toolRequest);
+  f.advance(120_000);
+  const other = await f.post({ ...toolRequest, messages: [user("other chat")] });
+  const back = { ...toolRequest, messages: next([user("hello")], first, [toolResult(idOf(first))]) };
+  for (let i = 0; i < 2; i++) failedWith(await f.post(back), "process_cap");
+  assert.deepEqual(await counts(f), [2, 2, 0]);
+  await f.post({ ...toolRequest, messages: next([user("other chat")], other, [toolResult(idOf(other))]) });
+  assert.equal((await f.post(back)).status, 200);
+  assert.deepEqual(await counts(f), [3, 3, 1]);
+  const prompt = JSON.stringify(requestsOf(await f.records(), "session/prompt").at(-1));
+  assert.equal(prompt.split("tool_result").length - 1, 1);
+  // The result is used, so a copy of the request can not run it again.
+  assert.notEqual((await f.post(back)).status, 200);
+  assert.deepEqual(await counts(f), [3, 3, 1]);
 });
 
 const refusedResults: readonly (readonly [string, string | readonly object[], keyof typeof GROK_ERRORS])[] = [
