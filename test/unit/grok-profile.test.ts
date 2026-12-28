@@ -509,6 +509,12 @@ for (const [stopReason, error] of endings) {
   });
 }
 
+it("sets a two-minute wait limit and a fixed event for a yielded Grok chat", () => {
+  const { conversation, events } = grokProfile;
+  assert.equal(conversation.yieldHeldAfterMs, 120_000);
+  assert.equal(events.heldYield, "grok_held_yield");
+});
+
 it("keeps no start fault that only one request or one start would hit", () => {
   const { keepStartFault } = grokProfile.conversation;
   for (const error of ["program_changed", "model_unavailable", "prompt_too_large", "relay_shutting_down"] as const) {

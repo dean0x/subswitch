@@ -14,6 +14,7 @@ If the relay ignores or refuses a report from Devin or Grok and the chat continu
 Look for `devin_report_skipped` or `grok_report_skipped`. The relay writes at most 256 such events per process.
 Each `skipSource` value is a fixed word. If a Devin or Grok chat fails, `errorOutputBytes` can give the size of the CLI error output, but no text.
 
+`grok_held_yield` means a Grok chat that waits for a tool result gave its place to another chat. The event has no fields.
 For Grok, `grok_guard_allowed` and `grok_guard_refused` record tool decisions.
 `grok_model_confirmed` records the model that the chat confirms. `grok_model_differs` means the usage report lists a different model.
 

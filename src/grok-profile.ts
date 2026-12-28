@@ -22,6 +22,7 @@ const TOOL_META = "x.ai/tool";
 const FILE_KEYS = ["file", "tool_input_file"] as const;
 const MCP_PREFIX = "mcp__";
 const MAX_MESSAGE_CALLS = 256;
+const GROK_YIELD_HELD_AFTER_MS = 120_000;
 const MAX_TRACKED_CALLS = 4_096;
 const MAX_KEPT_TEXT = 256;
 // The relay keeps the parts of each call. This text replaces a long value. It is no valid name of a tool or a server.
@@ -274,6 +275,7 @@ const conversation = {
   reuseAfterCancel: false,
   repeat: "any",
   restartKeepsLimits: true,
+  yieldHeldAfterMs: GROK_YIELD_HELD_AFTER_MS,
   // An image or a document in a held chat keeps its own text.
   passRequestErrors: true,
   // These faults belong to one request or to one start. They do not stop the start of a different chat.

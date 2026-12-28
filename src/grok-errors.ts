@@ -7,8 +7,9 @@ import { GROK_EVENTS as event } from "./provider-events.js";
 
 const NO_RETRY = { "x-should-retry": "false" } as const;
 const WAIT_SECONDS = ACP_FIXED_LIMITS.startRetryDelayMs / 1_000;
-const TOO_MANY_CHATS = "Subswitch runs at most 8 Grok chats at the same time. Wait for one to end, or raise "
-  + "`providers.grok.maxActivePrompts` and `maxLiveProcesses`.";
+const TOO_MANY_CHATS = "Subswitch reached a limit for Grok chats. "
+  + "A chat that waits for a tool result can give its place after 2 minutes, so try again then. "
+  + "Or raise `providers.grok.maxActivePrompts` and `providers.grok.maxLiveProcesses` and run `subswitch restart`.";
 const NO_REPLY = "Grok did not return a reply. Check your Grok usage limit.";
 
 type GrokErrorEntry = AnthropicError & {
