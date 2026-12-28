@@ -93,6 +93,8 @@ Each chat has its own Grok process.
 Plan for one tool call at a time, so a task with many calls takes longer.
 The tool lookup and Grok's own instructions use input tokens.
 After Claude Code replaces the history with a summary, Subswitch starts a new Grok chat.
+If a new relay takes over during a Grok turn, tool calls can fail even if you get a reply.
+If this occurs, send the message again.
 
 The route refuses images, documents, stop sequences and forced tool choices with HTTP 400.
 A tool result must be smaller than 1 MiB.
@@ -146,8 +148,18 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 Subswitch no longer has a route through the Cursor CLI, and Composer goes away.
 If you have only the Cursor CLI, install Grok Build and sign in. See [Set up Grok Build](#set-up-grok-build).
 
-- A saved Grok name still works. It selects the Grok Build route. Examples are bare `grok`, `cursor:grok`,
-  `cursor:grok-4.7-high` and `cursor:cursor-grok-4.6-low-fast`. Its effort level and `-fast` have no effect.
+Run `subswitch doctor` from your project folder.
+It checks the `model:` line in agent files under `.claude/agents` and `~/.claude/agents`.
+If it finds a removed model name, it shows the file and model name and exits with code 1.
+
+Doctor does not check Claude Code settings.
+Look for `composer` and `cursor:` model names in `~/.claude/settings.json`, `.claude/settings.json` and `.claude/settings.local.json`.
+Replace removed names with a model name such as `grok:grok`.
+
+- A saved Grok name still works. Bare `grok` selects Grok Build unless you have an alias named `grok`.
+  After `cursor:`, use `grok` or a version such as `grok-4.7`. The old `cursor-` prefix is optional.
+  The name can have an optional effort suffix (`-low`, `-medium`, `-high` or `-xhigh`) and an optional final `-fast`.
+  Its effort level and `-fast` have no effect. Examples are `cursor:grok`, `cursor:grok-4.7-high` and `cursor:cursor-grok-4.6-low-fast`.
 - Composer and each other name of the removed route get HTTP 400. These are bare `composer` and the other `cursor:` names.
   Subswitch starts nothing and sends nothing to Anthropic. The message is:
   "This name belongs to a route that was removed. Subswitch has only Grok models here. Select `grok:grok`."
