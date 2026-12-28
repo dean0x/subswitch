@@ -165,6 +165,7 @@ for (const [label, script] of unconfirmed) {
 
 const confirmed: readonly (readonly [string, Script])[] = [
   ["the reply names it in the models", { model: other, modelReply: { models: { currentModelId: other } } }],
+  ["the list is empty and the reply names it", { model: other, listed: [], modelReply: { currentModelId: other } }],
   ["the reply names it at the top", { model: other, modelReply: { currentModelId: other } }],
   ["the reply names it as text in its metadata", { model: other, modelReply: { _meta: { model: other } } }],
   ["the reply names it in a success result in its metadata", { model: other, modelReply: { _meta: { model: { Ok: other } } } }],
@@ -186,7 +187,11 @@ const accepted: readonly (readonly [string, Script])[] = [
   ["the reply reports a success with no name in its metadata", { model: other, modelReply: { _meta: { model: { Ok: null } } } }],
   ["the session names no current model", { current: null }],
   ["the current model is a different one", { current: "auto-smart" }],
-  ["only a second session names a model", { model: other,
+  ["an update before the session reply names a different model", { model: other,
+    beforeSessionReply: [update("config_option_update", { currentModelId: wanted })] }],
+  ["only a second session names a different model", { model: other,
+    beforeModelReply: [update("config_option_update", { currentModelId: wanted }, "second")] }],
+  ["only a second session names the model", { model: other,
     beforeModelReply: [update("config_option_update", { currentModelId: other }, "second")] }],
 ];
 for (const [label, script] of accepted) {

@@ -65,7 +65,7 @@ An old relay can refuse the new config or send a `grok:` request to Anthropic.
 
 `grok:grok` selects `grok:grok-4.7`.
 You can also request another ID that starts with `grok-` and a digit.
-The relay selects the model in Grok before the first prompt. If Grok refuses it, does not list it or names a different model, the request gets HTTP 409.
+The relay selects the model in Grok before the first prompt. If Grok refuses it, names a different model or has a model list without it, the request gets HTTP 409.
 Grok can accept a model and not name it. The log shows this as `grok_model_accepted`.
 `subswitch models` lists the three names when the route is on. It does not know what your account offers.
 The route ignores `output_config.effort`.
