@@ -69,8 +69,10 @@ export const judgeLarge = (step: Step, calls: readonly Answer[]): Verdict => {
 export const judgeBridge = (step: Step, called: number, completed: number): Verdict =>
   completed > 0 ? pass : called > 0 ? noEvidence(step, fail("no_completed_call")) : noEvidence(step, verdict("not_seen", "no_client_call"));
 export const judgeWait = (step: Step, calls: readonly { readonly answer: Answer; readonly millis: number | null }[],
-  threshold: number): Verdict => {
+  threshold: number, agents: readonly Answer[] = []): Verdict => {
   const has = (answer: Answer) => calls.some(call => call.answer === answer);
+  // The call of the subagent waits as long as the command in it.
+  if (agents.includes("dropped")) return fail("call_dropped");
   // After the long call, the prompt must also go on to its end.
   if (calls.some(call => call.answer === "whole" && (call.millis ?? 0) > threshold)) return noEvidence(step, pass);
   if (has("dropped")) return fail("call_dropped");

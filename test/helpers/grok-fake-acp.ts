@@ -8,6 +8,7 @@
 import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { createConnection } from "node:net";
 import { stripTypeScriptTypes } from "node:module";
 import { join } from "node:path";
@@ -25,6 +26,8 @@ export interface GrokFakeCall {
   readonly hook?: false;
   /** Wait for a signal after the hook, but before the MCP call. */
   readonly waitToCall?: true;
+  /** Close the MCP call after this time, report it as failed and go on. */
+  readonly givesUpMs?: number;
 }
 
 export type GrokFakeGate = "start" | "call";
@@ -80,10 +83,14 @@ export interface GrokFakeOptions {
   readonly quietResults?: boolean;
   /** Confirm the selected model in the reply metadata. */
   readonly confirmModel?: boolean;
+  /** Answer the model request with an error of this code. */
+  readonly modelError?: number;
   /** The steps of each prompt. The last entry serves all later prompts. */
   readonly turns?: readonly (readonly GrokFakeStep[])[];
   /** Ignore the end of the input and SIGTERM. */
   readonly stays?: boolean;
+  /** The program ends itself after this time. */
+  readonly lifetimeMs?: number;
 }
 
 export interface GrokFakeRecord {
@@ -168,6 +175,20 @@ const runHook = (hook: Hook, event: object): Promise<{ code: number | null; out:
   child.on("close", code => done({ code, out }));
 });
 
+/** Send one POST. It needs no time limit, because a tool call can wait for many minutes. `fetch` ends such a request after five. */
+const post = (url: string, headers: Readonly<Record<string, string>>, body: string, limitMs?: number): Promise<{ session: string | undefined; text: string }> =>
+  new Promise((resolve, reject) => {
+    const sent = httpRequest(url, { method: "POST", headers, ...(limitMs === undefined ? {} : { signal: AbortSignal.timeout(limitMs) }) }, reply => {
+      let text = "";
+      reply.setEncoding("utf8").on("data", part => { text += String(part); }).on("error", reject).on("end", () => {
+        const session = reply.headers["mcp-session-id"];
+        resolve({ session: typeof session === "string" ? session : undefined, text });
+      });
+    });
+    sent.on("error", reject);
+    sent.end(body);
+  });
+
 /** It ends with its connection, or at the time limit. */
 const runDescendant = (port: number): void => {
   setTimeout(() => process.exit(0), LIFETIME_MS);
@@ -188,7 +209,7 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   if (args[0] === DESCENDANT) { runDescendant(Number(args[1])); return; }
   const record = (entry: GrokFakeRecord): void => { appendFileSync(log, `${JSON.stringify(entry)}\n`, { mode: 0o600 }); };
   record({ kind: "start", args, env: process.env, cwd: process.cwd(), pid: process.pid });
-  const lifetime = setTimeout(() => process.kill(process.pid, "SIGKILL"), LIFETIME_MS);
+  const lifetime = setTimeout(() => process.kill(process.pid, "SIGKILL"), options.lifetimeMs ?? LIFETIME_MS);
   if (args[0] === "--version") {
     if (options.versionHangs === true) {
       process.stderr.write("waiting for version\n");
@@ -231,15 +252,14 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   let model = options.model ?? "grok-4.7";
   const answers = new Map<unknown, () => void>();
 
-  const mcp = async (method: string, params: object, notify = false): Promise<unknown> => {
+  const mcp = async (method: string, params: object, notify = false, limitMs?: number): Promise<unknown> => {
     if (server === undefined) return undefined;
-    const reply = await fetch(server.url, { method: "POST", headers: { "content-type": "application/json",
+    const { session, text } = await post(server.url, { "content-type": "application/json",
       ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
       ...(mcpSession === undefined ? {} : { "mcp-session-id": mcpSession }) },
-    body: JSON.stringify({ jsonrpc: "2.0", method, params, ...(notify ? {} : { id: ++mcpId }) }) });
-    mcpSession ??= reply.headers.get("mcp-session-id") ?? undefined;
-    if (notify) { await reply.arrayBuffer(); return undefined; }
-    return ((await reply.json()) as { result?: unknown }).result;
+    JSON.stringify({ jsonrpc: "2.0", method, params, ...(notify ? {} : { id: ++mcpId }) }), limitMs);
+    mcpSession ??= session;
+    return notify ? undefined : (JSON.parse(text) as { result?: unknown }).result;
   };
   const connect = async (): Promise<void> => {
     await mcp("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "grok", version: "2" } });
@@ -276,14 +296,16 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
   };
 
   const wrap = (tool: string, input: Fields) => ({ tool_name: `${server?.name}__${tool}`, tool_input: input });
-  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall }: GrokFakeCall): Promise<() => Promise<void>> => {
+  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall, givesUpMs }: GrokFakeCall): Promise<() => Promise<void>> => {
     const wrapper = wrap(tool, input);
     const status = report("use_tool", wrapper);
     if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => status("failed");
     return async () => {
       if (waitToCall === true) await awaitGate("call");
-      const result = await mcp("tools/call", { name: tool, arguments: sends ?? input }) as
-        { content?: { text?: string }[] } | undefined;
+      const answered = mcp("tools/call", { name: tool, arguments: sends ?? input }, false, givesUpMs);
+      const result = await (givesUpMs === undefined ? answered : answered.catch(() => "gave_up")) as
+        { content?: { text?: string }[] } | "gave_up" | undefined;
+      if (result === "gave_up") { status("failed"); return; }
       const text = result?.content?.[0]?.text ?? "";
       record({ kind: "result", tool, result });
       status("completed", options.full === true ? text : undefined);
@@ -391,7 +413,8 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
         return;
       }
       case "session/set_model":
-        if (options.confirmModel === true && typeof params.modelId === "string") {
+        if (options.modelError !== undefined) send({ id, error: { code: options.modelError, message: "Model not available" } });
+        else if (options.confirmModel === true && typeof params.modelId === "string") {
           model = params.modelId;
           send({ id, result: { _meta: { model: { Ok: model } } } });
         } else send({ id, result: {} });

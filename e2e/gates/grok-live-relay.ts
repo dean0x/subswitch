@@ -56,7 +56,7 @@ export const absent = async (path: string): Promise<boolean> => lstat(path).then
 export async function probeRelay(options: {
   readonly configFile: string; readonly home: string; readonly cache: string; readonly path: string;
   readonly fakePath?: string; readonly key: string; readonly signal: AbortSignal; readonly budget: ReturnType<typeof createBudget>;
-  readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault) => void; readonly dry: boolean;
+  readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault) => void; readonly replyMs: number;
 }) {
   const { budget, wire, signal, stop } = options;
   const children: Child[] = [], confirmed: (string | undefined)[] = [];
@@ -151,7 +151,7 @@ export async function probeRelay(options: {
     if (!auth || signal.aborted || req.method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
       req.resume(); res.writeHead(403, { "x-should-retry": "false" }).end(); return;
     }
-    boundClaudeReply(res, signal, cause => stop(cause === "cost_cap" ? "client_output" : cause), LIMITS.bytes, options.dry ? 15_000 : LIMITS.waitMs);
+    boundClaudeReply(res, signal, cause => stop(cause === "cost_cap" ? "client_output" : cause), LIMITS.bytes, options.replyMs);
     const ask: { model?: unknown } = {};
     observeBody(req, body => { ask.model = body?.model; }, LIMITS.bytes);
     askContext.run(ask, () => listener(req, res));

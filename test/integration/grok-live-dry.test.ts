@@ -36,7 +36,7 @@ it("refuses an upstream model request without a Grok start", async t => {
   await Promise.all([writeFile(configFile, "{}"), mkdir(cache)]);
   const faults: string[] = [], stop = (fault: string) => faults.push(fault), budget = createBudget(stop);
   const built = await probeRelay({ configFile, cache, home: dir, path: dir, fakePath: join(dir, "grok"), key: "test-key",
-    signal: AbortSignal.timeout(5_000), wire: wireEvidence(budget, stop), budget, stop, dry: true });
+    signal: AbortSignal.timeout(5_000), wire: wireEvidence(budget, stop), budget, stop, replyMs: 5_000 });
   assert.ok(built.ok);
   t.after(async () => { await built.value.stop(); });
   const response = await fetch(`http://127.0.0.1:${built.value.port}/v1/messages`, { method: "POST", signal: AbortSignal.timeout(3000),

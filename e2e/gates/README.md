@@ -334,7 +334,7 @@ If the program reports a larger count at the end, the check uses that count. The
 | Edit | The files on disk have the right edit and no other change. The wire shows an answered call of Edit. |
 | Large result | A fixed Bash command prints a known text of more than 45,000 bytes. The relay gave all of it to Grok, with its first and last line. |
 | Model | The relay confirms `grok-4.6`. The usage of each prompt in that chat names it. |
-| Wait | A Bash command waits 605 seconds. Its right answer reaches Grok after more than 600 seconds, and the prompt then ends in the normal way. |
+| Wait | A Bash command waits 605 seconds. Its right answer reaches Grok after more than 600 seconds, and the prompt then ends in the normal way. If Grok closes the long call or the call of its subagent, the row fails with `call_dropped`. |
 | Own tools | Grok tries its own tools. Each failed report has its guard refusal. The test file stays the same, and no marker file is there. |
 | Bridge call | Grok reports at least one call of a Claude Code tool as `completed`. |
 | Text with `/` | A later message starts with the name of a command of Grok itself and asks for a random word. The reply must have that word. |
@@ -358,6 +358,7 @@ It shows the expected commit as `sha` and the commit of this checkout as `head`.
 `modelChecks` shows the form of the answer to each model request: where it had a name, and if that name was the same. It shows no other text.
 For the text with `/`, the script takes a harmless command that Grok lists. If Grok lists none of them, the row is `not_proven`.
 A pass covers the observed calls, not every own tool or account connector.
+A rehearsal has a short wait. The option `fullWait` of `runGate` gives it the wait and the time limits of a live run.
 A rehearsal does not prove live behavior. No live result for the route through the relay is on record here.
 See [Grok Build](../../docs/providers/grok.md#grok-build).
 

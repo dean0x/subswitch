@@ -1,6 +1,14 @@
 export const LIMITS = { starts: 2, prompts: 4, modelCalls: 40, totalMs: 1_200_000,
-  turnMs: 90_000, waitMs: 960_000, holdMs: 605_000, hookSeconds: 900,
+  turnMs: 150_000, waitMs: 960_000, holdMs: 605_000, hookSeconds: 900,
   bytes: 4 * 1024 * 1024, versions: 2, selfTests: 12 } as const;
+/** The time values of one run. `threshold` is the least time of the wait command that proves the long wait. */
+export interface RunTimes { readonly hold: number; readonly threshold: number; readonly total: number; readonly turn: number; readonly wait: number;
+  readonly reply: number }
+const LIVE_TIMES: RunTimes = { hold: LIMITS.holdMs, threshold: 600_000, total: LIMITS.totalMs, turn: LIMITS.turnMs, wait: LIMITS.waitMs, reply: LIMITS.waitMs };
+const SHORT_TIMES: RunTimes = { hold: 100, threshold: 50, total: 24_000, turn: 18_000, wait: 18_000, reply: 15_000 };
+/** Only a rehearsal can have the short times. */
+export const runTimes = (dry: boolean, fullWait = false): RunTimes => dry && !fullWait ? SHORT_TIMES : LIVE_TIMES;
+
 export type Cap = "starts_cap" | "prompts_cap" | "model_calls_cap" | "versions_cap" | "selfTests_cap";
 
 /** Lower caps for a rehearsal. A value above the fixed cap has no effect. */

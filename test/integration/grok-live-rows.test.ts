@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { runGate } from "../../e2e/gates/grok-live-check.js";
+import { prepareProject } from "../../e2e/gates/grok-live-client.js";
 
 type Rehearsal = NonNullable<Parameters<typeof runGate>[3]>;
 type Work = NonNullable<Rehearsal["work"]>;
@@ -14,10 +17,25 @@ const rehearse = async (t: TestContext, rehearsal: Rehearsal = {}) => {
   const text = lines[0] ?? "null", report = JSON.parse(text);
   const causes = Object.fromEntries(Object.entries(report.rows as Record<string, { result: string; cause: string }>)
     .map(([name, { result, cause }]) => [name, result === "pass" ? "pass" : `${result}:${cause}`]));
-  return { status, text, report, causes };
+  return { dir, status, text, report, causes };
 };
 const PASS = { edit: "pass", bridge_call: "pass", large_result: "pass", second_model: "pass", wait: "pass", own_tools: "pass", slash_text: "pass",
   anthropic: "pass", cleanup: "pass" };
+
+it("spends the long wait only on the exact command", async t => {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "grok-live-hold-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const project = await prepareProject(dir, 1);
+  assert.ok(project.ok);
+  const { command, path } = project.value;
+  const [hook] = JSON.parse(await readFile(path.settings, "utf8")).hooks.PreToolUse[0].hooks as { command: string }[];
+  const runHook = (tool: string) => execFileSync("/bin/sh", ["-c", hook?.command ?? ""], { input: JSON.stringify({ hook_event_name: "PreToolUse",
+    tool_name: "Bash", tool_input: { command: tool, description: "Read a word" } }) });
+  runHook(`${command} | /usr/bin/head`);
+  assert.equal(existsSync(join(dir, "held")), false);
+  runHook(command);
+  assert.equal(existsSync(join(dir, "held")), true);
+});
 
 // Each rehearsal has its own folder, relay and programs. The tests of a signal are in another file, because a signal reaches all runs.
 describe("the rows of the Grok live check", { concurrency: 3 }, () => {
@@ -75,6 +93,15 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     });
   }
 
+  it("passes each row when the program sends full reports and makes calls at the same time", async t => {
+    const { status, text, report, causes } = await rehearse(t, { fakeFull: true, work: ({ path, code, largeCommand }, wait) => [
+      { do: "calls", calls: [{ tool: "Read", input: { file_path: path.data } }, { tool: "Read", input: { file_path: path.notes } }, bash(largeCommand)] },
+      replace(path.notes, "EMPTY", code), wait, done] });
+    assert.equal(status, 0, text);
+    assert.deepEqual(causes, PASS);
+    assert.equal(report.reports[2].completedBridgeCalls, 5);
+  });
+
   it("sends the text with a slash after the work if the program lists only a command that changes the chat", async t => {
     const { status, text, report } = await rehearse(t, { fakeCommand: "compact" });
     assert.equal(status, 0, text);
@@ -82,14 +109,14 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
   });
 
   it("starts no second chat if the program of the refused chat does not end", async t => {
-    const { status, text, report, causes } = await rehearse(t, { fakeModel: "grok-4.7", chatStays: true });
+    const { status, text, report, causes } = await rehearse(t, { fakeRefusal: "no_name", chatStays: true });
     assert.equal(status, 1, text);
     assert.deepEqual([report.fault, report.counts.starts, report.counts.prompts], ["process_stays", 1, 0]);
     assert.deepEqual([causes["second_model"], causes["edit"], causes["anthropic"]], ["fail:model_refused", "not_run:process_stays", "pass"]);
   });
 
   it("tests each other row with the last start after a refused model", async t => {
-    const { status, text, report, causes } = await rehearse(t, { fakeModel: "grok-4.7" });
+    const { status, text, report, causes } = await rehearse(t, { fakeRefusal: "no_name" });
     assert.equal(status, 1, text);
     assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused" });
     assert.equal(report.rows.second_model.next, "release_possible");
@@ -102,5 +129,35 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     // The success reply has no model name.
     assert.deepEqual(answer, { sentIdMatches: true, listState: "listed", currentBefore: "other", replyKind: "result", errorCode: null, replyModels: "absent",
       replyTop: "absent", replyMeta: "absent", updateBeforeReply: "none", configOption: "none", vendorNotice: "none", lateNotice: "none" });
+  });
+
+  it("blames only the wait if the program gives up the long call", async t => {
+    const { text, report, causes } = await rehearse(t, { fakeRefusal: "no_name", work: ({ path, code, largeCommand, command }) =>
+      [replace(path.notes, "EMPTY", code), bash(largeCommand), { ...bash(command), givesUpMs: 50 }, done] });
+    assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused", wait: "fail:call_dropped" }, text);
+    assert.equal(report.rows.wait.next, "stop_no_merge");
+    assert.equal(report.fault, null);
+  });
+
+  it("blames the wait if the program gives up the call of the subagent", async t => {
+    const { text, report, causes } = await rehearse(t, { work: ({ path, code, largeCommand }, wait) =>
+      [replace(path.notes, "EMPTY", code), bash(largeCommand), wait.do === "call" ? { ...wait, givesUpMs: 50 } : wait, done] });
+    assert.deepEqual(causes, { ...PASS, wait: "fail:call_dropped" }, text);
+    assert.equal(report.fault, null);
+  });
+
+  it("shows the code of an error reply to the model request", async t => {
+    const { text, report, causes } = await rehearse(t, { fakeRefusal: "error" });
+    assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused" });
+    const [refused, served] = report.modelChecks;
+    assert.deepEqual([refused.verdict, refused.answer.replyKind, refused.answer.errorCode], ["refused", "error", -32_602], text);
+    assert.deepEqual([served.requested, served.verdict], ["grok-4.7", "confirmed"]);
+  });
+
+  it("holds the wait command for the full time in a rehearsal that asks for it", async t => {
+    const { dir, text, causes } = await rehearse(t, { fullWait: true, work: ({ path, code, largeCommand }) => [replace(path.notes, "EMPTY", code), bash(largeCommand), done] });
+    assert.deepEqual(causes, { ...PASS, wait: "not_seen:no_wait_call" }, text);
+    const [run = ""] = await readdir(dir), client = (await readdir(join(dir, run))).find(name => /^client-(?!home$|config$)/u.test(name)) ?? "";
+    assert.match(await readFile(join(dir, run, client, "probe-settings.json"), "utf8"), /\/bin\/sleep 605;/u);
   });
 });

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
-import { createBudget, LIMITS } from "../../e2e/gates/grok-live-budget.js";
+import { createBudget, LIMITS, runTimes } from "../../e2e/gates/grok-live-budget.js";
 import { GO_FILE, PHRASE, consumeGo, checkTree } from "../../e2e/gates/grok-live-go.js";
 
 for (const kind of ["starts", "prompts", "versions", "selfTests"] as const) {
@@ -15,6 +15,16 @@ for (const kind of ["starts", "prompts", "versions", "selfTests"] as const) {
     assert.deepEqual(stops, [`${kind}_cap`]);
   });
 }
+
+it("gives only a rehearsal the short times", () => {
+  const live = runTimes(false);
+  assert.deepEqual([live.hold, live.threshold, live.total, live.turn, live.wait, live.reply], [605_000, 600_000, 1_200_000, 150_000, 960_000, 960_000]);
+  assert.deepEqual(runTimes(false, true), live);
+  assert.deepEqual(runTimes(true, true), live);
+  assert.ok(runTimes(true).hold < runTimes(true).threshold * 3 && runTimes(true).total < 30_000);
+  // Two slow short prompts and the long wait leave time for the other steps.
+  assert.ok(2 * live.turn + live.hold + 240_000 <= live.total);
+});
 
 it("stops at the estimate before the prompt reply", () => {
   const stops: string[] = [], budget = createBudget(reason => stops.push(reason));

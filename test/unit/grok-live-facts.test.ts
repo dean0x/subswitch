@@ -57,6 +57,8 @@ for (const [answer, millis, result, cause] of [
   ["dropped", null, "fail", "call_dropped"], ["declined", LIMIT + 1, "fail", "call_declined"], ["error", 5, "not_proven", "call_refused"],
 ] as const) rule(`a wait call with the answer ${answer} after ${millis} ms`, judgeWait(ended, [{ answer, millis }], LIMIT), result, cause);
 rule("a second wait call that is short", judgeWait(ended, [{ answer: "whole", millis: LIMIT + 1 }, { answer: "whole", millis: 5 }], LIMIT), "pass", "pass");
+rule("a lost call of the subagent", judgeWait(ended, [{ answer: "whole", millis: LIMIT + 1 }], LIMIT, ["dropped"]), "fail", "call_dropped");
+rule("an answered call of the subagent", judgeWait(ended, [{ answer: "whole", millis: LIMIT + 1 }], LIMIT, ["done"]), "pass", "pass");
 rule("no wait call", judgeWait(ended, [], LIMIT), "not_seen", "no_wait_call");
 rule("a prompt that does not end after the wait", judgeWait(open, [{ answer: "whole", millis: LIMIT + 1 }], LIMIT), "not_proven", "turn_unfinished");
 
