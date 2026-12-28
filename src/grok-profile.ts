@@ -296,6 +296,8 @@ const conversation = {
   repeat: "any",
   restartKeepsLimits: true,
   yieldHeldAfterMs: GROK_YIELD_HELD_AFTER_MS,
+  // The program can close a long tool call. The client still runs the tool.
+  resumeDroppedCalls: true,
   // An image or a document in a held chat keeps its own text.
   passRequestErrors: true,
   // These faults belong to one request or to one start. They do not stop the start of a different chat.
