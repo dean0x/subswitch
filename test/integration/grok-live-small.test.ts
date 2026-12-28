@@ -7,6 +7,8 @@ const PASS = { slash_first: "pass", slash_later: "pass", wait: "pass", anthropic
 /** The fake program closes the call at this total time, after the relay gave the call to the client. */
 const CLOSES = { callLimitMs: 600 } as const;
 const done = { do: "say", text: "Done" } as const;
+/** A wait call whose answer the fake program does not take: it goes on after this time. */
+const leftCall = (command: string) => ({ do: "call", tool: "Bash", input: { command }, leavesAfterMs: 600 }) as const;
 /** As the live program ran a command of its own: a text of its own, then an end with no model call. */
 const ownCommand = [{ do: "say", text: "Context: 10 tokens" }, { do: "stop", reason: "end_turn" }] as const;
 type Turns = readonly { prompt: string; chat: number; startsWithSlash: boolean; commandLines: string[]; exactModelCalls: number | null }[];
@@ -16,8 +18,8 @@ describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
     const { status, text, report, causes, records } = await rehearseSmall(t);
     assert.equal(status, 0, text);
     assert.deepEqual(causes, PASS);
-    assert.deepEqual([report.success, report.check, report.blockers, report.waitPath, report.droppedAfterMs, report.fault],
-      [true, "small", [], "kept_open", null, null]);
+    assert.deepEqual([report.success, report.check, report.blockers, report.waitPath, report.newChatCause, report.droppedAfterMs, report.fault],
+      [true, "small", [], "kept_open", null, null, null]);
     assert.deepEqual([report.counts.starts, report.counts.prompts], [1, 3]);
     assert.ok(report.counts.modelCalls >= 3 && report.counts.modelCalls <= 7, text);
     assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });
@@ -39,11 +41,28 @@ describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual([report.success, report.blockers, report.waitPath, report.counts.starts, report.counts.prompts],
       [true, [], "new_chat", 2, 4]);
     assert.ok(report.droppedAfterMs >= 500 && report.droppedAfterMs < 5_000, text);
-    assert.equal(report.resultNotUsed, 1);
+    assert.deepEqual([report.newChatCause, report.resultNotUsed, report.processExited], ["closed_call", 1, 0]);
     assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });
     assert.deepEqual((report.reports as Turns).map(turn => [turn.prompt, turn.chat, turn.exactModelCalls === null]),
       [["slash_first", 1, false], ["slash_later", 1, false], ["wait", 1, true], ["wait", 2, false]]);
   });
+
+  for (const { name, causes: named, wait } of [
+    { name: "the program ends its prompt", causes: ["prompt_ended"], wait: (command: string) => [leftCall(command), done] },
+    // The relay can see the closed connection before the exit. The report then has no proof of the cause.
+    { name: "the program exits", causes: ["program_exited", "not_known"],
+      wait: (command: string) => [leftCall(command), { do: "exit", code: 1 }] as const },
+  ]) {
+    it(`passes each row and names no wrong cause when ${name}`, async t => {
+      const { status, text, report, causes } = await rehearseSmall(t, { wait: ({ command }) => wait(command) });
+      assert.equal(status, 0, text);
+      assert.deepEqual(causes, PASS);
+      assert.deepEqual([report.waitPath, report.counts.starts, report.counts.prompts], ["new_chat", 2, 4], text);
+      assert.ok(named.includes(report.newChatCause), text);
+      assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });
+      assert.ok(report.droppedAfterMs >= 500, text);
+    });
+  }
 
   it("counts the progress signs when the program gives a token and drops a silent call", async t => {
     const { status, text, report, causes } = await rehearseSmall(t, { callIdleLimitMs: 1_000 });

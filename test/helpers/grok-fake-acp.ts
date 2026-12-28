@@ -28,6 +28,8 @@ export interface GrokFakeCall {
   readonly waitToCall?: true;
   /** Close the MCP call after this time, report it as failed and go on. */
   readonly givesUpMs?: number;
+  /** A named fault: send the MCP call, and go on after this time without its answer. */
+  readonly leavesAfterMs?: number;
 }
 
 export type GrokFakeGate = "start" | "call";
@@ -342,12 +344,17 @@ export const runFakeGrok = async (initial: GrokFakeOptions, log: string, args: r
 
   const wrap = (tool: string, input: Fields) => ({ tool_name: `${server?.name}__${tool}`, tool_input: input });
   /** The returned run is false if the program dropped the call. */
-  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall, givesUpMs }: GrokFakeCall): Promise<() => Promise<boolean>> => {
+  const clientCall = async ({ tool, input = {}, sends, hook, waitToCall, givesUpMs, leavesAfterMs }: GrokFakeCall): Promise<() => Promise<boolean>> => {
     const wrapper = wrap(tool, input);
     const status = report("use_tool", wrapper);
     if (hook !== false && await refused(wrapper.tool_name, wrapper)) return async () => { status("failed"); return true; };
     return async () => {
       if (waitToCall === true) await awaitGate("call");
+      if (leavesAfterMs !== undefined) {
+        void toolCall({ name: tool, arguments: sends ?? input }, givesUpMs).catch(() => {});
+        await wait(leavesAfterMs);
+        return true;
+      }
       const call = await toolCall({ name: tool, arguments: sends ?? input }, givesUpMs);
       if (call === "gave_up") { status("failed"); return true; }
       if (call === "dropped") { record({ kind: "dropped", tool }); return false; }

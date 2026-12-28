@@ -17,10 +17,16 @@ type Meter = ReturnType<Budget["begin"]>;
 export interface Probe { readonly kind: "large" | "wait"; readonly command: string; readonly text: string }
 /** How the program asked for a long call, and the signs of life that the relay sent on it. */
 export interface Signs { readonly eventStream: boolean; readonly progressToken: boolean; progress: number; comment: number }
+/** What ended a chat before its wait call had an answer. */
+export type Lost = "prompt_ended" | "program_exited";
 /** One tool call in the order of the wire. It has no input and no text. */
 export interface SeenTool { readonly tool: string; readonly probe: Probe["kind"] | null; bytes: number | null; millis: number | null; answer: Answer | null;
-  /** Only for the wait command. `millis` is then the time of the answer or of the drop. */
-  signs?: Signs }
+  /** Only for the wait command. `millis` is then the time of the answer, or of the event that ended the call first. */
+  signs?: Signs;
+  /** The program ended its prompt or exited before the relay stopped it. */
+  lost?: Lost;
+  /** The program still ran after its call: it answered the cancel of the relay, or the signal of the relay ended it. */
+  stillRan?: true }
 type FieldKind = "none" | "empty" | "text" | "other";
 interface OwnState {
   readonly status: "none" | "pending" | "in_progress" | "completed" | "failed" | "other";
@@ -150,11 +156,11 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         if (secret !== undefined && (body.includes(secret) || answer?.text.includes(secret) === true)) { stop("word_seen"); return; }
         if (answer === undefined) return;
         seen.bytes = Buffer.byteLength(answer.text);
-        seen.millis = elapsed();
+        seen.millis ??= elapsed();
         seen.answer = answer.failed ? answer.text.startsWith(DECLINED) ? "declined" : "error"
           : probe === undefined ? "done" : answer.text.includes(probe.text) ? "whole" : "cut";
       },
-      dropped: (): void => { seen.answer = "dropped"; seen.millis = elapsed(); },
+      dropped: (): void => { seen.answer = "dropped"; seen.millis ??= elapsed(); },
       signed: (form: "progress" | "comment"): void => { signs[form]++; },
     };
   };
@@ -167,6 +173,18 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
     const seen = new Set<string>();
     const partial = grokProfile.client.partialCalls;
     let id: unknown, foreign = "", bridge = "", ended = false;
+    /** The relay sent a cancel or closed the input, so what the program does next is not its own choice. */
+    let stopping = false;
+    const waitCalls = () => turns.filter(turn => turn.chat === chat).flatMap(turn =>
+      turn.tools.filter(call => call.probe === "wait").map(call => ({ call, turn })));
+    const lose = (cause: Lost, match: (answer: SeenTool["answer"]) => boolean) => {
+      if (stopping) return;
+      for (const { call, turn } of waitCalls()) {
+        if (!match(call.answer)) continue;
+        call.lost ??= cause;
+        call.millis ??= Math.round(performance.now() - turn.at);
+      }
+    };
     const recordOwn = (active: Turn, call: Call): OwnCall => {
       const own: OwnCall = { tool: ownToolName(toolName(call.parts)), place: call.place, states: call.states,
         refused: "not_seen", refusalOrder: "not_seen", afterStop: call.states[0]?.afterStop === true };
@@ -249,7 +267,19 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         active.exact = count;
         budget.finish(active.meter, count);
       }
+      lose("prompt_ended", answer => answer === "open");
+      if (stopping) for (const { call } of waitCalls()) call.stillRan = true;
       settle(active);
+    };
+    child.once("exit", (_code, signal: NodeJS.Signals | null) => {
+      lose("program_exited", answer => answer !== "whole" && answer !== "done");
+      // The relay stops a program with this signal first.
+      if (stopping && signal === "SIGTERM") for (const { call } of waitCalls()) call.stillRan = true;
+    });
+    const end = child.stdin.end.bind(child.stdin);
+    child.stdin.end = (...args: unknown[]) => {
+      stopping = true;
+      return Reflect.apply(end, child.stdin, args) as typeof child.stdin;
     };
     let rest = Buffer.alloc(0), bytes = 0;
     const utf8 = new TextDecoder("utf-8", { fatal: true });
@@ -283,6 +313,7 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
     child.stdin.write = (chunk: string | Uint8Array, ...args: unknown[]) => {
       const row = parseRpc(Buffer.from(chunk)), params = object(row?.params);
       if (row !== undefined) model.sent(row);
+      if (row?.method === "session/cancel") stopping = true;
       if (row?.method === "session/new") {
         const servers = params?.mcpServers;
         const server = Array.isArray(servers) ? object(servers[0]) : undefined;

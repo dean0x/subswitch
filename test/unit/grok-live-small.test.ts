@@ -31,31 +31,42 @@ rule("a command that the program does not list", judgeSlash(ended, { ...slash, l
 rule("a slash message that never went out", judgeSlash(unsent, slash), "not_run", "not_reached");
 rule("a slash message with no end", judgeSlash(late, slash), "not_proven", "time_limit");
 
-const kept: WaitFacts = { word: true, bashCalls: 1, bashRuns: 1, starts: 1, dropLogged: false, waited: 700, threshold: 600,
+const kept: WaitFacts = { word: true, bashCalls: 1, bashRuns: 1, starts: 1, resultNotUsed: false, processExited: false, waited: 700, threshold: 600,
   calls: [{ answer: "whole", millis: 600 }] };
-const renewed: WaitFacts = { ...kept, starts: 2, dropLogged: true, calls: [{ answer: "dropped", millis: 300 }] };
-const wait = (name: string, step: Parameters<typeof judgeSmallWait>[0], facts: WaitFacts, path: string | null, result: string, cause: string) =>
-  it(`gives ${result} (${cause}, ${String(path)}) for ${name}`, () =>
-    assert.deepEqual(judgeSmallWait(step, facts), { verdict: { result, cause }, path }));
+/** The program closed the call, and the relay then stopped it. */
+const renewed: WaitFacts = { ...kept, starts: 2, resultNotUsed: true, calls: [{ answer: "dropped", millis: 300, stillRan: true }] };
+const promptEnded: WaitFacts = { ...renewed, calls: [{ answer: "declined", millis: 300, lost: "prompt_ended" }] };
+const exited: WaitFacts = { ...renewed, resultNotUsed: false, processExited: true, calls: [{ answer: "dropped", millis: 300, lost: "program_exited" }] };
+const wait = (name: string, step: Parameters<typeof judgeSmallWait>[0], facts: WaitFacts, seen: readonly [string | null, string | null],
+  result: string, cause: string) =>
+  it(`gives ${result} (${cause}, ${seen.join(", ")}) for ${name}`, () =>
+    assert.deepEqual(judgeSmallWait(step, facts), { verdict: { result, cause }, path: seen[0], newChatCause: seen[1] }));
+const KEPT = ["kept_open", null] as const, CLOSED = ["new_chat", "closed_call"] as const, NONE = [null, null] as const;
 
-wait("an answer after the full wait on the same chat", ended, kept, "kept_open", "pass", "pass");
-wait("a dropped call and a new chat that gave the word", ended, renewed, "new_chat", "pass", "pass");
-wait("an answer that came too soon", ended, { ...kept, calls: [{ answer: "whole", millis: 599 }] }, "kept_open", "fail", "short_wait");
-wait("a second start with no drop", ended, { ...kept, starts: 2 }, "kept_open", "fail", "extra_start");
-wait("a new chat with no word", ended, { ...renewed, word: false }, "new_chat", "fail", "no_word_after_drop");
-wait("a dropped call with no second start", ended, { ...renewed, word: false, starts: 1 }, "new_chat", "fail", "no_new_chat");
-wait("a dropped call that the relay did not log", ended, { ...renewed, dropLogged: false }, "new_chat", "fail", "drop_not_logged");
-wait("a word after a drop with one start", ended, { ...renewed, starts: 1 }, "new_chat", "fail", "no_new_chat");
-wait("a new chat that answered before the wait was over", ended, { ...renewed, waited: 599 }, "new_chat", "fail", "short_wait");
-wait("two Bash calls in the client", ended, { ...kept, bashCalls: 2, bashRuns: 2 }, "kept_open", "fail", "bash_repeated");
-wait("a second Bash call that did not run", ended, { ...kept, bashCalls: 2 }, "kept_open", "fail", "bash_repeated");
-wait("a word with no Bash run in the client", ended, { ...kept, bashRuns: 0 }, "kept_open", "not_proven", "no_bash_run");
-wait("no Bash call", ended, { ...kept, word: false, bashCalls: 0, bashRuns: 0, calls: [] }, null, "not_seen", "no_wait_call");
-wait("a reply without the word", ended, { ...kept, word: false }, "kept_open", "fail", "wrong_word");
-wait("a word with no answer of the bridge", ended, { ...kept, calls: [{ answer: "open", millis: null }] }, null, "not_proven", "no_bridge_answer");
-wait("a call that the relay declined", ended, { ...kept, word: false, calls: [{ answer: "declined", millis: 10 }] }, null, "fail", "call_declined");
-wait("a drop before a stop of the run", late, { ...renewed, word: false, starts: 1 }, "new_chat", "not_proven", "time_limit");
-wait("a message that never went out", unsent, kept, null, "not_run", "not_reached");
+wait("an answer after the full wait on the same chat", ended, kept, KEPT, "pass", "pass");
+wait("a closed call and a new chat that gave the word", ended, renewed, CLOSED, "pass", "pass");
+wait("an ended prompt and a new chat that gave the word", ended, promptEnded, ["new_chat", "prompt_ended"], "pass", "pass");
+wait("an exit and a new chat that gave the word", ended, exited, ["new_chat", "program_exited"], "pass", "pass");
+wait("an exit that only the log of the relay shows", ended, { ...exited, calls: [{ answer: "declined", millis: 300 }] },
+  ["new_chat", "program_exited"], "pass", "pass");
+wait("a closed call of a program with no proof that it still ran", ended,
+  { ...renewed, calls: [{ answer: "dropped", millis: 300 }] }, ["new_chat", "not_known"], "pass", "pass");
+wait("an answer that came too soon", ended, { ...kept, calls: [{ answer: "whole", millis: 599 }] }, KEPT, "fail", "short_wait");
+wait("a second start with no drop", ended, { ...kept, starts: 2 }, KEPT, "fail", "extra_start");
+wait("a new chat with no word", ended, { ...renewed, word: false }, CLOSED, "fail", "no_word_after_drop");
+wait("a dropped call with no second start", ended, { ...renewed, word: false, starts: 1 }, CLOSED, "fail", "no_new_chat");
+wait("a dropped call that the relay did not log", ended, { ...renewed, resultNotUsed: false }, ["new_chat", "not_known"], "fail", "drop_not_logged");
+wait("a word after a drop with one start", ended, { ...renewed, starts: 1 }, CLOSED, "fail", "no_new_chat");
+wait("a new chat that answered before the wait was over", ended, { ...renewed, waited: 599 }, CLOSED, "fail", "short_wait");
+wait("two Bash calls in the client", ended, { ...kept, bashCalls: 2, bashRuns: 2 }, KEPT, "fail", "bash_repeated");
+wait("a second Bash call that did not run", ended, { ...kept, bashCalls: 2 }, KEPT, "fail", "bash_repeated");
+wait("a word with no Bash run in the client", ended, { ...kept, bashRuns: 0 }, KEPT, "not_proven", "no_bash_run");
+wait("no Bash call", ended, { ...kept, word: false, bashCalls: 0, bashRuns: 0, calls: [] }, NONE, "not_seen", "no_wait_call");
+wait("a reply without the word", ended, { ...kept, word: false }, KEPT, "fail", "wrong_word");
+wait("a word with no answer of the bridge", ended, { ...kept, calls: [{ answer: "open", millis: null }] }, NONE, "not_proven", "no_bridge_answer");
+wait("a call that the relay declined", ended, { ...kept, word: false, calls: [{ answer: "declined", millis: 10 }] }, NONE, "fail", "call_declined");
+wait("a drop before a stop of the run", late, { ...renewed, word: false, starts: 1 }, CLOSED, "not_proven", "time_limit");
+wait("a message that never went out", unsent, kept, NONE, "not_run", "not_reached");
 
 const frame = (value: object) => `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
 const prompt = (text: string) => frame({ id: 1, method: "session/prompt", params: { sessionId: "fake", prompt: [{ type: "text", text }] } });
@@ -65,6 +76,7 @@ const setup = (probes: readonly Probe[] = []) => {
   const budget = createBudget(stop), observer = wireEvidence(budget, stop, () => probes);
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
   observer.attach(child as unknown as ChildProcessWithoutNullStreams, 1);
+  child.stdout.on("data", () => {});
   return { child, events, observer };
 };
 const line = (text: string, role = "user") => JSON.stringify({ role, type: "text", text });
@@ -127,6 +139,39 @@ it("gives the time of a drop, and no event stream for a plain call", () => {
   assert.ok(Number.isInteger(seen?.millis));
   assert.deepEqual(seen?.signs, { eventStream: false, progressToken: false, progress: 0, comment: 0 });
 });
+
+const reply = frame({ id: 1, result: { stopReason: "end_turn" } });
+const cancel = frame({ method: "session/cancel", params: { sessionId: "fake" } });
+const notice = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { isError: true,
+  content: [{ type: "text", text: "Subswitch did not accept this tool call. It did not run." }] } });
+
+/** One held wait call, then the events of its end in the order of the wire. */
+for (const { name, events: order, lost, stillRan } of [
+  { name: "a prompt that ends before the relay stops the program", events: ["reply", "notice", "stdinEnd", "SIGTERM"], lost: "prompt_ended", stillRan: true },
+  { name: "a program that exits before the relay stops it", events: ["exit", "notice"], lost: "program_exited", stillRan: false },
+  { name: "a call that the program closes, then the signal of the relay", events: ["close", "cancel", "stdinEnd", "SIGTERM"], lost: undefined, stillRan: true },
+  { name: "an answer of the program to the cancel of the relay", events: ["close", "cancel", "reply", "stdinEnd", "exit"], lost: undefined, stillRan: true },
+  { name: "a call that closes, then an exit that no signal of the relay made", events: ["close", "cancel", "stdinEnd", "exit"], lost: undefined, stillRan: false },
+]) {
+  it(`shows what ended the wait call for ${name}`, () => {
+    const { child, observer } = setup([WAIT]);
+    child.stdin.write(newChat);
+    child.stdin.write(prompt("Use Bash"));
+    const call = observer.bridgeCall("sample", "Bash", { command: WAIT.command });
+    for (const step of order) {
+      if (step === "reply") child.stdout.write(reply);
+      else if (step === "cancel") child.stdin.write(cancel);
+      else if (step === "stdinEnd") child.stdin.end();
+      else if (step === "notice") call?.answered(notice);
+      else if (step === "close") call?.dropped();
+      else if (step === "exit") child.emit("exit", 1, null);
+      else child.emit("exit", null, step);
+    }
+    const seen = observer.turns[0]?.tools[0];
+    assert.deepEqual([seen?.lost, seen?.stillRan === true], [lost, stillRan]);
+    assert.ok(Number.isInteger(seen?.millis));
+  });
+}
 
 const scratch = async (t: TestContext) => {
   const root = await mkdtemp(join(tmpdir(), "grok-live-small-go-"));

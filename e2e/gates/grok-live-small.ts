@@ -27,18 +27,21 @@ export const smallSteps = (project: Project, script: SmallScript) => {
   } satisfies Record<string, readonly (readonly GrokFakeStep[])[]>;
 };
 
-/** A turn that the program left open when it closed its call. It has no reply, so it has no usage. */
-export const closedCall = (turn: Turn): boolean => !turn.ended && turn.tools.some(call => call.answer === "dropped");
+/** A turn whose chat lost its call before the prompt had a reply. It has no usage. */
+export const lostTurn = (turn: Turn): boolean => !turn.ended && turn.tools.some(call =>
+  call.probe === "wait" && (call.answer === "dropped" || call.answer === "declined" || call.lost !== undefined));
 
 export const smallWait = (step: Step, turns: readonly Turn[], facts: { readonly word: boolean; readonly bash: { readonly calls: number; readonly runs: number };
-  readonly starts: number; readonly resultNotUsed: number; readonly waited: number; readonly threshold: number }) => {
+  readonly starts: number; readonly resultNotUsed: number; readonly processExited: number; readonly waited: number; readonly threshold: number }) => {
   const calls = turns.flatMap(turn => turn.tools.filter(call => call.probe === "wait"));
-  const { verdict, path } = judgeSmallWait(step, { word: facts.word, bashCalls: facts.bash.calls, bashRuns: facts.bash.runs, starts: facts.starts,
-    dropLogged: facts.resultNotUsed > 0, waited: facts.waited, threshold: facts.threshold,
-    calls: calls.flatMap(({ answer, millis }) => answer === null ? [] : [{ answer, millis }]) });
+  const { verdict, path, newChatCause } = judgeSmallWait(step, { word: facts.word, bashCalls: facts.bash.calls, bashRuns: facts.bash.runs,
+    starts: facts.starts, resultNotUsed: facts.resultNotUsed > 0, processExited: facts.processExited > 0, waited: facts.waited,
+    threshold: facts.threshold, calls: calls.flatMap(({ answer, millis, lost, stillRan }) => answer === null ? [] : [{ answer, millis, lost, stillRan }]) });
+  const lost = calls.find(call => call.answer === "dropped" || call.answer === "declined" || call.lost !== undefined);
   const signs = calls.flatMap(call => call.signs === undefined ? [] : [call.signs]);
-  return { verdict, report: { waitPath: path, waitedMs: Math.round(facts.waited), droppedAfterMs: calls.find(call => call.answer === "dropped")?.millis ?? null,
-    resultNotUsed: facts.resultNotUsed, bashUse: facts.bash,
+  return { verdict, report: { waitPath: path, newChatCause, waitedMs: Math.round(facts.waited),
+    droppedAfterMs: path === "new_chat" ? lost?.millis ?? null : null,
+    resultNotUsed: facts.resultNotUsed, processExited: facts.processExited, bashUse: facts.bash,
     signs: { eventStream: signs.some(row => row.eventStream), progressToken: signs.some(row => row.progressToken),
       progress: signs.reduce((sum, row) => sum + row.progress, 0), comment: signs.reduce((sum, row) => sum + row.comment, 0) } } };
 };

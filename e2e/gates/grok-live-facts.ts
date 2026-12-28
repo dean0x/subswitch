@@ -1,7 +1,7 @@
 import { GROK_OWN_TOOL_NAMES } from "../../src/grok-contract.js";
 import type { Cap } from "./grok-live-budget.js";
 import type { RelayFault } from "./grok-live-relay.js";
-import type { OwnFault, WireFault } from "./grok-live-wire.js";
+import type { Lost, OwnFault, WireFault } from "./grok-live-wire.js";
 
 const EXECUTE = "Execute", X_SEARCH = "x_search";
 const OTHER = "other";
@@ -143,7 +143,7 @@ export const judgeSlash = (step: Step, facts: SlashFacts): Verdict => {
   return facts.word ? pass : fail("wrong_word");
 };
 
-/** `kept_open`: the first chat got the answer. `new_chat`: the program closed the call. */
+/** `kept_open`: the first chat got the answer. `new_chat`: the first chat lost the call. */
 export type WaitPath = "kept_open" | "new_chat";
 export interface WaitFacts {
   /** The reply of the message holds the wait word. */
@@ -152,29 +152,35 @@ export interface WaitFacts {
   readonly bashCalls: number;
   readonly bashRuns: number;
   /** The wait calls as the bridge saw them. */
-  readonly calls: readonly { readonly answer: Answer; readonly millis: number | null }[];
+  readonly calls: readonly { readonly answer: Answer; readonly millis: number | null;
+    readonly lost?: Lost | undefined; readonly stillRan?: true | undefined }[];
   readonly starts: number;
-  /** The relay logged that the program closed a call. */
-  readonly dropLogged: boolean;
+  /** The relay logged that it can not use a result of the chat: a closed call or an ended prompt. */
+  readonly resultNotUsed: boolean;
+  /** The relay logged that the program exited. */
+  readonly processExited: boolean;
   /** The time from the message to its reply. */
   readonly waited: number;
   readonly threshold: number;
 }
+/** Why the first chat lost the call. `not_known`: the run has no proof of the cause. */
+export type NewChatCause = "closed_call" | Lost | "not_known";
 const waitVerdict = (step: Step, facts: WaitFacts, path: WaitPath | null): Verdict => {
   if (!step.sent) return notRun(step);
   if (facts.bashCalls > 1) return fail("bash_repeated");
   if (facts.bashCalls === 0) return noEvidence(step, verdict("not_seen", "no_wait_call"));
-  if (facts.calls.some(call => call.answer === "declined")) return fail("call_declined");
+  if (path !== "new_chat" && facts.calls.some(call => call.answer === "declined")) return fail("call_declined");
+  const logged = facts.resultNotUsed || facts.processExited;
   if (!facts.word) {
     if (step.stop !== undefined) return verdict("not_proven", step.stop);
     if (path !== "new_chat") return noEvidence(step, fail("wrong_word"));
-    if (!facts.dropLogged) return fail("drop_not_logged");
+    if (!logged) return fail("drop_not_logged");
     return fail(facts.starts < 2 ? "no_new_chat" : "no_word_after_drop");
   }
   if (facts.bashRuns !== 1) return verdict("not_proven", "no_bash_run");
   if (path === null) return verdict("not_proven", "no_bridge_answer");
   if (path === "new_chat") {
-    if (!facts.dropLogged) return fail("drop_not_logged");
+    if (!logged) return fail("drop_not_logged");
     if (facts.starts !== 2) return fail("no_new_chat");
     return facts.waited >= facts.threshold ? noEvidence(step, pass) : fail("short_wait");
   }
@@ -182,10 +188,16 @@ const waitVerdict = (step: Step, facts: WaitFacts, path: WaitPath | null): Verdi
   const full = facts.calls.some(call => call.answer === "whole" && (call.millis ?? 0) >= facts.threshold);
   return full ? noEvidence(step, pass) : fail("short_wait");
 };
-export const judgeSmallWait = (step: Step, facts: WaitFacts): { readonly verdict: Verdict; readonly path: WaitPath | null } => {
+export const judgeSmallWait = (step: Step, facts: WaitFacts):
+  { readonly verdict: Verdict; readonly path: WaitPath | null; readonly newChatCause: NewChatCause | null } => {
   const has = (answer: Answer) => facts.calls.some(call => call.answer === answer);
-  const path = !step.sent ? null : has("dropped") ? "new_chat" : has("whole") || has("cut") ? "kept_open" : null;
-  return { verdict: waitVerdict(step, facts, path), path };
+  // The relay answers a call of a chat that it stops with a refusal. Its log then shows why the chat stopped.
+  const lost = !step.sent ? undefined : facts.calls.find(call => call.answer === "dropped" || call.lost !== undefined
+    || (call.answer === "declined" && (facts.resultNotUsed || facts.processExited)));
+  const path = lost !== undefined ? "new_chat" : step.sent && (has("whole") || has("cut")) ? "kept_open" : null;
+  const newChatCause = lost === undefined ? null : lost.lost ?? (facts.processExited ? "program_exited"
+    : facts.resultNotUsed && lost.answer === "dropped" && lost.stillRan === true ? "closed_call" : "not_known");
+  return { verdict: waitVerdict(step, facts, path), path, newChatCause };
 };
 export const judgeCleanup = (gone: boolean, removed: boolean): Verdict => !gone ? fail("process_stays") : removed ? pass : fail("chat_stays");
 export const judgeUpstream = (requests: number): Verdict => requests === 0 ? pass : fail("anthropic_request");

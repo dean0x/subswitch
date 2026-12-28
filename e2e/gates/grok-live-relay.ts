@@ -78,7 +78,7 @@ export async function probeRelay(options: {
   const guardContext = new AsyncLocalStorage<GuardFact | undefined>();
   /** The model name in the request of the client that started a chat. */
   const askContext = new AsyncLocalStorage<{ model?: unknown }>();
-  let anthropicRequests = 0, tokenRequests = 0, ownCallsUnmatched = 0, resultNotUsed = 0, version: string | null = null, outputBytes = 0;
+  let anthropicRequests = 0, tokenRequests = 0, ownCallsUnmatched = 0, resultNotUsed = 0, processExited = 0, version: string | null = null, outputBytes = 0;
   const logger: Logger = { log: (_level, code, fields) => {
     if (code === GROK_EVENTS.guardAllowed || code === GROK_EVENTS.guardRefused) {
       const fact = guardContext.getStore();
@@ -86,6 +86,7 @@ export async function probeRelay(options: {
     }
     if (code === GROK_EVENTS.ownCallUnmatched) ownCallsUnmatched++;
     if (code === GROK_EVENTS.resultNotUsed) resultNotUsed++;
+    if (code === GROK_EVENTS.processExited) processExited++;
     if (code === GROK_EVENTS.builtinToolBlocked) wire.relayBlocked();
     const index = modelChecks.length - 1, check = modelChecks[index];
     if (check === undefined || check.verdict !== "unconfirmed") return;
@@ -202,6 +203,7 @@ export async function probeRelay(options: {
   };
   return ok({ port: address.port, selected, modelChecks, version: () => version, anthropicRequests: () => anthropicRequests,
     tokenRequests: () => tokenRequests, ownCallsUnmatched: () => ownCallsUnmatched, resultNotUsed: () => resultNotUsed,
+    processExited: () => processExited,
     /** False if the program of this chat still runs after a short wait. */
     ended: (chat: number): Promise<boolean> => {
       const started = children.filter(child => child.folder !== undefined)[chat - 1];

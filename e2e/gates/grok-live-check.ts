@@ -11,7 +11,7 @@ import { judgeBridge, judgeEdit, judgeLarge, judgeModel, judgeOwn, judgeSlash, j
   type Outcome, type SLASH_COMMANDS, type Step, type Stopped, type Verdict } from "./grok-live-facts.js";
 import { checkTree, consumeGo, GO, isSha } from "./grok-live-go.js";
 import { absent, probeRelay } from "./grok-live-relay.js";
-import { closedCall, SMALL_COMMANDS, SMALL_ORDER, SMALL_ROWS, smallSteps, smallWait, type SmallScript } from "./grok-live-small.js";
+import { lostTurn, SMALL_COMMANDS, SMALL_ORDER, SMALL_ROWS, smallSteps, smallWait, type SmallScript } from "./grok-live-small.js";
 import { wireEvidence, type MethodGroup } from "./grok-live-wire.js";
 import type { FakeClientOptions } from "../../test/helpers/grok-live-fake-client.js";
 import type { GrokFakeStep } from "../../test/helpers/grok-fake-acp.js";
@@ -229,6 +229,7 @@ async function run(options: RunOptions) {
     const longWait = !small ? undefined : smallWait({ sent: wait.length > 0, ended: wait.at(-1)?.ended === true, stop: why }, wait, {
       word: fixture !== undefined && replies.get("wait")?.text.includes(fixture.word) === true,
       bash: client?.bashUse() ?? { calls: 0, runs: 0 }, starts: counts.starts, resultNotUsed: relay?.resultNotUsed() ?? 0,
+      processExited: relay?.processExited() ?? 0,
       waited: waited.get("wait") ?? 0, threshold: times.threshold });
     const shared = { anthropic, cleanup: cleaned };
     const verdicts: Partial<Record<Row, Verdict>> = longWait !== undefined ? {
@@ -257,7 +258,7 @@ async function run(options: RunOptions) {
     const newChat = longWait?.report.waitPath === "new_chat";
     /** What keeps the whole check from a pass, next to a stop of the run. */
     const blockers = [...judged.flatMap(([name, row]) => row.result === "pass" ? [] : [name]),
-      ...(turns.every(turn => turn.exact !== null || (newChat && closedCall(turn))) ? [] : ["turn_usage"]),
+      ...(turns.every(turn => turn.exact !== null || (newChat && lostTurn(turn))) ? [] : ["turn_usage"]),
       ...(turns.every(turn => turn.keys.length === 0 || turn.keys.includes(wire.models.get(turn.chat)?.requested() ?? "")) ? [] : ["turn_model"]),
       ...(relay?.version() == null ? ["program_version"] : [])];
     const labelOf = (index: number) => spans.findLast(span => span.from <= index)?.name ?? "other";
