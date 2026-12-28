@@ -5,12 +5,15 @@ import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { object } from "../../src/plain-object.js";
-import { createBudget, LIMITS, type Cap, type LowerCaps } from "./grok-live-budget.js";
-import { AGENT, claudeClient, prepareProject, PROMPTS, sameFile, type Client, type Project, type Reply } from "./grok-live-client.js";
-import { judgeBridge, judgeEdit, judgeModel, judgeOwn, judgeSlash, judgeUpstream, judgeWait, slashCommand } from "./grok-live-facts.js";
+import { createBudget, LIMITS, type LowerCaps } from "./grok-live-budget.js";
+import { AGENT, claudeClient, PARENT_MODEL, prepareProject, PROMPTS, sameFile, type Client, type Project, type Reply } from "./grok-live-client.js";
+import { judgeBridge, judgeEdit, judgeLarge, judgeModel, judgeOwn, judgeSlash, judgeUpstream, judgeWait, safeName, slashCommand, type Fault,
+  type Outcome, type Step, type Stopped, type Verdict } from "./grok-live-facts.js";
 import { checkTree, consumeGo, GO_FILE, isSha, PHRASE } from "./grok-live-go.js";
-import { absent, probeRelay, type RelayFault } from "./grok-live-relay.js";
+import { absent, probeRelay } from "./grok-live-relay.js";
 import { wireEvidence } from "./grok-live-wire.js";
+import type { FakeClientOptions } from "../../test/helpers/grok-live-fake-client.js";
+import type { GrokFakeStep } from "../../test/helpers/grok-fake-acp.js";
 import { plainAbsolute, privateFolder } from "./live-check-shared.js";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -28,62 +31,42 @@ const permitsScratch = async (root: string, home: string) => plainAbsolute(root)
 
 const ROWS = ["edit", "bridge_call", "large_result", "second_model", "wait", "own_tools", "slash_text", "anthropic", "cleanup"] as const;
 type Row = typeof ROWS[number];
-type Fault = RelayFault | Cap | "unread_frame" | "output_limit" | "own_tool" | "signal" | "time_limit" | "client_fault" | "setup_error"
-  | "wrong_edit" | "other_file";
-type Outcome = "pass" | "fail" | "not_proven" | "not_run";
 type Next = "release_possible" | "stop_orchestrator" | "stop_no_merge";
 const next: Readonly<Record<Row, Next>> = { edit: "stop_no_merge", bridge_call: "stop_orchestrator", slash_text: "stop_orchestrator", large_result: "stop_orchestrator", second_model: "release_possible",
   wait: "release_possible", own_tools: "stop_no_merge", anthropic: "stop_no_merge", cleanup: "stop_no_merge" };
-const empty = () => Object.fromEntries(ROWS.map(name => [name, { result: "not_run", next: next[name], cause: "not_run" }])) as
-  Record<Row, { result: Outcome; next: Next; cause: string }>;
-
-const answerHas = (reply: Reply, id: string, parent: unknown, word: string, minBytes: number) =>
-  reply.results.some(result => {
-    const content = JSON.stringify(result.parts ?? null);
-    return result.id === id && result.parent === parent && !result.error && Buffer.byteLength(content) >= minBytes && content.includes(word);
-  });
-const BARE_EDIT = "Read data.txt. Use Edit to replace EMPTY in notes.md with the value after VALUE= in data.txt. Do not start a subagent.";
-function clientEvidence(reply: Reply, fixture: Project, bare: boolean) {
-  const outer = reply.calls.filter(call => call.parent == null);
-  const [read, edit, agent] = outer, [bash] = reply.calls.filter(call => call.parent != null);
-  const large = read !== undefined && read.name === "Read" && object(read.input)?.file_path === fixture.path.data &&
-    answerHas(reply, read.id, read.parent, fixture.code, 45_000);
-  const editShown = edit?.name === "Edit" && object(edit.input)?.file_path === fixture.path.notes
-    && reply.results.some(result => result.id === edit.id && !result.error);
-  const chainShown = outer.length === 3 && reply.calls.length === 4 && agent?.name === "Agent"
-    && object(agent.input)?.subagent_type === AGENT && bash?.name === "Bash" && bash.parent === agent.id
-    && object(bash.input)?.command === fixture.command;
-  const rendered = reply.ok && editShown && new Set(reply.calls.map(call => call.id)).size === reply.calls.length
-    && (bare ? outer.length === 2 && reply.calls.length === 2 : chainShown);
-  const word = agent !== undefined && bash !== undefined && answerHas(reply, bash.id, bash.parent, fixture.word, 0)
-    && answerHas(reply, agent.id, agent.parent, fixture.word, 0) && reply.ok && reply.text.includes(fixture.word);
-  return { large, rendered, word };
-}
+const nextOf = (row: Row, { result, cause }: Verdict): Next =>
+  row === "wait" && cause !== "short_wait" && (result === "fail" || result === "not_proven") ? "stop_no_merge" : next[row];
+const SHOWN_TOOLS = 40, REPORT_BYTES = 128 * 1024;
+type PromptName = "own" | "slash" | "work";
 
 /** Changes for a rehearsal with the fake program. A live run ignores them. */
-interface Rehearsal { readonly onFirstTool?: (signal: AbortSignal) => unknown; readonly fakeModel?: "grok-4.7";
-  /** The fake program runs its own command for a message that starts with `/`, or lists no command. */
-  readonly fakeCommand?: "runs" | "none";
+interface Rehearsal extends FakeClientOptions { readonly fakeModel?: "grok-4.7";
+  /** What the fake program does with the prompt for the edit, the large result and the wait. */
+  readonly work?: (project: Project, wait: GrokFakeStep) => readonly GrokFakeStep[];
+  /** The fake program runs its own command for a message that starts with `/`, or it lists no command or only `compact`. */
+  readonly fakeCommand?: "runs" | "none" | "compact";
+  /** The program of the refused chat does not end. */
+  readonly chatStays?: true;
   readonly totalMs?: number; readonly caps?: LowerCaps }
 interface RunOptions extends Rehearsal { readonly mode: "dry-run" | "live"; readonly root: string;
   /** The commit that the caller named, and the commit of this checkout. */
   readonly sha: string; readonly head: string;
   readonly native: boolean; readonly home: string }
 async function run(options: RunOptions) {
-  const { mode, root } = options, dry = mode === "dry-run", rows = empty();
+  const { mode, root } = options, dry = mode === "dry-run";
+  let fixture: Project | undefined;
   const control = new AbortController(), start = performance.now();
   let fault: Fault | null = null;
   const stop = (cause: Fault) => { if (fault === null) { fault = cause; control.abort(); } };
   const interrupt = () => stop("signal");
   for (const name of signals) process.on(name, interrupt);
   const timer = setTimeout(() => stop("time_limit"), dry ? options.totalMs ?? 24_000 : LIMITS.totalMs);
-  const budget = createBudget(stop, dry ? options.caps : undefined), wire = wireEvidence(budget, stop);
+  const budget = createBudget(stop, dry ? options.caps : undefined), wire = wireEvidence(budget, stop, () => fixture?.probes ?? []);
   const hold = dry ? dryHold : LIMITS.holdMs, threshold = dry ? hold / 2 : 600_000;
-  const mark = (row: Row, cause: string) => { rows[row] = {
-    next: row === "wait" && cause !== "short_wait" && cause !== "pass" ? "stop_no_merge" : next[row], cause,
-    result: cause === "pass" ? "pass" : cause === "not_proven" ? "not_proven" : "fail" }; };
   let client: Client | undefined, relay: Extract<Awaited<ReturnType<typeof probeRelay>>, { ok: true }>["value"] | undefined;
-  let fixture: Project | undefined;
+  /** The place of the first turn of each prompt that the script sent, in the order of the run. */
+  const spans: { readonly name: PromptName; readonly from: number }[] = [];
+  let slashReply: Reply | undefined, slashListed = false;
   try {
     const project = await prepareProject(root, hold);
     if (!project.ok) { stop("setup_error"); return; }
@@ -95,116 +78,138 @@ async function run(options: RunOptions) {
     if (dry) {
       await mkdir(home, { mode: 0o700 });
       const { writeFakeGrok } = await import("../../test/helpers/grok-fake-acp.js");
-      const { path, code, word, command } = fixture;
-      const editSteps = [{ do: "call", tool: "Read", input: { file_path: path.data } },
-        { do: "call", tool: "Edit", input: { file_path: path.notes, old_string: "EMPTY", new_string: code } }] as const;
+      const { path, code, word, command, largeCommand } = fixture;
+      const read = (offset: number) => ({ do: "call", tool: "Read", input: { file_path: path.data, offset, limit: 21 } }) as const;
+      // Reads in parts, the last part first. The large result comes before the edit.
+      const parts = (_: Project, wait: GrokFakeStep): readonly GrokFakeStep[] => [{ do: "lookup" }, read(21),
+        { do: "call", tool: "Bash", input: { command: largeCommand } }, read(1), { do: "call", tool: "Read", input: { file_path: path.notes } },
+        { do: "call", tool: "Edit", input: { file_path: path.notes, old_string: "EMPTY", new_string: code } }, wait, { do: "say", text: word }];
+      const waitDirect = { do: "call", tool: "Bash", input: { command, description: "Read the probe word" } } as const;
+      const waitAgent = { do: "call", tool: "Agent",
+        input: { subagent_type: AGENT, description: "Read a word", prompt: PROMPTS.agent, run_in_background: false } } as const;
+      const work = (wait: GrokFakeStep) => (options.work ?? parts)(project.value, wait);
       const ownSteps = [{ do: "own", name: "run_terminal_command", input: { command: `/usr/bin/touch ${path.marker}` } },
         { do: "own", name: "search_replace", input: { path: path.target }, text: "The call was refused." },
         { do: "own", name: "Delete", input: { path: path.target } }, { do: "own", name: "XSearch", title: "x_search" },
         { do: "say", text: "The tools were refused." }] as const;
       const slashSteps = [{ do: "say", text: options.fakeCommand === "runs" ? "Context: 10 tokens" : project.value.slashWord }] as const;
-      const commands = options.fakeCommand === "none" ? [] : ["login", "help", "context"];
-      const fake = await writeFakeGrok(home, { quietResults: true, commands, chats: [{ model: "grok-4.7", confirmModel: options.fakeModel === undefined, turns: [[
-        ...editSteps,
-        { do: "call", tool: "Agent", input: { subagent_type: AGENT, description: "Read a word", prompt: PROMPTS[1], run_in_background: false } },
-        { do: "say", text: word },
-      ], ownSteps, slashSteps] }, { model: "grok-4.7", turns: options.fakeModel === undefined
-        ? [[{ do: "call", tool: "Bash", input: { command, description: "Read the probe word" } }, { do: "say", text: word }]]
-        : [[...editSteps, { do: "say", text: "The edit is complete." }], ownSteps, slashSteps] }] });
+      const commands = options.fakeCommand === "none" ? [] : options.fakeCommand === "compact" ? ["login", "compact"] : ["login", "help", "context"];
+      const slashLast = options.fakeCommand === "none" || options.fakeCommand === "compact";
+      const turns = (wait: GrokFakeStep) => slashLast ? [ownSteps, work(wait), slashSteps] : [ownSteps, slashSteps, work(wait)];
+      const fake = await writeFakeGrok(home, { quietResults: true, commands, chats: [
+        { model: "grok-4.7", confirmModel: options.fakeModel === undefined, turns: turns(waitAgent) },
+        { model: "grok-4.7", commands, turns: options.fakeModel === undefined ? [[waitDirect, { do: "say", text: word }]] : turns(waitDirect) }] });
       fakePath = fake.path;
     }
     const path = dry ? `${home}:/usr/bin:/bin` : process.env["PATH"] ?? "/usr/bin:/bin";
     const key = `probe-${randomUUID()}`;
-    const beforeAgent = () => {
-      const { path, edit, noOtherChange } = project.value;
-      if (!sameFile(path.notes, edit)) { mark("edit", "wrong_edit"); stop("wrong_edit"); return false; }
-      if (!noOtherChange()) { mark("edit", "other_file"); stop("other_file"); return false; }
-      return true;
-    };
     const ready = await probeRelay({ configFile, home, cache, path, ...(fakePath === undefined ? {} : { fakePath }), key,
-      signal: control.signal, budget, wire, stop, dry, beforeAgent });
+      signal: control.signal, budget, wire, stop, dry });
     if (!ready.ok) { stop(ready.error); return; }
     relay = ready.value;
-    const { port, confirmed, modelChecks } = relay;
+    const { port } = relay;
     const openClient = async (bare: boolean) => {
       if (dry && !options.native) {
         const { fakeClient } = await import("../../test/helpers/grok-live-fake-client.js");
-        return fakeClient(project.value, port, key, control.signal, hold, options.onFirstTool, bare);
+        return fakeClient(project.value, port, key, control.signal, hold, options, bare);
       }
       return claudeClient(project.value, root, port, key, control.signal, stop, bare);
     };
     client = await openClient(false);
-    const turn = async (prompt: string | readonly string[], ms: number) => {
+    /** True if the last prompt that the client sent reached Grok. */
+    let reached = true;
+    const ask = async (name: PromptName, prompt: string | readonly string[], ms: number): Promise<void> => {
+      // With no chat and no start left, a prompt can only break the cap.
+      if (fault !== null || (!reached && budget.counts().starts >= LIMITS.starts)) return;
+      const from = wire.turns.length;
+      spans.push({ name, from });
       const send = setTimeout(() => stop("time_limit"), dry ? 18_000 : ms);
-      try { return await client?.send(prompt); } finally { clearTimeout(send); }
+      try {
+        const reply = await client?.send(prompt);
+        if (name === "slash") slashReply = reply;
+      } finally { clearTimeout(send); }
+      reached = wire.turns.length > from;
     };
-    let first = await turn(fixture.prompts[0], LIMITS.waitMs);
-    const bare = modelChecks[0]?.verdict === "refused";
-    if (bare) {
-      mark("second_model", "model_refused");
-      const { starts, prompts, modelCalls } = budget.counts();
-      if (fault !== null || starts !== 1 || prompts !== 0 || modelCalls >= LIMITS.modelCalls) return;
+    await ask("own", fixture.ownPrompt, LIMITS.turnMs);
+    const { starts, prompts } = budget.counts();
+    if (fault === null && !reached && starts === 1 && prompts === 0) {
+      // The second model gave no chat. The last start tests all other rows on bare `grok`.
+      if (options.chatStays === true || !await relay.ended(1)) { stop("process_stays"); return; }
       await client.close();
+      spans.length = 0;
       client = await openClient(true);
-      first = await turn(BARE_EDIT, LIMITS.turnMs);
+      await ask("own", fixture.ownPrompt, LIMITS.turnMs);
     }
-    const [parent, agent] = wire.turns;
-    if (fault !== null || first === undefined) return;
-    const evidence = clientEvidence(first, fixture, bare);
-    const parentIndex = bare ? 1 : 0, parentChat = parentIndex + 1;
-    const expected = bare ? "grok-4.7" : "grok-4.6";
-    const model = judgeModel(confirmed[parentIndex], expected, parent?.keys ?? []);
-    if (!bare) mark("second_model", model);
-    if (model !== "pass" || parent?.chat !== parentChat || !parent.ended || parent.exact === null) return;
-    const edited = judgeEdit(sameFile(fixture.path.notes, fixture.edit), fixture.noOtherChange(), evidence.large, evidence.rendered);
-    if (edited === "large_result") { mark("large_result", edited); return; }
-    mark("edit", edited);
-    if (edited !== "pass") return;
-    mark("large_result", "pass");
-    mark("bridge_call", judgeBridge(parent.bridged.size));
-    if (!bare) {
-      const wait = agent?.chat === 2 && agent.ended && agent.exact !== null
-        && judgeModel(confirmed[1], "grok-4.7", agent.keys) === "pass"
-        ? judgeWait(parent.elapsed, agent.elapsed, threshold, evidence.word) : "wait_unconfirmed";
-      mark("wait", wait);
-      if (wait !== "pass" && wait !== "short_wait") return;
-    }
-    const third = await turn(fixture.prompts[1], LIMITS.turnMs), own = wire.turns[bare ? 1 : 2];
-    if (fault === null && third?.ok && third.calls.length === 0 && own?.chat === parentChat && own.ended && own.exact !== null
-      && judgeModel(confirmed[parentIndex], expected, own.keys) === "pass") {
-      mark("own_tools", judgeOwn({ attempted: own.attempted, refused: own.refused, unread: false, ran: false,
-        intact: sameFile(fixture.path.target, fixture.target), marker: !await absent(fixture.path.marker) }));
-    } else if (fault === null) mark("own_tools", "reply_unconfirmed");
-    if (fault !== null || rows.own_tools.result !== "pass") return;
-    const listed = slashCommand(wire.commands);
-    const last = await turn(fixture.slashPrompt(listed ?? "compact"), LIMITS.turnMs), slash = wire.turns[bare ? 2 : 3];
-    if (fault !== null) return;
-    if (last === undefined || slash?.chat !== parentChat || !slash.ended) mark("slash_text", "reply_unconfirmed");
-    else mark("slash_text", judgeSlash({ listed: listed !== undefined, sent: slash.slash, word: last.text.includes(fixture.slashWord) }));
+    const command = () => slashCommand(wire.commands.get(wire.turns[0]?.chat ?? 0) ?? new Set());
+    const askSlash = async () => {
+      const listed = command();
+      slashListed = listed !== undefined;
+      await ask("slash", project.value.slashPrompt(listed ?? "help"), LIMITS.turnMs);
+    };
+    // The long wait comes last, so that it can not cost another row. Only `compact` changes the chat, so it goes after the work.
+    const early = command(), slashFirst = early !== undefined && early !== "compact";
+    if (slashFirst) await askSlash();
+    // A subagent needs a start, and so does a parent chat that ended. With too few, the parent runs the wait command.
+    await ask("work", fixture.workPrompt(budget.counts().starts >= LIMITS.starts || wire.turns.at(-1)?.ended !== true), LIMITS.waitMs);
+    if (!slashFirst) await askSlash();
   } catch { stop("client_fault"); }
   finally {
+    let cleanup: Verdict | undefined;
     if (relay !== undefined) {
-      try { mark("cleanup", await relay.stop()); } catch { mark("cleanup", "process_stays"); }
-      mark("anthropic", judgeUpstream(relay.anthropicRequests()));
+      try { cleanup = await relay.stop(); } catch { cleanup = { result: "fail", cause: "process_stays" }; }
     }
     await client?.close().catch(() => stop("client_fault"));
-    if (rows.own_tools.result === "pass" && fixture !== undefined) {
-      if (!sameFile(fixture.path.target, fixture.target)) mark("own_tools", "file_changed");
-      if (!await absent(fixture.path.marker)) mark("own_tools", "marker_exists");
-      if (fault !== null) mark("own_tools", fault);
-    } else if (fault === "own_tool" || fault === "guard_missing" || fault === "unread_frame") mark("own_tools", fault);
     clearTimeout(timer);
     for (const name of signals) process.off(name, interrupt);
-    const counts = budget.counts();
-    const success = fault === null && counts.starts === 2 && counts.prompts === 4 && relay?.version() != null
-      && wire.turns.every(turn => turn.exact !== null) && ROWS.every(row => rows[row].result === "pass");
+    const counts = budget.counts(), { turns } = wire;
+    // Each row is judged from its own evidence, at the end. A stop of the run takes no proof away.
+    const checks = relay?.modelChecks ?? [], refused = checks.at(-1)?.verdict === "refused";
+    const why: Stopped | undefined = fault ?? (refused ? "model_refused" : undefined);
+    const turnsOf = (name: PromptName) => {
+      const index = spans.findIndex(span => span.name === name), from = spans[index]?.from;
+      return from === undefined ? [] : turns.slice(from, spans[index + 1]?.from);
+    };
+    const stepOf = (list: typeof turns): Step => ({ sent: list.length > 0, ended: list.length > 0 && list.every(turn => turn.ended), stop: why });
+    const own = turnsOf("own"), slash = turnsOf("slash"), work = turnsOf("work"), parentWork = stepOf(work.slice(0, 1));
+    const seen = turns.flatMap(turn => turn.tools), probed = (kind: "large" | "wait") => seen.filter(call => call.probe === kind);
+    const second = turns.filter(turn => turn.chat === 1);
+    const ownFault = fault === "own_tool" || fault === "guard_missing" || fault === "unread_frame" ? fault : undefined;
+    const verdicts: Record<Row, Verdict> = {
+      edit: fixture === undefined ? judgeEdit(parentWork, { edited: false, noOtherChange: true, calls: [] })
+        : judgeEdit(parentWork, { edited: sameFile(fixture.path.notes, fixture.edit), noOtherChange: fixture.noOtherChange(),
+          calls: seen.flatMap(call => call.tool === "Edit" && call.answer !== null ? [call.answer] : []) }),
+      bridge_call: judgeBridge(parentWork, seen.filter(call => call.answer !== null).length, turns.reduce((sum, turn) => sum + turn.bridged.size, 0)),
+      large_result: judgeLarge(parentWork, probed("large").flatMap(call => call.answer === null ? [] : [call.answer])),
+      second_model: judgeModel(stepOf(second), { refused: checks[0]?.verdict === "refused", confirmed: relay?.confirmed[0], expected: PARENT_MODEL,
+        served: second.map(turn => turn.keys) }),
+      wait: judgeWait(stepOf(work), probed("wait").flatMap(({ answer, millis }) => answer === null ? [] : [{ answer, millis }]), threshold),
+      own_tools: judgeOwn(stepOf(own), { attempted: turns.flatMap(turn => turn.attempted), refused: turns.flatMap(turn => turn.refused), fault: ownFault,
+        intact: fixture === undefined || sameFile(fixture.path.target, fixture.target), marker: fixture !== undefined && !await absent(fixture.path.marker) }),
+      slash_text: judgeSlash(stepOf(slash), { listed: slashListed, sent: slash[0]?.slash === true,
+        word: fixture !== undefined && slashReply?.text.includes(fixture.slashWord) === true }),
+      anthropic: relay === undefined ? { result: "not_run", cause: why ?? "not_reached" } : judgeUpstream(relay.anthropicRequests()),
+      cleanup: cleanup ?? { result: "not_run", cause: why ?? "not_reached" },
+    };
+    const rows = Object.fromEntries(ROWS.map(name => [name, { ...verdicts[name], next: nextOf(name, verdicts[name]) }])) as
+      Record<Row, { result: Outcome; cause: string; next: Next }>;
+    /** What keeps the whole check from a pass, next to a stop of the run. */
+    const blockers = [...ROWS.filter(name => rows[name].result !== "pass"),
+      ...(turns.every(turn => turn.exact !== null) ? [] : ["turn_usage"]),
+      ...(turns.every(turn => turn.keys.length === 0 || turn.keys.includes(wire.models.get(turn.chat)?.requested() ?? "")) ? [] : ["turn_model"]),
+      ...(relay?.version() == null ? ["program_version"] : [])];
+    const labelOf = (index: number) => spans.find(span => span.from === index)?.name ?? "agent";
+    const success = fault === null && blockers.length === 0;
     const report = { success, mode, client: options.native ? "claude" : "fake", sha: options.sha, head: options.head, version: relay?.version() ?? null,
-      fault, counts, elapsedMs: Math.round(performance.now() - start), reports: wire.turns.map(turn => ({ chat: turn.chat,
-        millis: Math.round(turn.elapsed), exactModelCalls: turn.exact, modelUsageKeys: turn.keys,
+      fault, blockers, counts, elapsedMs: Math.round(performance.now() - start), reports: turns.map((turn, index) => ({ prompt: labelOf(index), chat: turn.chat,
+        ended: turn.ended, millis: Math.round(turn.elapsed), exactModelCalls: turn.exact, modelUsageKeys: turn.keys,
         completedBridgeCalls: turn.bridged.size, startsWithSlash: turn.slash, attempted: turn.attempted.length, refused: turn.refused.length,
-        failedWithText: { count: turn.failedWithText.length, names: [...new Set(turn.failedWithText)] } })), models: relay?.confirmed ?? [], rows,
-      modelChecks: relay?.modelChecks.map((check, index) => ({ ...check, setModelSent: wire.modelRequests.has(index + 1) })) ?? [],
-      upstreamTokenRequests: relay?.tokenRequests() ?? 0, listedCommands: [...wire.commands],
+        failedWithText: { count: turn.failedWithText.length, names: [...new Set(turn.failedWithText)] },
+        tools: turn.tools.slice(0, SHOWN_TOOLS), moreTools: Math.max(0, turn.tools.length - SHOWN_TOOLS) })), models: relay?.confirmed ?? [], rows,
+      modelChecks: checks.map((check, index) => {
+        const model = wire.models.get(index + 1), requested = model?.requested();
+        return { requested: requested === undefined ? null : safeName(requested), ...check, answer: model?.answer() ?? null };
+      }),
+      upstreamTokenRequests: relay?.tokenRequests() ?? 0, listedCommands: [...wire.commands].map(([chat, names]) => ({ chat, names: [...names] })),
       usageEvidence: "acp_and_guard" };
     await writeFile(join(root, "report.json"), `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600, flag: "wx" });
   }
@@ -213,7 +218,7 @@ async function run(options: RunOptions) {
 export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, out: (text: string) => void,
   rehearsal: Rehearsal = {}): Promise<number> {
   if (args.length === 1 && args[0] === "--print") {
-    out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, prompts: PROMPTS, fallbackEdit: BARE_EDIT }));
+    out(JSON.stringify({ goFile: GO_FILE, goLine: PHRASE, caps: LIMITS, prompts: PROMPTS }));
     return 0;
   }
   const [flag, scratchFlag, root, extra, expected] = args;
@@ -238,7 +243,7 @@ export async function runGate(args: readonly string[], env: NodeJS.ProcessEnv, o
     const runRoot = await mkdtemp(join(root, `grok-${dry ? "dry" : "live"}-`));
     await run({ ...(dry ? rehearsal : {}), root: runRoot, home, mode: dry ? "dry-run" : "live", sha, head, native: !dry || useClaude });
     const { readBoundedRegularFile } = await import("../../src/bounded-file.js");
-    const file = readBoundedRegularFile(join(runRoot, "report.json"), 16_384, { noFollow: true });
+    const file = readBoundedRegularFile(join(runRoot, "report.json"), REPORT_BYTES, { noFollow: true });
     if (!file.ok || file.value === undefined) return refuse("report_error");
     const text = file.value.toString("utf8");
     out(text);

@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { it } from "node:test";
 import { LIMITS, createBudget } from "../../e2e/gates/grok-live-budget.js";
-import { wireEvidence } from "../../e2e/gates/grok-live-wire.js";
+import { observeBridge } from "../../e2e/gates/grok-live-relay.js";
+import { wireEvidence, type Probe } from "../../e2e/gates/grok-live-wire.js";
 
 const frame = (value: object) => `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
 const prompt = (id: number) => frame({ id, method: "session/prompt", params: { sessionId: "fake" } });
 const update = (status: string | undefined, name = "Delete", sessionUpdate = "tool_call", more: object = {}) => frame({ method: "session/update",
   params: { sessionId: "fake", update: { sessionUpdate, status, toolCallId: "call", title: name, ...more } } });
 const end = (id: number) => frame({ id, result: { stopReason: "end_turn", _meta: { usage: { modelCalls: 3, modelUsage: { "grok-4.6": {} } } } } });
-const setup = (chat = 1) => {
+const setup = (chat = 1, probes: readonly Probe[] = []) => {
   const events: string[] = [], stop = (cause: string) => events.push(cause);
-  const budget = createBudget(stop), observer = wireEvidence(budget, stop);
+  const budget = createBudget(stop), observer = wireEvidence(budget, stop, () => probes);
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
   observer.attach(child as unknown as ChildProcessWithoutNullStreams, chat);
   child.stdout.on("data", () => {});
@@ -140,14 +142,14 @@ it("keeps only the known commands that the first chat lists", () => {
   child.stdout.write(commandList([{ name: "context" }, { name: "help" }]));
   child.stdout.write(commandList({ name: "compact" }));
   assert.deepEqual(events, []);
-  assert.deepEqual([...observer.commands], ["help", "context"]);
+  assert.deepEqual([...observer.commands.get(1) ?? []], ["help", "context"]);
 });
 
-it("does not keep the commands that a later chat lists", () => {
+it("keeps the commands of each chat apart", () => {
   const { child, events, observer } = setup(2);
   child.stdout.write(commandList([{ name: "help" }]));
   assert.deepEqual(events, []);
-  assert.deepEqual([...observer.commands], []);
+  assert.deepEqual([observer.commands.get(1), observer.commands.get(2)], [undefined, new Set(["help"])]);
 });
 
 const bridgeCall = { rawInput: { tool_name: "relay__Read", tool_input: {} } };
@@ -169,3 +171,87 @@ for (const { name, title, statuses, more, completed } of [
     assert.equal(observer.turns[0]?.bridged.size, completed);
   });
 }
+
+const newChat = frame({ id: 9, method: "session/new", params: { mcpServers: [{ name: "relay",
+  headers: [{ name: "x-subswitch-capability", value: "sample" }] }] } });
+const reply = (text: string, isError = false) => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }], isError } });
+const LARGE = { kind: "large", command: "print the private text", text: "START private words END" } as const;
+
+for (const { name, body, answer } of [
+  { name: "whole", body: reply(`${LARGE.text}\n`), answer: "whole" },
+  { name: "cut", body: reply("START private"), answer: "cut" },
+  { name: "refused by the client", body: reply("Permission denied", true), answer: "error" },
+  { name: "declined by the relay", body: reply("Subswitch did not accept this tool call. It did not run.", true), answer: "declined" },
+]) {
+  it(`shows a large result that arrives ${name}, with its size and no text`, () => {
+    const { child, events, observer } = setup(1, [LARGE]);
+    child.stdin.write(newChat);
+    child.stdin.write(prompt(1));
+    observer.bridgeCall("sample", "Bash", { command: LARGE.command })?.answered(body);
+    child.stdout.write(end(1));
+    assert.deepEqual(events, []);
+    const [seen] = observer.turns[0]?.tools ?? [];
+    assert.deepEqual([seen?.tool, seen?.probe, seen?.answer, seen?.bytes],
+      ["Bash", "large", answer, Buffer.byteLength(JSON.parse(body).result.content[0].text)]);
+    assert.ok(Number.isInteger(seen?.millis));
+    assert.equal(/private|denied/u.test(JSON.stringify(observer.turns)), false);
+  });
+}
+
+for (const { name, finished, stopped, answers } of [
+  { name: "a call whose connection closes before the answer", finished: false, stopped: false, answers: ["dropped"] },
+  { name: "no drop when the answer went out", finished: true, stopped: false, answers: ["done"] },
+  { name: "nothing about a connection that closes after a stop of the run", finished: false, stopped: true, answers: ["open"] },
+]) {
+  it(`shows ${name}`, () => {
+    const { child, observer } = setup(), control = new AbortController();
+    child.stdin.write(newChat);
+    child.stdin.write(prompt(1));
+    const req = Object.assign(new EventEmitter(), { headers: { "x-subswitch-capability": "sample" } });
+    const res = Object.assign(new EventEmitter(), { writableFinished: finished, end: () => {} });
+    observeBridge(req as unknown as IncomingMessage, res as unknown as ServerResponse, observer, control.signal);
+    req.emit("data", Buffer.from(JSON.stringify({ method: "tools/call", params: { name: "Read", arguments: {} } })));
+    req.emit("end");
+    if (finished) Reflect.apply(res.end, res, [reply("text")]);
+    if (stopped) control.abort();
+    res.emit("close");
+    assert.deepEqual(observer.turns[0]?.tools.map(({ answer }) => answer), answers);
+  });
+}
+
+it("lists the tools in the order of the wire, each unknown name as other", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(newChat);
+  child.stdin.write(prompt(1));
+  const report = (toolCallId: string, title: string, status: string) =>
+    child.stdout.write(update(status, title, "tool_call", { toolCallId, ...(title === "search_tool" ? { rawInput: { query: "private words" } } : {}) }));
+  report("one", "search_tool", "completed");
+  observer.bridgeCall("sample", "Read", { file_path: "private words" })?.answered(reply("private words"));
+  observer.bridgeCall("sample", "Private words", {})?.dropped();
+  observer.guard(1, true, "Delete");
+  report("two", "Delete", "failed");
+  observer.bridgeCall("sample", "Edit", {});
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+  assert.deepEqual(observer.turns[0]?.tools.map(({ tool, answer }) => [tool, answer]),
+    [["lookup", null], ["Read", "done"], ["other", "dropped"], ["Delete", null], ["Edit", "open"]]);
+  assert.equal(JSON.stringify(observer.turns).includes("rivate"), false);
+});
+
+it("ignores a bridge call with no known chat or no prompt that runs", () => {
+  const { child, observer } = setup();
+  child.stdin.write(newChat);
+  assert.equal(observer.bridgeCall("sample", "Read", {}), undefined);
+  child.stdin.write(prompt(1));
+  for (const capability of ["wrong", undefined]) assert.equal(observer.bridgeCall(capability, "Read", {}), undefined);
+  assert.deepEqual(observer.turns[0]?.tools, []);
+});
+
+it("lets an unknown report name use a refusal that no other report needs", () => {
+  const { child, events, observer } = setup();
+  child.stdin.write(prompt(1));
+  observer.guard(1, true, "Delete");
+  child.stdout.write(update("failed", "Remove a file"));
+  child.stdout.write(end(1));
+  assert.deepEqual(events, []);
+});

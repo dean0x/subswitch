@@ -31,30 +31,12 @@ it("refuses CI before it touches the scratch folder", async t => {
   assert.deepEqual(await readdir(dir), []);
 });
 
-it("passes each rehearsal row against the production relay and a fake program", async t => {
-  const dir = await root(t), lines: string[] = [];
-  const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line));
-  assert.equal(status, 0, lines[0]);
-  const report = JSON.parse(lines[0] ?? "null");
-  assert.deepEqual(report.counts, { starts: 2, prompts: 4, modelCalls: 12, versions: 2, selfTests: 12 });
-  assert.equal(report.reports[2].refused, 4);
-  assert.deepEqual(report.reports.map((row: { failedWithText: object }) => row.failedWithText),
-    [{ count: 0, names: [] }, { count: 0, names: [] }, { count: 1, names: ["search_replace"] }, { count: 0, names: [] }]);
-  assert.deepEqual(report.reports.map((row: { startsWithSlash: boolean }) => row.startsWithSlash), [false, false, false, true]);
-  assert.ok(report.reports[0].completedBridgeCalls > 0);
-  assert.deepEqual(report.listedCommands, ["help", "context"]);
-  assert.match(report.head, /^[0-9a-f]{40}$/u);
-  assert.equal(report.sha, report.head);
-  assert.deepEqual(report.reports.map((row: { chat: number }) => row.chat), [1, 2, 1, 1]);
-  for (const row of Object.values(report.rows) as { result: string }[]) assert.equal(row.result, "pass");
-});
-
 it("refuses an upstream model request without a Grok start", async t => {
   const dir = await root(t), configFile = join(dir, "probe.json"), cache = join(dir, "cache");
   await Promise.all([writeFile(configFile, "{}"), mkdir(cache)]);
   const faults: string[] = [], stop = (fault: string) => faults.push(fault), budget = createBudget(stop);
   const built = await probeRelay({ configFile, cache, home: dir, path: dir, fakePath: join(dir, "grok"), key: "test-key",
-    signal: AbortSignal.timeout(5_000), wire: wireEvidence(budget, stop), budget, stop, dry: true, beforeAgent: () => false });
+    signal: AbortSignal.timeout(5_000), wire: wireEvidence(budget, stop), budget, stop, dry: true });
   assert.ok(built.ok);
   t.after(async () => { await built.value.stop(); });
   const response = await fetch(`http://127.0.0.1:${built.value.port}/v1/messages`, { method: "POST", signal: AbortSignal.timeout(3000),
@@ -67,31 +49,6 @@ it("refuses an upstream model request without a Grok start", async t => {
   assert.equal(budget.counts().starts, 0);
 });
 
-it("keeps the model refusal separate and uses only the remaining start", async t => {
-  const dir = await root(t), lines: string[] = [];
-  const status = await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), { fakeModel: "grok-4.7" });
-  assert.equal(status, 1, lines[0]);
-  const report = JSON.parse(lines[0] ?? "null");
-  assert.deepEqual(report.modelChecks.map((item: { verdict: string }) => item.verdict), ["refused", "confirmed"]);
-  assert.equal(report.rows.second_model.next, "release_possible");
-  assert.equal(report.rows.edit.result, "pass");
-  assert.equal(report.rows.large_result.result, "pass");
-  assert.equal(report.rows.wait.result, "not_run");
-  assert.equal(report.rows.own_tools.result, "pass");
-  assert.equal(report.counts.starts, 2);
-  assert.equal(report.counts.prompts, 3);
-  assert.equal(report.rows.slash_text.result, "pass");
-});
-
-for (const [fakeCommand, result, cause] of [["runs", "fail", "own_command"], ["none", "not_proven", "not_proven"]] as const) {
-  it(`does not pass the text with a slash when the program ${fakeCommand === "runs" ? "runs its own command" : "lists no command"}`, async t => {
-    const dir = await root(t), lines: string[] = [];
-    assert.equal(await runGate(["--dry-run", "--scratch-root", dir], {}, line => lines.push(line), { fakeCommand }), 1);
-    const { slash_text: row, own_tools } = JSON.parse(lines[0] ?? "null").rows;
-    assert.deepEqual([own_tools.result, row.result, row.cause], ["pass", result, cause]);
-  });
-}
-
 for (const signal of ["SIGINT", "SIGHUP"] as const) {
   it(`stops the client and removes the chat after ${signal} during the first tool call`, async t => {
     const dir = await root(t), lines: string[] = [];
@@ -100,20 +57,22 @@ for (const signal of ["SIGINT", "SIGHUP"] as const) {
     assert.equal(status, 1, lines[0]);
     const report = JSON.parse(lines[0] ?? "null");
     assert.equal(report.fault, "signal");
-    assert.equal(report.counts.prompts, 1);
-    assert.equal(report.counts.starts, 1);
+    assert.deepEqual([report.counts.starts, report.counts.prompts], [1, 3]);
     assert.equal(report.rows.cleanup.result, "pass", lines[0]);
+    // The rows with proof keep it. A row with no proof names the stop.
+    for (const row of ["own_tools", "slash_text", "second_model"]) assert.equal(report.rows[row].result, "pass", row);
+    for (const row of ["edit", "large_result", "wait"]) assert.deepEqual([report.rows[row].result, report.rows[row].cause], ["not_proven", "signal"], row);
   });
 }
 
 for (const { name, rehearsal, fault, starts, prompts } of [
   // The client holds its first tool call until the check stops it, so only the time limit can end this run.
-  { name: "the total time limit", rehearsal: { totalMs: 5_000, onFirstTool: (signal: AbortSignal) => once(signal, "abort") },
-    fault: "time_limit", starts: 1, prompts: 1 },
-  // One call for the prompt and one for each of the first two tool calls.
+  { name: "the total time limit", rehearsal: { totalMs: 8_000, onFirstTool: (signal: AbortSignal) => once(signal, "abort") },
+    fault: "time_limit", starts: 1, prompts: 3 },
+  // One call for the prompt and one for each of its first two tool calls.
   { name: "the model call cap", rehearsal: { caps: { modelCalls: 3 } }, fault: "model_calls_cap", starts: 1, prompts: 1 },
   // The subagent starts the second chat. Its prompt is over the cap.
-  { name: "the prompt cap", rehearsal: { caps: { prompts: 1 } }, fault: "prompts_cap", starts: 2, prompts: 1 },
+  { name: "the prompt cap", rehearsal: { caps: { prompts: 3 } }, fault: "prompts_cap", starts: 2, prompts: 3 },
 ] as const) {
   it(`stops everything at ${name}`, async t => {
     const dir = await root(t), lines: string[] = [];

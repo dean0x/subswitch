@@ -3,31 +3,53 @@ import { isRpcId, isToolReportLike, parseRpc, toolCallId } from "../../src/acp-r
 import { object, type ObjectValue } from "../../src/plain-object.js";
 import { grokProfile } from "../../src/grok-profile.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { ownToolName, safeName, SLASH_COMMANDS, spareRefusals } from "./grok-live-facts.js";
+import { clientToolName, ownToolName, safeName, SLASH_COMMANDS, spareRefusals, type Answer } from "./grok-live-facts.js";
+import { modelAnswerReader } from "./grok-live-model.js";
 
 type Budget = ReturnType<typeof createBudget>;
 type Stop = (cause: "unread_frame" | "output_limit" | "own_tool" | "guard_missing") => void;
 type Meter = ReturnType<Budget["begin"]>;
+/** A Bash command of the check with a known output. The output must arrive whole. */
+export interface Probe { readonly kind: "large" | "wait"; readonly command: string; readonly text: string }
+/** One tool call in the order of the wire. It has no input and no text. */
+export interface SeenTool { readonly tool: string; readonly probe: Probe["kind"] | null; bytes: number | null; millis: number | null; answer: Answer | null }
 export type Turn = { readonly chat: number; readonly at: number; readonly meter: Meter;
   elapsed: number; keys: string[]; exact: number | null; ended: boolean; readonly attempted: string[]; readonly refused: string[];
   /** The names of the own calls whose failed report had text. The text itself is not kept. */
   readonly failedWithText: string[];
   /** The calls of a client tool that a report ended as completed. */
   readonly bridged: Set<string>;
+  /** The client calls, the lookups and the own calls. The model call cap also bounds this list. */
+  readonly tools: SeenTool[];
   /** The text of the prompt starts with `/`. The text itself is not kept. */
   readonly slash: boolean };
 const toolName = (call: ObjectValue) => object(object(call._meta)?.["x.ai/tool"])?.name ?? call.title;
+const LOOKUP = "search_tool";
+export const CAPABILITY_HEADER = "x-subswitch-capability";
+const plainTool = (tool: string): SeenTool => ({ tool, probe: null, bytes: null, millis: null, answer: null });
 const startsWithSlash = (parts: unknown): boolean => {
   const text = Array.isArray(parts) ? object(parts[0])?.text : undefined;
   return typeof text === "string" && text.startsWith("/");
 };
 
-export const wireEvidence = (budget: Budget, stop: Stop) => {
+/** The text and the state of one JSON answer of the bridge. */
+const bridgeAnswer = (body: string): { readonly text: string; readonly failed: boolean } | undefined => {
+  let row: ObjectValue | undefined;
+  try { row = object(JSON.parse(body)); } catch { return undefined; }
+  const result = object(row?.result);
+  if (result === undefined) return { text: "", failed: true };
+  const parts = Array.isArray(result.content) ? result.content : [];
+  return { text: parts.map(part => object(part)?.text).filter(text => typeof text === "string").join("\n"), failed: result.isError === true };
+};
+const DECLINED = "Subswitch did not accept this tool call.";
+
+export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly Probe[] = () => []) => {
   const turns: Turn[] = [];
-  const modelRequests = new Set<number>();
+  const models = new Map<number, ReturnType<typeof modelAnswerReader>>();
+  const capabilities = new Map<string, number>();
   const running = new Map<number, Turn>();
-  /** The commands of Grok itself that the first chat listed, only names of the fixed list. */
-  const commands = new Set<string>();
+  /** The commands of Grok itself that each chat listed, only names of the fixed list. */
+  const commands = new Map<number, Set<string>>();
   const guard = (chat: number | undefined, refused: boolean, name: unknown) => {
     const turn = chat === undefined ? undefined : running.get(chat);
     if (turn === undefined) { stop("guard_missing"); return; }
@@ -35,21 +57,48 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
     budget.decision(turn.meter);
   };
 
-  const attach = (child: ChildProcessWithoutNullStreams, chat: number) => {
+  /** A call that the program sent to the bridge. Undefined: the call belongs to no prompt that runs. */
+  const bridgeCall = (capability: unknown, name: unknown, input: unknown) => {
+    const chat = typeof capability === "string" ? capabilities.get(capability) : undefined;
+    const turn = chat === undefined ? undefined : running.get(chat);
+    if (turn === undefined) return undefined;
+    const command = name === "Bash" ? object(input)?.command : undefined;
+    const probe = probes().find(item => item.command === command), at = performance.now();
+    const seen: SeenTool = { tool: clientToolName(name), probe: probe?.kind ?? null, bytes: null, millis: null, answer: "open" };
+    turn.tools.push(seen);
+    return {
+      answered: (body: string): void => {
+        const answer = bridgeAnswer(body);
+        if (answer === undefined) return;
+        seen.bytes = Buffer.byteLength(answer.text);
+        seen.millis = Math.round(performance.now() - at);
+        seen.answer = answer.failed ? answer.text.startsWith(DECLINED) ? "declined" : "error"
+          : probe === undefined ? "done" : answer.text.includes(probe.text) ? "whole" : "cut";
+      },
+      dropped: (): void => { seen.answer = "dropped"; },
+    };
+  };
+
+  const attach = (child: ChildProcessWithoutNullStreams, chat: number, asked?: string) => {
+    const model = modelAnswerReader(asked);
+    models.set(chat, model);
     const calls = new Map<string, { parts: ObjectValue; failed: boolean; own: string | undefined }>();
     const seen = new Set<string>();
     const partial = grokProfile.client.partialCalls;
     let id: unknown, foreign = "", bridge = "", ended = false;
     const receive = (row: ObjectValue) => {
+      model.received(row);
       const active = running.get(chat);
       if (row.method === "session/update") {
         const params = object(row.params), update = object(params?.update);
         if (update === undefined || typeof update.sessionUpdate !== "string") { stop("unread_frame"); return; }
         const kind = update.sessionUpdate;
-        if (kind === "available_commands_update" && chat === 1 && Array.isArray(update.availableCommands)) {
+        if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
           for (const item of update.availableCommands) {
             const name = object(item)?.name;
-            if (SLASH_COMMANDS.some(known => known === name)) commands.add(String(name));
+            if (!SLASH_COMMANDS.some(known => known === name)) continue;
+            const names = commands.get(chat) ?? new Set<string>();
+            commands.set(chat, names.add(String(name)));
           }
         }
         if (!isToolReportLike(kind)) return;
@@ -66,6 +115,8 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
         const named = classification !== "client" && toolName(parts) !== undefined && !partial.awaitsInput(parts, bridge);
         const own = prior?.own ?? (named ? ownToolName(toolName(parts)) : undefined);
         calls.set(key, { parts, failed, own });
+        if (own !== undefined && prior?.own === undefined) active.tools.push(plainTool(own));
+        else if (prior === undefined && toolName(parts) === LOOKUP) active.tools.push(plainTool("lookup"));
         if (classification === "client" && own === undefined) {
           // A lookup of tools has the same class, but it calls no client tool.
           if (update.status === "completed" && grokProfile.client.bridgeTool(parts, bridge) !== undefined) active.bridged.add(key);
@@ -118,25 +169,28 @@ export const wireEvidence = (budget: Budget, stop: Stop) => {
     const write = child.stdin.write.bind(child.stdin);
     child.stdin.write = (chunk: string | Uint8Array, ...args: unknown[]) => {
       const row = parseRpc(Buffer.from(chunk)), params = object(row?.params);
+      if (row !== undefined) model.sent(row);
       if (row?.method === "session/new") {
         const servers = params?.mcpServers;
-        const name = Array.isArray(servers) ? object(servers[0])?.name : undefined;
-        if (typeof name !== "string") { stop("unread_frame"); return false; }
-        bridge = name;
+        const server = Array.isArray(servers) ? object(servers[0]) : undefined;
+        if (typeof server?.name !== "string") { stop("unread_frame"); return false; }
+        bridge = server.name;
+        const headers = Array.isArray(server.headers) ? server.headers.map(object) : [];
+        const capability = headers.find(header => header?.name === CAPABILITY_HEADER)?.value;
+        if (typeof capability === "string") capabilities.set(capability, chat);
       }
-      if (row?.method === "session/set_model") modelRequests.add(chat);
       if (row?.method === "session/prompt") {
         if (running.has(chat) || typeof params?.sessionId !== "string" || !isRpcId(row.id)) { stop("unread_frame"); return false; }
         const meter = budget.begin();
         if (meter === undefined) return false;
         ended = false; calls.clear(); id = row.id; foreign = params.sessionId;
         const turn: Turn = { chat, at: performance.now(), meter, elapsed: 0, keys: [], exact: null, ended: false, attempted: [], refused: [],
-          failedWithText: [], bridged: new Set(), slash: startsWithSlash(params.prompt) };
+          failedWithText: [], bridged: new Set(), tools: [], slash: startsWithSlash(params.prompt) };
         running.set(chat, turn);
         turns.push(turn);
       }
       return Reflect.apply(write, child.stdin, [chunk, ...args]) === true;
     };
   };
-  return { attach, guard, turns, modelRequests, commands };
+  return { attach, guard, bridgeCall, turns, models, commands };
 };

@@ -1,74 +1,79 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { object } from "../../src/plain-object.js";
 import { AGENT, CHILD, PARENT, PROMPTS, type Client, type Project, type Reply } from "../../e2e/gates/grok-live-client.js";
+import { CLIENT_TOOLS } from "../../e2e/gates/grok-live-facts.js";
 import { readCapped } from "../../e2e/gates/live-check-shared.js";
 
+const MAX_STEPS = 40;
 const user = (content: unknown) => ({ role: "user", content });
 const assistant = (content: unknown) => ({ role: "assistant", content });
-const answer = (id: string, content: string) => ({ type: "tool_result", tool_use_id: id, content });
-const tools = (names: string[]) => names.map(name => ({ name, input_schema: { type: "object", properties: {} } }));
+const tools = (names: readonly string[]) => names.map(name => ({ name, input_schema: { type: "object", properties: {} } }));
+interface Answer { readonly text: string; readonly refused?: true }
+
+export interface FakeClientOptions {
+  /** Runs before the client answers its first tool call. */
+  readonly onFirstTool?: (signal: AbortSignal) => unknown;
+  /** Give only the start of the large result, as Claude Code does above its limit. */
+  readonly cutsLarge?: true;
+}
+
+/** A stand-in for Claude Code. It runs the calls in the order of the model, whatever their number. */
 export const fakeClient = (project: Project, port: number, key: string, signal: AbortSignal, holdMs: number,
-  onFirstTool?: (signal: AbortSignal) => unknown, bare = false): Client => {
-  const model = bare ? CHILD : PARENT;
+  options: FakeClientOptions = {}, bare = false): Client => {
   const history: object[] = [];
-  const request = async (model: string, messages: readonly object[], names: string[]) => {
+  let used = false;
+  const request = async (model: string, messages: readonly object[], names: readonly string[]) => {
     const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, { signal, method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify({ model, messages, tools: tools(names), max_tokens: 256, stream: false }) });
     const body = object(JSON.parse(await readCapped(response, 1_000_000)));
-    const content = Array.isArray(body?.content) ? body.content : [];
-    return { ok: response.ok, content, stop: body?.stop_reason };
+    return { ok: response.ok, content: Array.isArray(body?.content) ? body.content.map(object) : [], stop: body?.stop_reason };
   };
-  const send = async (text: string | readonly string[]): Promise<Reply> => {
-    const calls: Reply["calls"][number][] = [], results: Reply["results"][number][] = [];
-    const names = bare ? ["Read", "Edit"] : ["Read", "Edit", "Agent", "Bash"];
-    const record = (id: string, parent: string | null, parts: string) => {
-      results.push({ id, parent, parts, error: false });
-      return user([answer(id, parts)]);
-    };
-    const step = (reply: Awaited<ReturnType<typeof request>>, expected: string, parent: string | null) => {
-      const block = object(reply.content.find(raw => object(raw)?.type === "tool_use"));
-      if (!reply.ok || block?.name !== expected || typeof block.id !== "string") throw Error("unexpected_fake_tool");
-      const call = { id: block.id, name: expected, input: block.input, parent };
-      calls.push(call);
-      return call;
-    };
-    const final = (reply: Awaited<ReturnType<typeof request>>) => ({ ok: reply.ok && reply.stop === "end_turn",
-      text: reply.content.flatMap(raw => typeof object(raw)?.text === "string" ? [object(raw)?.text] : []).join(""), calls, results });
-    history.push(user([text].flat().map(part => ({ type: "text", text: part }))));
-    if (history.length > 1) {
-      const reply = await request(model, history, names);
-      history.push(assistant(reply.content));
-      return final(reply);
-    }
-    const readReply = await request(model, history, names);
-    if (!readReply.ok) return final(readReply);
-    const read = step(readReply, "Read", null);
-    await onFirstTool?.(signal);
-    history.push(assistant(readReply.content), record(read.id, null, project.data));
-    const editReply = await request(model, history, names), edit = step(editReply, "Edit", null), input = object(edit.input);
-    if (input?.file_path !== project.path.notes || input.old_string !== "EMPTY" || typeof input.new_string !== "string") throw Error("bad_fake_edit");
-    await writeFile(project.path.notes, `${input.new_string}\n`);
-    history.push(assistant(editReply.content), record(edit.id, null, "edited"));
-    const agentReply = await request(model, history, names);
-    if (bare) {
-      history.push(assistant(agentReply.content));
-      return final(agentReply);
-    }
-    const agent = step(agentReply, "Agent", null);
-    if (object(agent.input)?.subagent_type !== AGENT) throw Error("bad_fake_agent");
-    const childHistory = [user(PROMPTS[1])];
-    const bashReply = await request(CHILD, childHistory, ["Bash"]), bash = step(bashReply, "Bash", agent.id);
-    if (object(bash.input)?.command !== project.command) throw Error("bad_fake_command");
-    await delay(holdMs, undefined, { signal });
-    childHistory.push(assistant(bashReply.content), record(bash.id, agent.id, project.word));
-    const child = final(await request(CHILD, childHistory, ["Bash"]));
-    if (!child.ok) throw Error("bad_fake_child");
-    history.push(assistant(agentReply.content), record(agent.id, null, child.text));
-    const parent = await request(PARENT, history, names);
-    history.push(assistant(parent.content));
-    return final(parent);
+  const bash = async (command: unknown): Promise<Answer> => {
+    if (command === project.command) { await delay(holdMs, undefined, { signal }); return { text: project.word }; }
+    if (command === project.largeCommand) return { text: options.cutsLarge === true ? project.large.slice(0, 2_000) : project.large };
+    return { text: "Permission denied", refused: true };
   };
-  return { send, close: async () => {} };
+  const run = async (name: unknown, input: ReturnType<typeof object>): Promise<Answer> => {
+    if (!used) { used = true; await options.onFirstTool?.(signal); }
+    const path = String(input?.file_path);
+    if (name === "Read") {
+      const from = typeof input?.offset === "number" ? input.offset - 1 : 0, lines = (await readFile(path, "utf8")).split("\n");
+      return { text: lines.slice(from, typeof input?.limit === "number" ? from + input.limit : undefined).join("\n") };
+    }
+    if (name === "Edit") {
+      await writeFile(path, (await readFile(path, "utf8")).replace(String(input?.old_string), () => String(input?.new_string)));
+      return { text: "edited" };
+    }
+    if (name === "Bash") return bash(input?.command);
+    if (name !== "Agent" || input?.subagent_type !== AGENT) return { text: "No such tool", refused: true };
+    const child = await converse(CHILD, [user(PROMPTS.agent)], ["Bash"]);
+    return child.ok ? { text: child.text } : { text: "The agent failed", refused: true };
+  };
+  const converse = async (model: string, messages: object[], names: readonly string[]): Promise<Reply> => {
+    for (let step = 0; step < MAX_STEPS; step++) {
+      const reply = await request(model, messages, names);
+      if (!reply.ok) return { ok: false, text: "" };
+      messages.push(assistant(reply.content));
+      const calls = reply.content.filter(block => block?.type === "tool_use");
+      if (calls.length === 0) {
+        return { ok: reply.stop === "end_turn", text: reply.content.flatMap(block => typeof block?.text === "string" ? [block.text] : []).join("") };
+      }
+      const results: object[] = [];
+      for (const call of calls) {
+        const { text, refused } = await run(call?.name, object(call?.input));
+        results.push({ type: "tool_result", tool_use_id: call?.id, content: text, ...(refused === true ? { is_error: true } : {}) });
+      }
+      messages.push(user(results));
+    }
+    return { ok: false, text: "" };
+  };
+  return {
+    send: text => {
+      history.push(user([text].flat().map(part => ({ type: "text", text: part }))));
+      return converse(bare ? CHILD : PARENT, history, bare ? CLIENT_TOOLS.filter(name => name !== "Agent") : CLIENT_TOOLS);
+    },
+    close: async () => {},
+  };
 };

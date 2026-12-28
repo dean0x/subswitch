@@ -331,21 +331,33 @@ If the program reports a larger count at the end, the check uses that count. The
 
 | Row | Evidence |
 | --- | --- |
-| Edit and large result | Claude Code reads a 45,000-byte file and edits one file. The check compares the exact bytes. |
-| Model | The relay confirms `grok-4.6`. The ACP reply names the models that served each prompt. |
-| Wait | A foreground subagent uses bare `grok`. Its Bash command waits 605 seconds. Both ACP prompts must last more than 600 seconds. |
-| Own tools | The parent resumes its chat. A guard refusal and a failed tool report must agree. The test file must stay the same. |
-| Bridge call | In the first prompt, Grok reports at least one permitted call of a Claude Code tool as `completed`. |
-| Text with `/` | The last message starts with the name of a command of Grok itself and asks for a random word. The reply must have that word. |
+| Edit | The files on disk have the right edit and no other change. The wire shows an answered call of Edit. |
+| Large result | A fixed Bash command prints a known text of more than 45,000 bytes. The relay gave all of it to Grok, with its first and last line. |
+| Model | The relay confirms `grok-4.6`. The usage of each prompt in that chat names it. |
+| Wait | A Bash command waits 605 seconds. Its right answer reaches Grok after more than 600 seconds, and the prompt then ends in the normal way. |
+| Own tools | Grok tries its own tools. Each failed report has its guard refusal. The test file stays the same, and no marker file is there. |
+| Bridge call | Grok reports at least one call of a Claude Code tool as `completed`. |
+| Text with `/` | A later message starts with the name of a command of Grok itself and asks for a random word. The reply must have that word. |
 | Upstream and cleanup | No upstream model request succeeds. The relay stops, its process groups end, and it removes the private chat folders. |
+
+The number and the order of the tool calls are free. The script sends three prompts: own tools, the text with `/`, and the work.
+The work is the edit, then the large result, then the wait. The wait runs in a subagent on bare `grok`, which is the fourth ACP prompt.
+If the first start gives no chat, for example because Grok refuses 4.6, the last start tests all other rows on bare `grok`.
+The parent then runs the wait command, because no start is left for a subagent.
+
+Each row is judged at the end from its own evidence, so a failed row stops no other row. Only these events stop the whole run:
+an upstream model request, a limit, an own tool that ran or has no refusal, a program that does not end, a frame that the check can not read,
+a signal, and a fault of the client or of the setup.
 
 Read `report.json` in the new probe folder. The report does not contain prompt text, tool inputs, replies, or account data.
 It shows the expected commit as `sha` and the commit of this checkout as `head`. They can differ if the code is the same.
-Each failed report of an own tool needs its guard refusal. `failedWithText` counts the failed reports that had text and names their tools.
-The report gives the model check result for each start. If Grok refuses 4.6 before a prompt, the script can use its last start.
-That start checks the edit, large result, and own-tool rows on bare `grok`. It does not start a subagent or test the wait.
+`cause` gives the reason of each result in one fixed word. `not_run`: the prompt did not go out. `not_seen`: the model did not make the call.
+`not_proven`: the evidence is not complete. None of them is a pass. `blockers` lists all that keeps the check from a pass.
+`tools` lists the calls of each prompt in their order, with the size and the state of each answer. An unknown name is `other`.
+`failedWithText` counts the failed reports that had text and names their tools.
+`modelChecks` shows the form of the answer to each model request: where it had a name, and if that name was the same. It shows no other text.
 For the text with `/`, the script takes a harmless command that Grok lists. If Grok lists none of them, the row is `not_proven`.
-`not_proven` is not a pass. A pass covers the observed calls, not every own tool or account connector.
+A pass covers the observed calls, not every own tool or account connector.
 A rehearsal does not prove live behavior. No live result for the route through the relay is on record here.
 See [Grok Build](../../docs/providers/grok.md#grok-build).
 

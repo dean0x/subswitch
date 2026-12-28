@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { lstat } from "node:fs/promises";
-import type { IncomingMessage, RequestListener } from "node:http";
+import type { IncomingMessage, RequestListener, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseJson } from "../../src/acp-rpc.js";
@@ -12,29 +12,43 @@ import { GROK_GUARD_PATH, GROK_VERSION_LINE, GROK_VERSION_MAX_BYTES } from "../.
 import { GROK_MCP_PATH } from "../../src/grok-leg.js";
 import { GROK_GUARD_HEADER, grokGuardFiles } from "../../src/grok-guard.js";
 import type { Logger } from "../../src/logger.js";
-import { object } from "../../src/plain-object.js";
+import { object, type ObjectValue } from "../../src/plain-object.js";
 import { GROK_EVENTS } from "../../src/provider-events.js";
 import { err, ok } from "../../src/result.js";
 import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } from "../../src/server.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { CHILD, PARENT } from "./grok-live-client.js";
+import { CHILD, CHILD_MODEL, PARENT, PARENT_MODEL } from "./grok-live-client.js";
 import { anthropicStub, boundClaudeReply, close } from "./live-check-shared.js";
-import type { wireEvidence } from "./grok-live-wire.js";
+import { CAPABILITY_HEADER, type wireEvidence } from "./grok-live-wire.js";
 import { judgeCleanup, safeName } from "./grok-live-facts.js";
 
 export type RelayFault = "anthropic_request" | "client_request" | "client_output" | "reply_timeout" | "unread_frame" | "guard_missing";
 type Child = { child: ChildProcessWithoutNullStreams; identity: ReturnType<typeof readAgyProcessStartTime>; exited: Promise<void>; folder?: string };
-const NO_PROCESS = "process_missing";
+const NO_PROCESS = "process_missing", EXIT_WAIT_MS = 5_000;
 type GuardFact = { readonly chat: number; name?: unknown };
 
-function observeGuard(req: IncomingMessage, fact: GuardFact) {
+/** Read a request body next to its real reader. `read` runs first at the end of the body. */
+function observeBody(req: IncomingMessage, read: (body: ObjectValue | undefined) => void, maxBytes = 1024 * 1024) {
   const parts: Buffer[] = [];
   let bytes = 0;
-  req.on("data", (part: Buffer) => { if ((bytes += part.length) <= 1024 * 1024) parts.push(part); });
-  req.once("end", () => {
-    if (bytes > 1024 * 1024) return;
-    fact.name = object(parseJson(Buffer.concat(parts)))?.toolName;
+  req.on("data", (part: Buffer) => { if ((bytes += part.length) <= maxBytes) parts.push(part); });
+  req.once("end", () => { if (bytes <= maxBytes) read(object(parseJson(Buffer.concat(parts)))); });
+}
+
+/** Follow one call to the bridge from the request to the answer. */
+export function observeBridge(req: IncomingMessage, res: ServerResponse, wire: Pick<ReturnType<typeof wireEvidence>, "bridgeCall">, signal: AbortSignal) {
+  let call: ReturnType<typeof wire.bridgeCall>;
+  observeBody(req, body => {
+    const params = object(body?.params);
+    if (body?.method === "tools/call") call = wire.bridgeCall(req.headers[CAPABILITY_HEADER], params?.name, params?.arguments);
   });
+  const end = res.end.bind(res);
+  res.end = (...args: unknown[]) => {
+    // The answers after a stop of the run are not evidence about the route.
+    if (typeof args[0] === "string" && !signal.aborted) call?.answered(args[0]);
+    return Reflect.apply(end, res, args) as ServerResponse;
+  };
+  res.once("close", () => { if (!res.writableFinished && !signal.aborted) call?.dropped(); });
 }
 
 export const absent = async (path: string): Promise<boolean> => lstat(path).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT");
@@ -43,13 +57,14 @@ export async function probeRelay(options: {
   readonly configFile: string; readonly home: string; readonly cache: string; readonly path: string;
   readonly fakePath?: string; readonly key: string; readonly signal: AbortSignal; readonly budget: ReturnType<typeof createBudget>;
   readonly wire: ReturnType<typeof wireEvidence>; readonly stop: (cause: RelayFault) => void; readonly dry: boolean;
-  readonly beforeAgent: () => boolean;
 }) {
   const { budget, wire, signal, stop } = options;
   const children: Child[] = [], confirmed: (string | undefined)[] = [];
-  const modelChecks: { requested: string; verdict: "unconfirmed" | "confirmed" | "refused" }[] = [];
+  const modelChecks: { verdict: "unconfirmed" | "confirmed" | "refused" }[] = [];
   const secrets = new Map<string, number>();
   const guardContext = new AsyncLocalStorage<GuardFact | undefined>();
+  /** The model name in the request of the client that started a chat. */
+  const askContext = new AsyncLocalStorage<{ model?: unknown }>();
   let anthropicRequests = 0, tokenRequests = 0, version: string | null = null, outputBytes = 0;
   const logger: Logger = { log: (_level, code, fields) => {
     if (code === GROK_EVENTS.guardAllowed || code === GROK_EVENTS.guardRefused) {
@@ -66,7 +81,6 @@ export async function probeRelay(options: {
   const spawnChild: CliSpawn = (file, args, { cwd, env }) => {
     const kind = args[0] === "--version" ? "versions" : args.at(-1) === "stdio" ? "starts" : "selfTests";
     const chat = budget.counts().starts + 1;
-    if (chat === 2 && kind === "versions" && modelChecks[0]?.verdict !== "refused" && !options.beforeAgent()) throw Error("start_refused");
     if (!cwd.startsWith(`${options.cache}/`) || (options.fakePath !== undefined && file !== options.fakePath && file !== "/bin/sh")
       || (file === "/bin/sh" ? kind !== "selfTests" : kind === "selfTests") || signal.aborted || !budget.admit(kind)) throw Error("start_refused");
     const folder = kind === "starts" ? dirname(cwd) : undefined;
@@ -83,8 +97,9 @@ export async function probeRelay(options: {
     const exited = new Promise<void>(resolve => child.once("close", () => resolve()));
     children.push({ child, identity, exited, ...(folder === undefined ? {} : { folder }) });
     if (kind === "starts") {
-      modelChecks.push({ requested: chat === 1 ? "grok-4.6" : "grok-4.7", verdict: "unconfirmed" });
-      wire.attach(child, chat);
+      modelChecks.push({ verdict: "unconfirmed" });
+      const asked = askContext.getStore()?.model;
+      wire.attach(child, chat, asked === PARENT ? PARENT_MODEL : asked === CHILD ? CHILD_MODEL : undefined);
       child.stderr.on("data", (chunk: Buffer) => { if ((outputBytes += chunk.length) > LIMITS.bytes) stop("client_output"); });
     }
     if (kind === "versions") {
@@ -125,19 +140,21 @@ export async function probeRelay(options: {
     const incoming = req.url;
     if (incoming === GROK_GUARD_PATH) {
       const secret = req.headers[GROK_GUARD_HEADER], chat = typeof secret === "string" ? secrets.get(secret) : undefined;
-      const fact = chat === undefined ? undefined : { chat };
-      if (fact !== undefined) observeGuard(req, fact);
+      const fact: GuardFact | undefined = chat === undefined ? undefined : { chat };
+      if (fact !== undefined) observeBody(req, body => { fact.name = body?.toolName; });
       guardContext.run(fact, () => listener(req, res));
       return;
     }
-    if (incoming === GROK_MCP_PATH) { listener(req, res); return; }
+    if (incoming === GROK_MCP_PATH) { observeBridge(req, res, wire, signal); listener(req, res); return; }
     const path = incoming?.split("?")[0];
     const auth = req.headers.authorization === `Bearer ${options.key}`;
     if (!auth || signal.aborted || req.method !== "POST" || (path !== "/v1/messages" && path !== "/v1/messages/count_tokens")) {
       req.resume(); res.writeHead(403, { "x-should-retry": "false" }).end(); return;
     }
     boundClaudeReply(res, signal, cause => stop(cause === "cost_cap" ? "client_output" : cause), LIMITS.bytes, options.dry ? 15_000 : LIMITS.waitMs);
-    listener(req, res);
+    const ask: { model?: unknown } = {};
+    observeBody(req, body => { ask.model = body?.model; }, LIMITS.bytes);
+    askContext.run(ask, () => listener(req, res));
   });
   let stopping: Promise<void> | undefined;
   const stopRelay = () => stopping ??= deps.shutdownProviders().finally(() => close(server));
@@ -161,6 +178,11 @@ export async function probeRelay(options: {
   };
   return ok({ port: address.port, confirmed, modelChecks, version: () => version, anthropicRequests: () => anthropicRequests,
     tokenRequests: () => tokenRequests,
+    /** False if the program of this chat still runs after a short wait. */
+    ended: (chat: number): Promise<boolean> => {
+      const started = children.filter(child => child.folder !== undefined)[chat - 1];
+      return Promise.race([started?.exited.then(() => true) ?? true, delay(EXIT_WAIT_MS, false, { ref: false })]);
+    },
     stop: async () => {
       await stopRelay();
       signal.removeEventListener("abort", abort);
