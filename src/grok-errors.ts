@@ -2,7 +2,7 @@ import type { AcpConversationError } from "./acp-conversation.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
 import { GROK_DEFAULT_HOLD_MS, GROK_MIN_VERSION } from "./grok-contract.js";
-import { isGrokModelId } from "./grok-models.js";
+import { GROK_MODEL_QUALIFIER, isGrokModelId } from "./grok-models.js";
 import { GROK_EVENTS as event } from "./provider-events.js";
 
 const NO_RETRY = { "x-should-retry": "false" } as const;
@@ -45,7 +45,7 @@ export const GROK_ERRORS = {
     `This tool call took longer than the time limit (${GROK_DEFAULT_HOLD_MS / 1_000} s by default), with its permission prompt. Send your message again. Start long work in the background.`),
   builtin_tool_blocked: row(409, event.builtinToolBlocked,
     "Grok used one of its own tools, outside the permissions of Claude Code. Subswitch stopped the chat. Send a new message to continue."),
-  model_unavailable: row(409, event.modelUnavailable, "Grok did not list this model."),
+  model_unavailable: row(409, event.modelUnavailable, "Grok did not confirm the model for this chat."),
   request_already_failed: row(409, event.requestAlreadyFailed, "This request failed in an earlier reply."),
   no_valid_call: row(409, event.acpProtocol, "Grok ended the turn with no text and no valid tool call. Send a new message."),
   prompt_too_large: row(413, event.promptTooLarge, "The prompt exceeds the Grok prompt size limit."),
@@ -121,6 +121,6 @@ export const grokErrorReply = (failure: GrokReplyFailure): GrokErrorEntry => {
   const entry = GROK_ERRORS[failure.code];
   if (failure.code !== "model_unavailable" || !isGrokModelId(failure.model)) return entry;
   const names = listedModels(failure.listed ?? [], failure.listedId);
-  const offered = names.length === 0 ? "" : ` Listed models: ${names.join(", ")}.`;
-  return { ...entry, text: `Grok did not list ${failure.model}.${offered}` };
+  const offered = names.length === 0 ? "" : ` Listed models: ${names.map(id => `${GROK_MODEL_QUALIFIER}${id}`).join(", ")}.`;
+  return { ...entry, text: `Grok did not confirm the model ${failure.model} for this chat.${offered}` };
 };

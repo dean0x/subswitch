@@ -100,7 +100,11 @@ const client = {
   // The relay offers no terminal and no files. A request for one comes from a tool of Grok that already runs.
   clientMethod: method => method === "elicitation/create" ? "decline" : /^(?:terminal|fs)\//u.test(method) ? "stop" : "continue",
   transportEnd: "process_exited",
-  peerError: (error, command) => command === "authenticate" ? "grok_not_signed_in" : grokPeerError(error).code,
+  peerError: (error, command) => {
+    if (command === "authenticate") return "grok_not_signed_in";
+    const { code } = grokPeerError(error);
+    return command === "session/set_model" && code === "grok_error" ? "model_unavailable" : code;
+  },
   // The leg has more error codes than the profile, so the code is only text here.
   // A listed model can fail the check too. The text must not list it as a choice.
   failureDetail: (error: string, model: string, listed: readonly string[]) => error === "model_unavailable"
@@ -124,14 +128,14 @@ const namedModel = (frame: ObjectValue): string | undefined => {
   return typeof named === "string" ? named : undefined;
 };
 
-const modelReplyNames = (frame: ObjectValue): readonly string[] => {
+const modelReplyNames = (frame: ObjectValue): readonly string[] | undefined => {
   const meta = ownValue(object(ownValue(frame, "_meta")), "model");
   const result = object(meta);
-  const metaName = typeof meta === "string" ? meta : ownValue(result, "Ok");
+  if (result !== undefined && Object.hasOwn(result, "Err")) return undefined;
   return [
     ownValue(object(ownValue(frame, "models")), "currentModelId"),
     ownValue(frame, "currentModelId"),
-    ownValue(result, "Err") === undefined ? metaName : undefined,
+    typeof meta === "string" ? meta : ownValue(result, "Ok"),
   ].filter((name): name is string => typeof name === "string");
 };
 
@@ -145,7 +149,8 @@ const modelCheck = (logger: Pick<Logger, "log">) => {
     AcpProfileFault<GrokProfileError> | undefined => {
       if (kind === "model_reply") {
         const names = modelReplyNames(frame);
-        if (!isGrokModelId(model) || (names.length === 0 ? (told ?? current) !== model : names.some(name => name !== model))) {
+        if (names === undefined || !isGrokModelId(model)
+          || (names.length === 0 ? (told ?? current) !== model : names.some(name => name !== model))) {
           return unavailable;
         }
         confirmed = model;

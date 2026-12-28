@@ -26,7 +26,7 @@ const rows = {
   result_not_used: [409, "The Grok conversation can not use this tool result. Send a new message."],
   hold_timeout: [409, "This tool call took longer than the time limit (1800 s by default), with its permission prompt. Send your message again. Start long work in the background."],
   builtin_tool_blocked: [409, "Grok used one of its own tools, outside the permissions of Claude Code. Subswitch stopped the chat. Send a new message to continue."],
-  model_unavailable: [409, "Grok did not list this model."],
+  model_unavailable: [409, "Grok did not confirm the model for this chat."],
   request_already_failed: [409, "This request failed in an earlier reply."],
   no_valid_call: [409, "Grok ended the turn with no text and no valid tool call. Send a new message."],
   prompt_too_large: [413, "The prompt exceeds the Grok prompt size limit."],
@@ -82,19 +82,24 @@ it("each Grok error row has its exact text and status and stops a retry", () => 
   }
 });
 
-it("a model that Grok did not list gives the listed Grok models only", () => {
+it("a model fault gives only Grok choices in the form the user must type", () => {
   const listed = [{ modelId: "grok-4.7" }, { modelId: "gpt-6.2-sol" }, { modelId: "grok-4.6" }, { modelId: "grok-4.6" },
     { modelId: "Grok-4.5" }, { modelId: "grok-4.5 FAKE-TEXT" }, null];
   const reply = errors.grokErrorReply({ code: "model_unavailable", model: "grok-9", listed,
     listedId: row => (row as { modelId?: unknown } | null)?.modelId });
   assert.equal(reply.status, 409);
-  assert.equal(reply.text, "Grok did not list grok-9. Listed models: grok-4.7, grok-4.6.");
+  assert.equal(reply.text, "Grok did not confirm the model grok-9 for this chat. Listed models: grok:grok-4.7, grok:grok-4.6.");
+});
+
+it("reports the model fault without choices when it has no list", () => {
+  const reply = errors.grokErrorReply({ code: "model_unavailable", model: "grok-4.7" });
+  assert.equal(reply.text, "Grok did not confirm the model grok-4.7 for this chat.");
 });
 
 it("a list of models gives at most 20 names and no name of another form", () => {
   const listed = Array.from({ length: 21 }, (_, index) => `grok-${index + 1}`);
   const reply = errors.grokErrorReply({ code: "model_unavailable", model: "grok-99", listed });
-  assert.equal(reply.text, `Grok did not list grok-99. Listed models: ${listed.slice(0, 20).join(", ")}.`);
+  assert.equal(reply.text, `Grok did not confirm the model grok-99 for this chat. Listed models: ${listed.slice(0, 20).map(id => `grok:${id}`).join(", ")}.`);
   const unsafe = errors.grokErrorReply({ code: "model_unavailable", model: "/home/<user>/token", listed: ["grok-4.7"] });
   assert.deepEqual(unsafe, errors.GROK_ERRORS.model_unavailable);
 });
