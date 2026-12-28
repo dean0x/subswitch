@@ -20,6 +20,7 @@ For Grok, `grok_guard_allowed` and `grok_guard_refused` record tool decisions.
 `grok_model_confirmed` means Grok named the model of the chat.
 `grok_model_accepted` means Grok accepted the model request but did not name the model. It is no proof of the model that answers.
 `grok_model_differs` means the usage report lists a different model.
+`grok_own_call_unmatched` means an own call failed without a guard match or a prior report that it began. The event has no fields.
 
 Color behavior is controlled by three environment variables (all standard):
 `NO_COLOR`: disable color output; `FORCE_COLOR`: force color even when stderr
