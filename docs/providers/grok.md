@@ -92,6 +92,10 @@ That check ran without the relay and used an earlier hook command.
 Tests with a simulated program cover the current hook command and the relay path.
 No live check has used the current hook command.
 
+Grok runs a prompt that starts with `/` as its own command, and the model does not see it.
+Before each later message of a chat, Subswitch puts one line, so your text stays text.
+Tests with a simulated program cover this. No live check has used that line.
+
 Each chat has its own Grok process.
 Plan for one tool call at a time, so a task with many calls takes longer.
 The tool lookup and Grok's own instructions use input tokens.

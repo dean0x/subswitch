@@ -150,6 +150,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly namesOwnTool?: AcpProfile["namesOwnTool"];
   /** The text before the first prompt of a process. It names the tools that work. */
   readonly toolGuide?: (bridge: string, tools: ReadonlySet<string>) => string;
+  /** A line before each later message of a chat, so that the text of the user does not start the prompt. */
+  readonly messagePreface?: string;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -900,8 +902,9 @@ export const createAcpConversations = <E extends string, H = never>(
       const full = [...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts;
       const evict = full ? oldestHeld(slots) : undefined;
       if (full && evict === undefined) return err("busy");
-      const text = userText(tail);
-      if (text === undefined) return err("invalid_request");
+      const typed = userText(tail);
+      if (typed === undefined) return err("invalid_request");
+      const text = policy.messagePreface === undefined ? typed : `${policy.messagePreface}\n${typed}`;
       if (Buffer.byteLength(text) > limits.maxPromptBytes) return err("prompt_too_large");
       if (evict !== undefined) yieldHeld(evict);
       const turn = makeTurn(slot, body, key);
