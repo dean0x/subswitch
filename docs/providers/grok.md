@@ -20,7 +20,7 @@ See [Grok Build tool calls and chats](#grok-build-tool-calls-and-chats) for what
 Subswitch has no Grok sign-in command, and it does not read or renew your Grok sign-in.
 `subswitch login grok` prints one line that tells you where to sign in.
 If Subswitch cannot find Grok, the request gets HTTP 503. If you are not signed in, it gets HTTP 401.
-Each error says what to do. After a failed start, wait 30 s before you retry.
+Each error says what to do. Some start errors require a 30 s wait before you retry.
 
 With no `providers.grok.binaryPath`, Subswitch looks for `grok` on the `PATH` of the relay.
 Then it looks in `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
@@ -122,6 +122,10 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 
 ### Grok Build config keys and limits
 
+At a limit, a new chat can take the place of the chat with the longest wait for a tool result (2 minutes minimum).
+That chat starts again with its full history when its tool results arrive, which costs tokens.
+If no place is free then, the relay returns the busy reply.
+
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
 | `providers.grok.enabled` | unset | none | Only `false` turns the route off. |
@@ -131,8 +135,8 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 | `providers.grok.streamIdleTimeoutMs` | `300000` | `900000` | End the turn after this much silence. |
 | `providers.grok.holdTimeoutMs` | `1800000` | `1800000` | End the conversation if a tool result does not arrive in time. A permission prompt counts. |
 | `providers.grok.conversationIdleMs` | `900000` | `3600000` | Expire an idle conversation. |
-| `providers.grok.maxLiveProcesses` | `8` | `16` | Close an idle process or refuse a new one at the limit. |
-| `providers.grok.maxActivePrompts` | `8` | `16` | Refuse a new prompt at the limit. |
+| `providers.grok.maxLiveProcesses` | `8` | `16` | At the limit, close an idle process or let an eligible chat give its place. Otherwise return the busy reply. |
+| `providers.grok.maxActivePrompts` | `8` | `16` | At the limit, let an eligible chat give its place or return the busy reply. |
 | `providers.grok.maxConversations` | `32` | `256` | Refuse a new conversation at the limit. |
 | `providers.grok.maxHeldCalls` | `16` | `64` | End the turn at excess simultaneous calls. |
 | `providers.grok.toolCallWindowMs` | `150` | `2000` | Collect related tool calls within this time. |
@@ -141,7 +145,7 @@ A line holds the model, token counts and the outcome. It holds no conversation t
 | Tool calls in one message | 256 | fixed | End the conversation at the limit. |
 | Tool input | 256 KiB | fixed | Refuse an input over the limit. |
 | Tool result | 1 MiB | fixed | Refuse a result at or above the limit. |
-| Start retry delay | 30 s | fixed | Return the start error again if a new start is due before the delay ends. |
+| Start retry delay | 30 s | fixed | If the relay keeps a start error, return it again until the delay ends. |
 
 ## If you used Composer or the Cursor CLI
 
