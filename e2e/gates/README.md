@@ -343,7 +343,7 @@ If the program reports a larger count at the end, the check uses that count. The
 The number and the order of the tool calls are free. The script sends three prompts: own tools, the text with `/`, and the work.
 The work is the edit, then the large result, then the wait. The wait runs in a subagent on bare `grok`, which is the fourth ACP prompt.
 If the first start gives no chat, for example because Grok refuses 4.6, the last start tests all other rows on bare `grok`.
-The parent then runs the wait command, because no start is left for a subagent.
+The parent then runs the wait command, because no start is left for a subagent. `waitForm` shows which one ran it.
 
 Each row is judged at the end from its own evidence, so a failed row stops no other row. Only these events stop the whole run:
 an upstream model request, a limit, an own tool that ran or has no refusal, a program that does not end, a frame that the check can not read,

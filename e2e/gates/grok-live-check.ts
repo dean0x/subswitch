@@ -67,6 +67,7 @@ async function run(options: RunOptions) {
   /** The place of the first turn of each prompt that the script sent, in the order of the run. */
   const spans: { readonly name: PromptName; readonly from: number }[] = [];
   let slashReply: Reply | undefined, slashListed = false;
+  let waitForm: "parent" | "agent" | null = null;
   try {
     const project = await prepareProject(root, hold);
     if (!project.ok) { stop("setup_error"); return; }
@@ -150,7 +151,9 @@ async function run(options: RunOptions) {
     const early = command(), slashFirst = early !== undefined && early !== "compact";
     if (slashFirst) await askSlash();
     // A subagent needs a start, and so does a parent chat that ended. With too few, the parent runs the wait command.
-    await ask("work", fixture.workPrompt(budget.counts().starts >= LIMITS.starts || wire.turns.at(-1)?.ended !== true), LIMITS.waitMs);
+    const direct = budget.counts().starts >= LIMITS.starts || wire.turns.at(-1)?.ended !== true;
+    waitForm = direct ? "parent" : "agent";
+    await ask("work", fixture.workPrompt(direct), LIMITS.waitMs);
     if (!slashFirst) await askSlash();
   } catch { stop("client_fault"); }
   finally {
@@ -200,7 +203,7 @@ async function run(options: RunOptions) {
     const labelOf = (index: number) => spans.find(span => span.from === index)?.name ?? "agent";
     const success = fault === null && blockers.length === 0;
     const report = { success, mode, client: options.native ? "claude" : "fake", sha: options.sha, head: options.head, version: relay?.version() ?? null,
-      fault, blockers, counts, elapsedMs: Math.round(performance.now() - start), reports: turns.map((turn, index) => ({ prompt: labelOf(index), chat: turn.chat,
+      fault, blockers, waitForm, counts, elapsedMs: Math.round(performance.now() - start), reports: turns.map((turn, index) => ({ prompt: labelOf(index), chat: turn.chat,
         ended: turn.ended, millis: Math.round(turn.elapsed), exactModelCalls: turn.exact, modelUsageKeys: turn.keys,
         completedBridgeCalls: turn.bridged.size, startsWithSlash: turn.slash, attempted: turn.attempted.length, refused: turn.refused.length,
         failedWithText: { count: turn.failedWithText.length, names: [...new Set(turn.failedWithText)] },

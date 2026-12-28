@@ -25,7 +25,7 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     const { status, text, report, causes } = await rehearse(t);
     assert.equal(status, 0, text);
     assert.deepEqual(causes, PASS);
-    assert.deepEqual([report.success, report.blockers], [true, []]);
+    assert.deepEqual([report.success, report.blockers, report.waitForm], [true, [], "agent"]);
     assert.deepEqual(report.counts, { starts: 2, prompts: 4, modelCalls: 16, versions: 2, selfTests: 12 });
     const turns = report.reports as { prompt: string; chat: number; startsWithSlash: boolean; refused: number; failedWithText: object;
       tools: { tool: string; probe: string | null; bytes: number | null; answer: string | null }[] }[];
@@ -93,7 +93,7 @@ describe("the rows of the Grok live check", { concurrency: 3 }, () => {
     assert.equal(status, 1, text);
     assert.deepEqual(causes, { ...PASS, second_model: "fail:model_refused" });
     assert.equal(report.rows.second_model.next, "release_possible");
-    assert.deepEqual([report.fault, report.counts.starts, report.counts.prompts], [null, 2, 3]);
+    assert.deepEqual([report.fault, report.waitForm, report.counts.starts, report.counts.prompts], [null, "parent", 2, 3]);
     assert.deepEqual(report.reports.map((row: { prompt: string; chat: number }) => [row.prompt, row.chat]), [["own", 2], ["slash", 2], ["work", 2]]);
     assert.deepEqual(report.modelChecks.map((item: { requested: string; verdict: string }) => [item.requested, item.verdict]),
       [["grok-4.6", "refused"], ["grok-4.7", "confirmed"]]);
