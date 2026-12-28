@@ -40,7 +40,7 @@ describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual(causes, PASS);
     assert.deepEqual([report.success, report.blockers, report.waitPath, report.counts.starts, report.counts.prompts],
       [true, [], "new_chat", 2, 4]);
-    assert.ok(report.droppedAfterMs >= 500 && report.droppedAfterMs < 5_000, text);
+    assert.ok(report.droppedAfterMs > 0 && report.droppedAfterMs < 5_000, text);
     assert.deepEqual([report.newChatCause, report.resultNotUsed, report.processExited], ["closed_call", 1, 0]);
     assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });
     assert.deepEqual((report.reports as Turns).map(turn => [turn.prompt, turn.chat, turn.exactModelCalls === null]),
@@ -60,7 +60,7 @@ describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
       assert.deepEqual([report.waitPath, report.counts.starts, report.counts.prompts], ["new_chat", 2, 4], text);
       assert.ok(named.includes(report.newChatCause), text);
       assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });
-      assert.ok(report.droppedAfterMs >= 500, text);
+      assert.ok(report.droppedAfterMs > 0 && report.droppedAfterMs < 5_000, text);
     });
   }
 

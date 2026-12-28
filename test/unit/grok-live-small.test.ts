@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { it, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createBudget, LIMITS, runTimes, SMALL_LIMITS } from "../../e2e/gates/grok-live-budget.js";
 import { parseArgs, runGate } from "../../e2e/gates/grok-live-check.js";
 import { judgeSlash, judgeSmallWait, type SlashFacts, type Verdict, type WaitFacts } from "../../e2e/gates/grok-live-facts.js";
@@ -170,6 +171,20 @@ for (const { name, events: order, lost, stillRan } of [
     const seen = observer.turns[0]?.tools[0];
     assert.deepEqual([seen?.lost, seen?.stillRan === true], [lost, stillRan]);
     assert.ok(Number.isInteger(seen?.millis));
+  });
+}
+
+for (const end of ["reply", "exit"] as const) {
+  it(`counts the time of a loss by ${end} from the arrival of the call`, async () => {
+    const { child, observer } = setup([WAIT]);
+    child.stdin.write(newChat);
+    child.stdin.write(prompt("Use Bash"));
+    await delay(300);
+    observer.bridgeCall("sample", "Bash", { command: WAIT.command });
+    if (end === "reply") child.stdout.write(reply);
+    else child.emit("exit", 1, null);
+    const millis = observer.turns[0]?.tools[0]?.millis;
+    assert.ok(typeof millis === "number" && millis < 250, String(millis));
   });
 }
 

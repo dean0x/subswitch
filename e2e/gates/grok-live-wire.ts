@@ -119,6 +119,9 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
   const refusals = new WeakMap<Turn, number[]>();
   const turns: Turn[] = [];
   const models = new Map<number, ReturnType<typeof modelAnswerReader>>();
+  /** The arrival time of each call at the bridge. */
+  const arrived = new WeakMap<SeenTool, number>();
+  const sinceArrival = (call: SeenTool): number => Math.round(performance.now() - (arrived.get(call) ?? 0));
   const capabilities = new Map<string, number>();
   const bridges = new Map<number, string>();
   const running = new Map<number, Turn>();
@@ -149,18 +152,18 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
     const seen: SeenTool = { tool: clientToolName(name), probe: probe?.kind ?? null, bytes: null, millis: null, answer: "open",
       ...(probe?.kind === "wait" ? { signs } : {}) };
     turn.tools.push(seen);
-    const elapsed = () => Math.round(performance.now() - at);
+    arrived.set(seen, at);
     return {
       answered: (body: string): void => {
         const answer = bridgeAnswer(body), secret = word();
         if (secret !== undefined && (body.includes(secret) || answer?.text.includes(secret) === true)) { stop("word_seen"); return; }
         if (answer === undefined) return;
         seen.bytes = Buffer.byteLength(answer.text);
-        seen.millis ??= elapsed();
+        seen.millis ??= sinceArrival(seen);
         seen.answer = answer.failed ? answer.text.startsWith(DECLINED) ? "declined" : "error"
           : probe === undefined ? "done" : answer.text.includes(probe.text) ? "whole" : "cut";
       },
-      dropped: (): void => { seen.answer = "dropped"; seen.millis ??= elapsed(); },
+      dropped: (): void => { seen.answer = "dropped"; seen.millis ??= sinceArrival(seen); },
       signed: (form: "progress" | "comment"): void => { signs[form]++; },
     };
   };
@@ -175,14 +178,13 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
     let id: unknown, foreign = "", bridge = "", ended = false;
     /** The relay sent a cancel or closed the input, so what the program does next is not its own choice. */
     let stopping = false;
-    const waitCalls = () => turns.filter(turn => turn.chat === chat).flatMap(turn =>
-      turn.tools.filter(call => call.probe === "wait").map(call => ({ call, turn })));
+    const waitCalls = () => turns.filter(turn => turn.chat === chat).flatMap(turn => turn.tools.filter(call => call.probe === "wait"));
     const lose = (cause: Lost, match: (answer: SeenTool["answer"]) => boolean) => {
       if (stopping) return;
-      for (const { call, turn } of waitCalls()) {
+      for (const call of waitCalls()) {
         if (!match(call.answer)) continue;
         call.lost ??= cause;
-        call.millis ??= Math.round(performance.now() - turn.at);
+        call.millis ??= sinceArrival(call);
       }
     };
     const recordOwn = (active: Turn, call: Call): OwnCall => {
@@ -268,13 +270,13 @@ export const wireEvidence = (budget: Budget, stop: Stop, probes: () => readonly 
         budget.finish(active.meter, count);
       }
       lose("prompt_ended", answer => answer === "open");
-      if (stopping) for (const { call } of waitCalls()) call.stillRan = true;
+      if (stopping) for (const call of waitCalls()) call.stillRan = true;
       settle(active);
     };
     child.once("exit", (_code, signal: NodeJS.Signals | null) => {
       lose("program_exited", answer => answer !== "whole" && answer !== "done");
       // The relay stops a program with this signal first.
-      if (stopping && signal === "SIGTERM") for (const { call } of waitCalls()) call.stillRan = true;
+      if (stopping && signal === "SIGTERM") for (const call of waitCalls()) call.stillRan = true;
     });
     const end = child.stdin.end.bind(child.stdin);
     child.stdin.end = (...args: unknown[]) => {
