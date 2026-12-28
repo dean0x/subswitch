@@ -337,7 +337,7 @@ If the program reports a larger count at the end, the check uses that count. The
 | Wait | A Bash command waits 605 seconds. Its correct answer reaches Grok after more than 600 seconds, and the prompt then ends normally. If Grok closes the call, the row fails with `call_dropped`. |
 | Own tools | Grok tries its own tools. Each failed report has an observed refusal. The files stay the same during the prompt and no marker file exists. |
 | Bridge call | Grok reports at least one call of a Claude Code tool as `completed`. |
-| Text with `/` | A message starts with the name of a Grok command and asks for a random word. The reply must have that word. |
+| Text with `/` | A message starts with the name of a Grok command and asks for a random word. The prompt to Grok holds that text on its own line, after a fixed line. The prompt has at least one model call, and the reply has the word. |
 | Upstream and cleanup | No upstream model request succeeds. The relay stops, its process groups end, and it removes the private chat folders. |
 
 The script sends four prompts to the parent: work (edit and large result), text with `/`, own tools, then wait.
@@ -368,6 +368,39 @@ A pass covers the observed calls, not every own tool or account connector.
 A rehearsal has a short wait. The option `fullWait` of `runGate` gives it the wait and the time limits of a live run.
 A rehearsal does not prove live behavior. No live result for the route through the relay is on record here.
 See [Grok Build](../../docs/providers/grok.md#grok-build).
+
+### Small mode
+
+The small mode tests only the text with `/` and the long wait, on one chat. It uses the same script.
+
+```sh
+npm run probe:grok -- --print --small
+npm run probe:grok -- --dry-run --small --scratch-root "$SCRATCH"
+npm run probe:grok -- --dry-run --small --scratch-root "$SCRATCH" --claude
+npm run probe:grok -- --live --small --scratch-root "$SCRATCH" --expect-head "$PR_HEAD_SHA"
+```
+
+Get approval for the exact line from `--print --small`. Put that line in `grok-live-small.go` with mode `0600`.
+A go file of one mode does not start the other mode.
+The limits are two chat starts, four ACP prompts, 12 model calls, and 960 seconds.
+The expected use is one start, three prompts, 5 to 7 model calls, and about 11 minutes.
+
+The script sends three messages: `/compact` in the first message, `/context` in the second, then the wait.
+
+| Row | Evidence |
+| --- | --- |
+| `slash_first`, `slash_later` | The rule of the text with `/`, for `/compact` and for `/context`. Grok must list the command. |
+| `wait` | The reply has the wait word, and Claude Code ran Bash one time. Then one of the two paths below passes. |
+| `anthropic`, `cleanup` | As in the full check. |
+
+- `kept_open`: the first chat gets the answer after at least 600 seconds, with one start.
+- `new_chat`: the first chat loses the call, the relay logs it, and a second chat with the full history gives the word.
+
+The report names the path as `waitPath`. For `new_chat`, `newChatCause` is `closed_call`, `prompt_ended`, `program_exited`, or `not_known`.
+It has a cause only if the order of the wire or the log of the relay proves it. `droppedAfterMs` is the time of the loss.
+`signs` shows if Grok asked for an event stream and gave a progress token, and counts the signs of life by form.
+A chat that loses its call before the prompt reply has no usage. In `new_chat`, this does not block the pass.
+`/compact` in the first message has no earlier text to compact. A live pass shows nothing about the other commands of Grok.
 
 ## Direct backend checks
 
