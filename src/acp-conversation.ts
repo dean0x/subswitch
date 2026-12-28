@@ -51,6 +51,8 @@ export interface AcpSession<E extends string = never, H = never> {
   /** The model that the session named. */
   readonly resolvedModel?: () => string | undefined;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
+  /** The last check of the agent's own calls before a stopped chat can resume. False if one possibly ran. */
+  readonly checkOwnCalls?: () => boolean;
   readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
   readonly revoke: () => void;
@@ -483,10 +485,14 @@ export const createAcpConversations = <E extends string, H = never>(
     }
     return oldest;
   };
-  /** Stop a held chat and keep its IDs. A full batch of their results can then start a new chat with the history. */
+  /**
+   * Stop a held chat and keep its IDs. A full batch of their results can then start a new chat with the history.
+   * If an own tool of the agent possibly ran, the chat stops as a violation and never resumes.
+   */
   const stopResumable = (slot: Slot, cause: Failure | undefined, cancel: boolean, until?: number): boolean => {
     const { state, turn } = slot;
     if (state.type !== "held" || turn === undefined) return false;
+    if (slot.session?.checkOwnCalls?.() === false) { violate(slot, "controls_check"); return true; }
     const ids = [...turn.entries.keys()];
     const record = { key: state.key, count: ids.length, budget: budgetOf(turn), ...(until === undefined ? {} : { until }) };
     stop(slot, cause, cancel);
@@ -827,7 +833,7 @@ export const createAcpConversations = <E extends string, H = never>(
     dropPending(slot, turn);
     if (slot.turn !== turn) return;
     if (turn.entries.size > 0 || state.type === "answering") {
-      if (!giveUp(slot, "result_not_used")) stop(slot, "result_not_used");
+      if (result.value.stopReason !== "end_turn" || !giveUp(slot, "result_not_used")) stop(slot, "result_not_used");
       return;
     }
     const reply = replyOf(state);
