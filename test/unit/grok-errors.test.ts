@@ -6,7 +6,7 @@ import { GROK_EVENTS } from "../../src/provider-events.js";
 
 const TOO_MANY_CHATS = "Subswitch reached a limit for Grok chats. "
   + "A chat that waits for a tool result can give its place after 2 minutes, so try again then. "
-  + "Or raise `providers.grok.maxActivePrompts` and `providers.grok.maxLiveProcesses` and run `subswitch restart`.";
+  + "Or raise `providers.grok.maxActivePrompts` and `providers.grok.maxLiveProcesses` and restart the relay.";
 const NO_REPLY = "Grok did not return a reply. Check your Grok usage limit.";
 
 const rows = {
