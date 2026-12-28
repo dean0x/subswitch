@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { request } from "node:http";
 import { it, type TestContext } from "node:test";
 import { GROK_GUARD_PATH, GROK_OWN_TOOL_NAMES } from "../../src/grok-contract.js";
@@ -240,6 +241,87 @@ it("TP-25 refuses a body over 1 MiB, with and without a stated length", async (t
   assert.ok(allowed(record, await send(event.padEnd(1024 * 1024))), "A body of 1 MiB must pass");
 });
 
+it("keeps one slot for a refused own call and one for a request with bad JSON", async t => {
+  const { record, ask, send } = await chat(t);
+  refused(record, await ask("read_file", {}), "own call");
+  refused(record, await send("{"), "unreadable request", 400);
+  assert.deepEqual([record.takeRefusal(), record.takeRefusal(), record.takeRefusal()], [true, true, false]);
+});
+
+it("leaves no slot for allowed calls or for refused lookup and bridge calls", async t => {
+  const { record, ask } = await chat(t);
+  for (const [name, input] of [["GetDynamicTools", {}], [BASH, wrapped({})]] as const) {
+    assert.ok(allowed(record, await ask(name, input)), name);
+    assert.equal(record.takeRefusal(), false, name);
+    refused(record, await ask(name, "bad input"), name);
+    assert.equal(record.takeRefusal(), false, name);
+  }
+});
+
+it("keeps a slot if the event has no readable tool name", async t => {
+  const { record, ask } = await chat(t);
+  refused(record, await ask(["GetDynamicTools"], {}), "unreadable name");
+  assert.equal(record.takeRefusal(), true);
+});
+
+it("does not keep a slot for the self-test, a start hook, or an unauthenticated request", async t => {
+  const { record, ask, send } = await chat(t, { arm: false });
+  await ask("read_file", {});
+  record.arm();
+  await send("{", { event: "SessionStart" });
+  await send("{}", { secret: "wrong" });
+  assert.equal(record.takeRefusal(), false);
+});
+
+it("keeps a slot for an authenticated request rejected with 413", async t => {
+  const { record, send } = await chat(t);
+  refused(record, await send(" ".repeat(1024 * 1024 + 1)), "oversized request", 413);
+  assert.equal(record.takeRefusal(), true);
+});
+
+const upload = async (f: Awaited<ReturnType<typeof chat>>) => {
+  const arrived = once(f.server, "request", { signal: AbortSignal.timeout(5_000) });
+  const req = request({ host: "127.0.0.1", port: f.port, path: GROK_GUARD_PATH, method: "POST",
+    headers: { [GROK_GUARD_HEADER]: f.record.keys.secret, [GROK_EVENT_HEADER]: "PreToolUse" } });
+  req.on("error", () => {});
+  req.write("{");
+  const [incoming] = await arrived;
+  return { req, incoming };
+};
+
+it("gives the oldest slot first while its upload still waits for the rest of its body", async t => {
+  const f = await chat(t);
+  const { req } = await upload(f);
+  await f.ask("read_file", {});
+  assert.equal(f.record.takeRefusal(), true);
+  const replied = once(req, "response", { signal: AbortSignal.timeout(5_000) });
+  req.end('"toolName":"GetDynamicTools","toolInput":{}}');
+  const [response] = await replied;
+  assert.equal(response.statusCode, 200);
+  response.resume();
+  assert.deepEqual([f.record.takeRefusal(), f.record.takeRefusal()], [true, false]);
+});
+
+it("keeps a slot when the guard sees the client close before a reply", async t => {
+  const f = await chat(t);
+  const { req, incoming } = await upload(f);
+  const closed = new Promise<void>(resolve => incoming.once("close", resolve));
+  req.destroy();
+  await closed;
+  assert.equal(f.record.takeRefusal(), true);
+});
+
+it("does not carry a refusal into another chat or the next prompt", async t => {
+  const { guard, record, ask } = await chat(t);
+  const other = guard.record(OTHER, 4);
+  assert.equal(other.open([]).ok, true);
+  other.arm();
+  await ask("read_file", {});
+  assert.equal(other.takeRefusal(), false);
+  record.endPrompt();
+  assert.equal(record.takeRefusal(), false);
+});
+
 it("refuses more open requests than the held call limit permits", async (t) => {
   const { record, port, ask, server } = await chat(t, { maxHeldCalls: 1 });
   let arrived = 0;
@@ -254,7 +336,8 @@ it("refuses more open requests than the held call limit permits", async (t) => {
   });
   t.after(() => { for (const req of open) req.destroy(); });
   await all;
-  refused(record, await ask("GetDynamicTools", {}), "a fourth request", 429);
+  refused(record, await ask("read_file", {}), "a fourth request", 429);
+  assert.deepEqual(Array.from({ length: 5 }, () => record.takeRefusal()), [true, true, true, true, false]);
 });
 
 it("TP-26 refuses each request after close", async (t) => {
@@ -299,6 +382,7 @@ for (const boundary of ["end", "endPrompt", "arm"] as const) {
     const response = await reply;
     assert.ok(response.status === 404 && response.text === "refused", "A call cannot span two prompts");
     assert.equal(record.take("Bash", {}), false);
+    assert.equal(record.takeRefusal(), false);
   });
 }
 
