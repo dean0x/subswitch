@@ -1008,6 +1008,48 @@ it("counts the first prompt guide before it stops a held chat", async () => {
   assert.deepEqual(round.peer.operations, []);
 });
 
+const dropPolicy = { ...yieldPolicy, resumeDroppedCalls: true };
+const messageLimit = { requestTimeoutMs: 500, holdTimeoutMs: 10_000 };
+for (const [label, giveUpPlace] of [
+  ["the agent dropped its call", async (_h: ReturnType<typeof rig>, round: Awaited<ReturnType<typeof held>>) => { round.peer.lose(); }],
+  ["it gave its place", async (h: ReturnType<typeof rig>) => { h.advance(120); assert.ok(h.submit([user("next")]).submitted.ok); }],
+] as const) {
+  it(`starts a new message after the message limit of a chat, if ${label}`, async () => {
+    const h = rig(dropPolicy, { ...messageLimit, maxLiveProcesses: 1, maxConversations: 4 });
+    const round = await held(h);
+    await giveUpPlace(h, round);
+    await tick();
+    h.advance(500);
+    await tick();
+    assert.deepEqual(h.submit(returned(round)).submitted, err("turn_timeout"));
+    assert.deepEqual(h.submit(returned(round, { type: "text", text: "go on" })).submitted, ok(undefined));
+  });
+}
+
+for (const [label, end] of [
+  ["ends its prompt", (p: Peer) => { p.end(); }],
+  ["exits", (p: Peer) => { p.context.onFailure("process_exited"); }],
+] as const) {
+  it(`gives a late result to a new chat, if the agent ${label} while a call waits`, async () => {
+    const h = rig(dropPolicy, { holdTimeoutMs: 10_000 });
+    const round = await held(h);
+    end(round.peer);
+    await tick();
+    assert.deepEqual(h.submit(returned(round)).submitted, ok(undefined));
+    await tick();
+    assert.equal((h.getPeer(1).prompts[0]?.text ?? "").split('"answer"').length - 1, 1);
+  });
+}
+
+it("never resumes a chat that stopped for a different fault while a call waits", async () => {
+  const h = rig(dropPolicy, { holdTimeoutMs: 10_000 });
+  const round = await held(h);
+  round.peer.context.onFailure("acp_protocol");
+  await tick();
+  assert.notDeepEqual(h.submit(returned(round)).submitted, ok(undefined));
+  assert.equal(h.peers.length, 1);
+});
+
 it("does not stop a held chat at the conversation cap", async () => {
   const h = rig(yieldPolicy, { ...limited, maxConversations: 1 });
   const round = await held(h);
