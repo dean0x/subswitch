@@ -323,18 +323,29 @@ A project config file cannot set `providers.grok`, as for the other providers.
 Subswitch starts your own `grok` program, with the sign-in that the program already has.
 Subswitch does not read or renew your Grok sign-in.
 
+**Launcher scripts.** Subswitch accepts an executable Grok launcher script.
+The file checks cover the script, not the programs that the script starts.
+
 **Local access and data.** Any local process that can reach the relay can use the route.
 A local program, or an agent file or settings file in a cloned repository, can start `grok` with your sign-in.
 The request text, `CLAUDE.md` files, tool descriptions and tool results go to xAI through your program.
 With no `providers.grok` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`.
 It does not check settings files. Check them yourself.
 
-**Tool controls.** Subswitch gives Grok a private hook for each chat. The hook refuses each tool call, apart from a call to the tools of Claude Code and the tool lookup of Grok.
-Subswitch tests the hook before each start. If the test fails, Grok does not start.
-The relay sends no prompt until Grok shows that it loaded the hook.
+**Tool controls.** Subswitch gives Grok a private hook for each chat. The hook permits only the offered Claude Code tools and Grok's tool lookup.
+Subswitch tests the hook command before it starts a chat. If the test fails, Subswitch does not start the chat.
+The relay sends no prompt until it gets proof of the start hook and a known tool list.
 Each call of a Claude Code tool still needs the permissions of Claude Code.
-The hook runs in the Grok program, so this control depends on that program.
-Your own Grok settings and hooks load. Subswitch did not test the connectors of a Grok account.
+
+**Local process.** Grok runs with the rights of your account. The private chat folder is not a sandbox.
+The relay stops the chat if Grok reports a call to one of its own tools without a failed end.
+The tool lookup is an exception. A stop does not prove that a tool did not run.
+Your own Grok settings and hooks load. Subswitch sets no flag to turn off MCP servers from these settings.
+
+**Live check.** On 2026-12-26, Grok 2.0.25 loaded the hook file and a hook refusal stopped one of its own tools.
+That check ran without the relay and used an earlier hook command.
+Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
+No live check shows if Grok starts your own MCP servers in a relay chat. Subswitch did not test Grok account connectors.
 
 **Local files.** Grok keeps its chats in `~/.grok/sessions`. Subswitch does not remove them.
 The private files of Subswitch and their place are in [Grok Build data and local files](docs/providers/grok.md#grok-build-data-and-local-files).

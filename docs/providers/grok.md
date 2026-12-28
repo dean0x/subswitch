@@ -5,12 +5,11 @@ Its model names start with `grok:`. Bare `grok` selects this route too.
 
 ## Set up Grok Build
 
-**No live check of this route through the relay has run yet.**
-A small check with Grok 2.0.25 tested the program itself, with its hooks and its tool reports.
-Tests with a simulated program cover the route.
-
 Use this route from Claude Code. The route is on when the `grok` program is installed. You do not need a config block.
 It needs your Grok sign-in.
+
+**No live check of this route through the relay has run yet.**
+See [Grok Build tool calls and chats](#grok-build-tool-calls-and-chats) for what Subswitch tested.
 
 1. Install Grok Build, version 2.0.25 or later in major version 2.
    Subswitch accepts the Homebrew cask `grok-build`. The formula `grok` is a different tool.
@@ -85,6 +84,11 @@ Subswitch refuses a tool call with a `file` or `tool_input_file` key in its inpu
 It also refuses a call with an input that Grok shortens for its hook.
 Subswitch did not test the connectors of a Grok account.
 
+**Live check.** On 2026-12-26, Grok 2.0.25 loaded the hook file and a hook refusal stopped one of its own tools.
+That check ran without the relay and used an earlier hook command.
+Tests with a simulated program cover the current hook command and the relay path.
+No live check has used the current hook command.
+
 Each chat has its own Grok process.
 Plan for one tool call at a time, so a task with many calls takes longer.
 The tool lookup and Grok's own instructions use input tokens.
@@ -104,8 +108,10 @@ Any local process that can reach the relay can use the route when it is on.
 - Subswitch does not use `GROK_HOME`. If you keep your sign-in there, Grok looks signed out.
 - Subswitch cannot see your Grok balance, or if Grok changes to paid use.
 
-The private folder of a chat is `<stateDir>/grok/<port>/<uuid>`. Subswitch removes it when the chat ends.
-After a forced stop of the relay, the next Grok start on the same port stops an old process and removes its folder.
+The private folder of a chat is `<stateDir>/grok/<port>/<uuid>`.
+Subswitch removes it after the chat and its process group end.
+If the group does not end in time, or the relay stops by force, the folder can stay.
+On the next Grok start on the same port, Subswitch checks old chat folders. It can remove a folder once its old process group ends.
 `<stateDir>` is `~/.cache/subswitch` by default, or `subswitch` under an absolute `XDG_CACHE_HOME`.
 It must not be in a git repository.
 

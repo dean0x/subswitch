@@ -309,9 +309,12 @@ See the [Devin live status](../../docs/providers/devin.md#devin-tool-controls-an
 
 ## Grok live check
 
-This tree holds no live check of the Grok Build route, and no live check of the route through the relay has run yet.
-A small check with Grok 2.0.25 tested the program itself: its hooks and its tool reports.
-It did not test the connectors of an account. See [Grok Build](../../docs/providers/grok.md#grok-build).
+This tree has no live check for the Grok Build route.
+
+**Live check.** On 2026-12-26, Grok 2.0.25 loaded the hook file and a hook refusal stopped one of its own tools.
+That check ran without the relay and used an earlier hook command.
+Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
+Subswitch did not test Grok account connectors. See [Grok Build](../../docs/providers/grok.md#grok-build).
 
 ## Direct backend checks
 

@@ -82,7 +82,9 @@ The relay checks reports independently. It checks for own calls even when Grok r
 
 ### Observed with Grok 2.0.25
 
-These are results of a small live check, not claims about other versions or the full route.
+The live check on 2026-12-26 used an earlier hook command and did not go through the relay.
+Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
+The results below apply only to that live check.
 
 - A bridge Bash call had hook name `<bridge>__Bash` and input `{tool_name, tool_input}`. It reported `use_tool` with the same wrapper in `rawInput` and ended `completed`.
 - A tool lookup had hook name `GetDynamicTools` and report name `search_tool`. Ten ended `completed` and two ended `failed`.
