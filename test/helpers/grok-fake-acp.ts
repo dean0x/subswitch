@@ -108,18 +108,32 @@ export interface FakeGrok {
 
 let strippedModule: Promise<string> | undefined;
 
-/** Write a program with the name `grok` in `folder`. It loads the network guard of the tests before the fake. */
+/**
+ * The text of each fake program. It reads its values from the file next to it, also when a link starts it, and it loads
+ * the network guard before the fake. It has no static import, so it runs as CommonJS and as an ES module.
+ */
+const PROGRAM = `const start = async () => {
+  const { readFileSync, realpathSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
+  const values = join(dirname(realpathSync(process.argv[1])), "grok-fake.json");
+  const { networkRefusals, guard, log, options } = JSON.parse(readFileSync(values, "utf8"));
+  globalThis[Symbol.for("subswitch.test.networkRecord")] = networkRefusals;
+  await import(guard);
+  const { runFakeGrok } = await import("./grok-fake-acp.mjs");
+  await runFakeGrok(options, log, process.argv.slice(2));
+};
+start();
+`;
+
+/** Write a program with the name `grok` in `folder`, with its module and its values next to it. */
 export const writeFakeGrok = async (folder: string, options: GrokFakeOptions = {}): Promise<FakeGrok> => {
   strippedModule ??= readFile(new URL("./grok-fake-acp.ts", import.meta.url), "utf8").then(code => stripTypeScriptTypes(code));
-  const module = join(folder, "grok-fake-acp.mjs"), log = join(folder, "grok-fake.log"), path = join(folder, "grok");
+  const log = join(folder, "grok-fake.log"), path = join(folder, "grok");
   const networkRefusals = join(folder, "grok-network-refusals.log");
   const guard = new URL("./network-guard.mjs", import.meta.url).href;
-  await writeFile(module, await strippedModule, { mode: 0o600 });
-  await writeFile(path, [`#!${process.execPath}`,
-    `globalThis[Symbol.for("subswitch.test.networkRecord")] = ${JSON.stringify(networkRefusals)};`,
-    `import(${JSON.stringify(guard)}).then(() => import(${JSON.stringify(module)}))`,
-    `  .then(fake => fake.runFakeGrok(${JSON.stringify(options)}, ${JSON.stringify(log)}, process.argv.slice(2)));`, ""].join("\n"),
-  { mode: 0o700 });
+  await writeFile(join(folder, "grok-fake-acp.mjs"), await strippedModule, { mode: 0o600 });
+  await writeFile(join(folder, "grok-fake.json"), JSON.stringify({ networkRefusals, guard, log, options }), { mode: 0o600 });
+  await writeFile(path, `#!${process.execPath}\n${PROGRAM}`, { mode: 0o700 });
   return {
     path, networkRefusals,
     records: async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean)
