@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-29
+
 ### Added
 
 - **The Grok Build route is on by default.** If you are signed in to the `grok` program of Grok Build, its `grok:` names work with no login command, notice or question. The text of a request that uses such a name goes to xAI.
@@ -13,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A `providers.grok` block only changes settings.
   After the update, stop the old relay and start it again.
 - Grok Build needs version 2.0.25 or later in major version 2. All rows of its live check have passed on macOS, in two checks on different commits. No live check covered a wait near 55 minutes or a late result in a new chat. See [Grok Build](docs/providers/grok.md#grok-build).
+- The models are `grok:grok-4.7`, `grok:grok-4.6` and `grok:grok-4.5`. `grok:grok` selects `grok:grok-4.7`.
+- Tool calls of a Grok chat run one after the other. The route takes no images, documents or effort levels. Grok keeps its chats in `~/.grok/sessions`.
 - A local program, or an agent file or settings file in a cloned repository, can start `grok` with your sign-in. With no `providers.grok` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its check of the program then looks only at the installation and does not change the exit code.
 - `subswitch models`, its `--json` form, the start banner and the health reply of the relay show the three Grok Build models by default, also when the program is not installed. `models --json` then also has a top-level `grok` object. With no block, the health reply has `state: "on"` and `configured: false`.
 - `subswitch login grok` has no step to do. It prints one line that tells you where to sign in, and exits 0.

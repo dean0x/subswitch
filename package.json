@@ -1,6 +1,6 @@
 {
   "name": "subswitch",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "type": "module",
   "description": "The most powerful model router for Claude Code. Put Codex, Kimi, Grok, Devin, Antigravity and GLM on your team, on the subscriptions you already pay for, with a backup for the day Claude hits its limit.",
   "bin": {
