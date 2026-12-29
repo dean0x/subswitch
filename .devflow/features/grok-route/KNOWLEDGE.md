@@ -84,8 +84,12 @@ The relay checks reports independently. It checks for own calls even when Grok r
 
 ### Observed with Grok 2.0.25
 
+On 2026-12-29, two checks went through the relay with Grok 2.0.25 on macOS, first at commit `c6da2dee` with `grok-4.6`.
+It passed Claude Code tool calls, a large result and a second chat, but failed a `/` message and a call over 5 minutes.
+After the repair, both rows passed at `6ef0ea70` with `grok-4.7`, and the hook refused all 6 own tools of the two checks.
+No check covered `grok-4.5` or another operating system.
+
 The live check on 2026-12-26 used an earlier hook command and did not go through the relay.
-Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
 The results below apply only to that live check.
 
 - A bridge Bash call had hook name `<bridge>__Bash` and input `{tool_name, tool_input}`. It reported `use_tool` with the same wrapper in `rawInput` and ended `completed`.

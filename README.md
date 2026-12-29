@@ -8,7 +8,7 @@
 
 You already pay for more than one AI subscription. Now they work together, in the one place you work. Give each job to the model that does it best. Get a second opinion from another lab before you merge. Set a backup, and when Claude hits its limit, you keep going on Codex or Kimi.
 
-Codex and Kimi are ready when you are. Devin and Antigravity work when you are signed in to their own CLIs. GLM needs your own key. These three are experimental. Grok Build is on when the `grok` program is installed and needs your Grok sign-in. No live check of that route through Subswitch has run yet.
+Codex and Kimi are ready when you are. Devin and Antigravity work when you are signed in to their own CLIs. GLM needs your own key. These three are experimental. Grok Build is on when the `grok` program is installed and needs your Grok sign-in. All rows of its live check have passed on macOS, in two checks on different commits.
 
 You need Claude Code with a Claude subscription, and the Codex CLI. Run this in your project:
 

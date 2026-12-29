@@ -8,7 +8,7 @@ Claude Code keeps its agents, tools, permissions and execution loop. The relay d
 | Anthropic | Claude models, and each name with no other route | Your Claude Code sign-in | Yes | [Redirects and fallback](redirects.md) |
 | OpenAI, through Codex | Registered OpenAI models and aliases, such as `sol` | `codex login` | Yes | [GPT](providers/codex.md) |
 | Kimi Code | `kimi`, `kimi:<id>` | `kimi login` | Yes, for the global region | [Kimi](providers/kimi.md) |
-| Grok Build | `grok:<id>`, `grok` | Sign in to `grok` | Yes, if the `grok` program is installed. No live check of the route has run yet | [Grok Build](providers/grok.md) |
+| Grok Build | `grok:<id>`, `grok` | Sign in to `grok` | Yes, if the `grok` program is installed. All rows of its live check have passed on macOS, in two checks on different commits | [Grok Build](providers/grok.md) |
 | Devin CLI | `devin:<id>` | `devin auth login` | Yes. Experimental | [Devin](providers/devin.md) |
 | Antigravity CLI | Listed `agy:` names | Sign in to `agy` | Yes. Experimental | [Antigravity](providers/agy.md) |
 | Z.ai | Qualified `zai:` names | Your GLM Coding Plan key | No. Experimental: the live protocol check is still pending | [GLM](providers/zai.md) |

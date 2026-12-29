@@ -527,7 +527,7 @@ it("leads the Grok page with Grok Build and states its setup, off switch and con
     "If you only remove the `providers.grok` block, the route stays on.",
     "At a reload, this setting stops the Grok processes at once.",
     "a change of another `providers.grok` setting needs a [stop and a start of the relay](../configuration.md#apply-a-setting-that-needs-a-restart)",
-    "No live check of this route through the relay has run yet.",
+    "All rows of the live check of this route have passed, in two checks on different commits.",
   ]);
   assertClaims("### Grok Build models", [
     ...GROK_MODELS.map(({ id }) => `\`${GROK_MODEL_QUALIFIER}${id}\``),
