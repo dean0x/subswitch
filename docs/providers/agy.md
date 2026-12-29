@@ -16,7 +16,7 @@ For now, the route needs the installer of Antigravity, because it does not accep
 With no `providers.agy.binaryPath`, Subswitch looks for `agy` on the `PATH` of the relay.
 Then it looks in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.
 The login service does not use the `PATH` of your shell.
-If Subswitch cannot find `agy`, set `providers.agy.binaryPath` to its absolute path and restart the relay.
+If Subswitch cannot find `agy`, set `providers.agy.binaryPath` to its absolute path and [restart the relay](../configuration.md#apply-a-setting-that-needs-a-restart).
 
 A local program, or an agent file or settings file in a cloned repository, can start `agy` with your sign-in.
 The request text then goes to Google.

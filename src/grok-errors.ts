@@ -1,6 +1,6 @@
 import type { AcpConversationError } from "./acp-conversation.js";
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
-import { upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
+import { RESTART_TO_APPLY, upstreamStatusToAnthropicError, type AnthropicError } from "./errors.js";
 import { GROK_DEFAULT_HOLD_MS, GROK_MIN_VERSION } from "./grok-contract.js";
 import { GROK_MODEL_QUALIFIER, isGrokModelId } from "./grok-models.js";
 import { GROK_EVENTS as event } from "./provider-events.js";
@@ -9,12 +9,9 @@ const NO_RETRY = { "x-should-retry": "false" } as const;
 /** Claude Code sends the request again after this time. Its tries continue past the 2 minutes after which a chat can give its place. */
 const TRY_AGAIN = { "retry-after": "15" } as const;
 const WAIT_SECONDS = ACP_FIXED_LIMITS.startRetryDelayMs / 1_000;
-// `subswitch restart` keeps a relay of the same version, so it does not apply a changed setting.
-const RESTART = "Then run `subswitch stop` and `subswitch serve --detach`. "
-  + "With Devflow, run `devflow proxy --disable` and `devflow proxy --enable`.";
 const TOO_MANY_CHATS = "All places for Grok chats are in use. Send your message again later. "
   + "A chat that waits for a tool result can give its place after 2 minutes. "
-  + `For more places, raise \`providers.grok.maxActivePrompts\` and \`providers.grok.maxLiveProcesses\`. ${RESTART}`;
+  + `For more places, raise \`providers.grok.maxActivePrompts\` and \`providers.grok.maxLiveProcesses\`. ${RESTART_TO_APPLY}`;
 const NO_REPLY = "Grok did not return a reply. Check your Grok usage limit.";
 
 type GrokErrorEntry = AnthropicError & {
@@ -93,11 +90,11 @@ export const GROK_ERRORS = {
     "The Subswitch state folder is in a git repository. Set XDG_CACHE_HOME to a folder outside it."),
   binary_missing: row(503, event.binaryMissing,
     "Subswitch could not find the `grok` program. It looks in the relay's PATH, `~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. "
-    + `Install Grok Build. If it is installed, set \`providers.grok.binaryPath\` to its absolute path. ${RESTART}`),
+    + `Install Grok Build. If it is installed, set \`providers.grok.binaryPath\` to its absolute path. ${RESTART_TO_APPLY}`),
   launcher_unverified: row(503, event.launcherUnverified,
     "Subswitch found Grok but did not accept the installation. You or root must own the program and each folder above it, and other users must not have write access. "
     + "Subswitch can refuse a `grok` on `PATH` in a git repository. "
-    + `If you trust the program, set \`providers.grok.binaryPath\` to its absolute path. ${RESTART}`),
+    + `If you trust the program, set \`providers.grok.binaryPath\` to its absolute path. ${RESTART_TO_APPLY}`),
   version_unsupported: row(503, event.versionUnsupported,
     `This route needs Grok ${GROK_MIN_VERSION.join(".")} or later. Update Grok, wait ${WAIT_SECONDS} seconds, then send your message again.`),
   version_untested: row(503, event.versionUntested, "This route has no test for this Grok version. Update Subswitch."),

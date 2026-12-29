@@ -1,6 +1,6 @@
 import { AGY_MIN_VERSION } from "./agy-contract.js";
 import { AGY_FIXED_LIMITS } from "./agy-limits.js";
-import type { AnthropicError } from "./errors.js";
+import { RESTART_TO_APPLY, type AnthropicError } from "./errors.js";
 import { GEMINI_TIERS } from "./gemini-models.js";
 import { AGY_EVENTS } from "./provider-events.js";
 
@@ -144,7 +144,8 @@ export const AGY_ERRORS = {
   },
   binary_missing: {
     status: 503, type: "api_error", event: AGY_EVENTS.binaryMissing, headers: NO_RETRY,
-    text: "Subswitch could not find agy. Install the Antigravity CLI. If it is installed, set `providers.agy.binaryPath` to its absolute path and restart the relay.",
+    text: "Subswitch could not find agy. Install the Antigravity CLI. If it is installed, set `providers.agy.binaryPath` to its absolute path. "
+      + RESTART_TO_APPLY,
   },
   launcher_unverified: {
     status: 503, type: "api_error", event: AGY_EVENTS.launcherUnverified, headers: NO_RETRY,

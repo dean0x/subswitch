@@ -7,7 +7,7 @@ import {
 
 const COMPLETE = { complete: true };
 const UPSTREAM_TEXT = "FAKE-KEY-TEXT FAKE-MODEL next_flush_time=2030-01-01";
-const REPLACE_KEY = "Replace the key, then restart subswitch serve.";
+const REPLACE_KEY = "Replace the key, then run `subswitch restart`. If the relay gets the key from its environment, stop the relay and start it from a shell that has the new key.";
 const NEUTRAL_429 = "Z.ai returned a rate limit response.";
 const envelope = (code: unknown) => ({ error: { code, message: UPSTREAM_TEXT } });
 const detail = (code: unknown) => JSON.stringify(envelope(code));

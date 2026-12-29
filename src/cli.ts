@@ -85,7 +85,7 @@ Usage: subswitch [command] [flags]
 Commands:
   serve     Start the proxy (default command)
   stop      Stop a verified local relay
-  restart   Hand over the port to this version of subswitch
+  restart   Start the relay again with this version of subswitch. Open requests finish first.
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, sign-in, network reachability, and local Ollama status

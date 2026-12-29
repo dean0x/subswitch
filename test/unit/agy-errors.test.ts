@@ -37,7 +37,8 @@ it("gives a fixed sign-in hint and no CLI detail in a turn failure", () => {
       text: "agy ended the turn with an error. If you are not signed in, sign in to agy, then try again." },
     binary_missing: { status: 503, type: "api_error", headers: { "x-should-retry": "false" },
       text: "Subswitch could not find agy. Install the Antigravity CLI. "
-        + "If it is installed, set `providers.agy.binaryPath` to its absolute path and restart the relay." },
+        + "If it is installed, set `providers.agy.binaryPath` to its absolute path. "
+        + "Then run `subswitch restart`. With Devflow, run `devflow proxy --disable` and `devflow proxy --enable`." },
     launcher_unverified: { status: 503, type: "api_error", headers: { "x-should-retry": "false" },
       text: "Subswitch found agy but did not accept the installation. Use the native Antigravity CLI. "
         + "You or root must own the program and each folder above it, and other users must not have write access." },

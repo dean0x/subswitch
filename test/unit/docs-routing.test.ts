@@ -455,6 +455,7 @@ it("documents the restart command, drain bound and fixed exit codes", () => {
   assertClaims("### Restart a relay", [
     "subswitch restart [--port N] [--by label]", "900 seconds", "launchd", "0.14.0",
     "Restart when no session is busy.",
+    "The command always starts a new relay, also when the old relay runs the same version.",
   ]);
   for (const text of [section("### CLI reference"), exitCodes]) {
     for (const code of [0, 1, 3, 4]) assert.match(text, new RegExp(`\\| \`restart\` \\| [^|]+ \\| ${code} \\|`));
@@ -526,7 +527,7 @@ it("leads the Grok page with Grok Build and states its setup, off switch and con
     "To turn the route off, set `providers.grok.enabled` to `false`.",
     "If you only remove the `providers.grok` block, the route stays on.",
     "At a reload, this setting stops the Grok processes at once.",
-    "a change of another `providers.grok` setting needs a [stop and a start of the relay](../configuration.md#apply-a-setting-that-needs-a-restart)",
+    "a change of another `providers.grok` setting needs a [restart of the relay](../configuration.md#apply-a-setting-that-needs-a-restart)",
     "All rows of the live check of this route have passed, in two checks on different commits.",
   ]);
   assertClaims("### Grok Build models", [

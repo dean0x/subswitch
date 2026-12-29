@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-29
+
 ### Added
 
 - **The Grok Build route is on by default.** If you are signed in to the `grok` program of Grok Build, its `grok:` names work with no login command, notice or question. The text of a request that uses such a name goes to xAI.
@@ -13,11 +15,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   A `providers.grok` block only changes settings.
   After the update, stop the old relay and start it again.
 - Grok Build needs version 2.0.25 or later in major version 2. All rows of its live check have passed on macOS, in two checks on different commits. No live check covered a wait near 55 minutes or a late result in a new chat. See [Grok Build](docs/providers/grok.md#grok-build).
+- The models are `grok:grok-4.7`, `grok:grok-4.6` and `grok:grok-4.5`. `grok:grok` selects `grok:grok-4.7`.
+- Tool calls of a Grok chat run one after the other. The route takes no images, documents or effort levels. Grok keeps its chats in `~/.grok/sessions`.
 - A local program, or an agent file or settings file in a cloned repository, can start `grok` with your sign-in. With no `providers.grok` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its check of the program then looks only at the installation and does not change the exit code.
 - `subswitch models`, its `--json` form, the start banner and the health reply of the relay show the three Grok Build models by default, also when the program is not installed. `models --json` then also has a top-level `grok` object. With no block, the health reply has `state: "on"` and `configured: false`.
 - `subswitch login grok` has no step to do. It prints one line that tells you where to sign in, and exits 0.
 - `subswitch doctor --json` adds a `grok` row. Its `program` field reports `found`, `not_found`, `unknown` or `null` if the route is off. The check starts no program.
 - `subswitch models --json --schema-version 4` adds a Grok provider row. When the route is on, `families` has one row for `grok` and one for each of its three models.
+
+### Changed
+
+- `subswitch restart` no longer reports `already_current`. A successful restart always reports `done`.
 
 ### Removed
 
@@ -33,6 +41,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - In `subswitch models --json --schema-version 4`, the `cursor` provider row has no `allowPaidModels` field. `families` has no Cursor rows, and `billing` no longer has the value `paid`.
   - In `subswitch doctor --json`, the `cursor` row now has `state: "removed"` and `enabled: false` instead of a sign-in result.
   - The old state folders stay on the disk: `cursor`, `cursor-config`, `cursor-cwd` and `cursor-usage` in `~/.cache/subswitch`, or in `subswitch` under `XDG_CACHE_HOME`. Stop the old relay first. You can delete them.
+
+### Fixed
+
+- `subswitch restart` always starts a new relay, also when the old relay runs the same version. So a new key in Keychain or a changed setting takes effect. Open requests finish first, for up to 900 seconds. The new relay keeps the port and the environment of the old one.
+- The Antigravity and Devin errors for a missing program now name the restart command. After `subswitch login zai` with an environment key, the text now tells you to stop the relay and start it from a shell that has the key. The Z.ai key errors tell the two cases apart.
 
 ## [0.18.0] - 2026-12-26
 

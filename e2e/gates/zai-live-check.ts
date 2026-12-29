@@ -358,7 +358,7 @@ async function runCases(socket: string, cap: ReturnType<typeof capTransport>, mo
   await run("bad_key", MAIN_REQUEST, async (reply, attempt) => {
     const error = (await json(reply))?.["error"];
     return attempt.status === 401 && attempt.authEnvelope === true && reply.statusCode === 401 && isPlainObject(error) &&
-      error["type"] === "authentication_error" && error["message"] === "Replace the key, then restart subswitch serve.";
+      error["type"] === "authentication_error" && error["message"] === ZAI_REPLY_ERRORS.authentication_error;
   });
   if (mode === "dry-run") {
     await run("plan_limit", MAIN_REQUEST, async reply => {

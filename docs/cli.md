@@ -77,7 +77,7 @@ Usage: subswitch [command] [flags]
 Commands:
   serve     Start the proxy (default command)
   stop      Stop a verified local relay
-  restart   Hand over the port to this version of subswitch
+  restart   Start the relay again with this version of subswitch. Open requests finish first.
   service install     Install the macOS login service
   service uninstall   Remove the macOS login service
   doctor    Check config, sign-in, network reachability, and local Ollama status
@@ -173,7 +173,7 @@ A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it. Use the 0.15.0
 | `stop` | The relay is legacy or uses launchd, a different listener uses the port, or the relay changes before the signal. | 1 |
 | `stop` | The record is unreadable, or an unanswered probe does not let the command confirm that the relay is absent. | 1 |
 | `stop` | Invalid arguments, unavailable requester data, a request, signal or PID check error, or a stop wait timeout. | 1 |
-| `restart` | The new relay is ready (`done`), or the selected relay already runs this version (`already_current`). | 0 |
+| `restart` | The new relay is ready (`done`). | 0 |
 | `restart` | The command fails. Stderr includes the boot log tail if available for a handover failure. | 1 |
 | `restart` | The verified relay has no handover capability. | 3 |
 | `restart` | No relay, a legacy, foreign, unverified or launchd relay, or an identity change before the signal. | 4 |
@@ -315,15 +315,18 @@ To stop a login service relay, use `subswitch service uninstall` instead.
 ### Restart a relay
 
 Use `subswitch restart [--port N] [--by label]` to hand the port to the version of Subswitch you invoke.
+The command always starts a new relay, also when the old relay runs the same version.
+The new relay reads the config and the stored keys again. It keeps the environment and the port of the old relay.
+It does not keep `--verbose` or `--quiet`.
 Without `--port`, restart follows the same port selection rules as stop.
 New connections can continue during the handover.
 The old relay lets open requests finish for up to 900 seconds. It cuts any stream still open at that limit.
 The old relay has up to 30 more seconds to close its resources before it exits.
 An idle keep-alive connection can stay with the old relay for up to 300 seconds.
+It can get one more reply with the old settings. Then the old relay closes it.
 
 The command waits up to 35 seconds for the new record and health to agree.
 On success, stdout has one JSON line with `result`, `pid`, `version`, `previousPid` and `previousVersion`.
-If the relay already runs this version, the command reports `already_current` and does not replace it.
 
 The old relay keeps the port if the handover fails before the new relay takes ownership.
 A stop signal before the new relay takes ownership cancels the handover. The old relay stops after the new relay exits.

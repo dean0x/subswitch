@@ -100,6 +100,10 @@ export const SYNTHESIZED_MARKER = "1" as const;
 
 export const NO_RETRY_HEADERS = { "x-should-retry": "false" } as const;
 
+/** The step after a change of a setting that only a new process reads. Devflow keeps the PID of its relay, so it starts the new one itself. */
+export const RESTART_TO_APPLY = "Then run `subswitch restart`. "
+  + "With Devflow, run `devflow proxy --disable` and `devflow proxy --enable`.";
+
 export type ProxyError =
   | {
       readonly kind: "auth";
