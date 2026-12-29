@@ -247,7 +247,7 @@ export const createGrokChecks = (bridge: string, logger: Pick<Logger, "log">, ta
     } satisfies Pick<AcpProfile<GrokProfileError>, "checkSession" | "sessionModel" | "promptUsage">,
     /** True if the last tool list passes. From then on, a list that does not pass ends the chat. */
     admitPrompt: (): boolean => prompting ||= listPasses,
-    /** At the end of a prompt: true if no report shows that an own tool ran. */
+    /** At the end of a prompt, or before a stopped chat can resume: true if no report shows that an own tool ran. */
     endPrompt: calls.end,
   };
 };
@@ -266,6 +266,9 @@ const toolGuide: NonNullable<Policy["toolGuide"]> = (bridge, tools) => {
     "Your own tools for files, search, shell, web, tasks and subagents are off in this session. Do not call them.",
   ].join("\n");
 };
+
+/** Grok runs a prompt that starts with "/" as its own command, and the model does not see it. */
+const MESSAGE_PREFACE = "The conversation continues with the text below:";
 
 const finalStatus: Policy["finalStatus"] = () => false;
 /** The engine does not call this for a prompt that the client cancelled. */
@@ -296,6 +299,8 @@ const conversation = {
   repeat: "any",
   restartKeepsLimits: true,
   yieldHeldAfterMs: GROK_YIELD_HELD_AFTER_MS,
+  // The program can close a long tool call. The client still runs the tool.
+  resumeDroppedCalls: true,
   // An image or a document in a held chat keeps its own text.
   passRequestErrors: true,
   // These faults belong to one request or to one start. They do not stop the start of a different chat.
@@ -314,6 +319,7 @@ const conversation = {
   classifyReport,
   namesOwnTool,
   toolGuide,
+  messagePreface: MESSAGE_PREFACE,
 } satisfies Policy;
 
 export const grokProfile = { client, conversation, messageIdPrefix: "msg_grok_", usageStem: "grok-usage", events: GROK_EVENTS } as const;

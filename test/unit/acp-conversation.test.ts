@@ -40,7 +40,7 @@ const profile: AcpConversationPolicy<never, "sample_error"> = {
 type Deps = AcpConversationDeps<"sample_error">;
 type Peer = ReturnType<typeof peer>;
 const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<void>) | undefined,
-  beforeAnswer?: () => Promise<void>) => {
+  beforeAnswer?: () => Promise<void>, checkOwnCalls?: () => boolean) => {
   const operations: string[] = [];
   const prompts: { text: string; timeout: number }[] = [];
   const sessionId = {};
@@ -51,6 +51,7 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
       if (phase === "answer") await beforeAnswer?.();
       return ok(undefined);
     },
+    ...(checkOwnCalls === undefined ? {} : { checkOwnCalls }),
     prompt: (text, timeout) => { prompts.push({ text, timeout }); pending = deferred(); return pending.promise; },
     cancel: () => { operations.push("cancel"); return ok(undefined); }, revoke: () => { operations.push("revoke"); },
     stop: async () => { operations.push("stop"); await beforeStop?.(); },
@@ -71,13 +72,14 @@ const peer = (context: Parameters<Deps["start"]>[0], beforeStop: (() => Promise<
   return { session, context, operations, prompts, update, call, lose, answers,
     text: (text: string) => context.onUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     usage: (outputTokens: number) => context.onUpdate({ sessionUpdate: "usage_update", inputTokens: 2, outputTokens }),
-    end: (stopReason: "end_turn" | "cancelled" = "end_turn") => pending.resolve(ok({ stopReason })),
+    end: (stopReason: Parameters<AcpConversationReply["end"]>[0]["stopReason"] = "end_turn") => pending.resolve(ok({ stopReason })),
   };
 };
 const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversationLimits> = {}, deps: Partial<Deps> = {}, lifecycle: {
   readonly beforeStart?: (index: number) => Promise<void> | undefined;
   readonly beforeStop?: (index: number) => Promise<void> | undefined;
   readonly beforeAnswer?: () => Promise<void>;
+  readonly checkOwnCalls?: () => boolean;
 } = {}) => {
   let time = 0;
   let ids = 0;
@@ -96,7 +98,7 @@ const rig = (policy: Partial<typeof profile> = {}, options: Partial<AcpConversat
     start: async (context) => {
       const index = peers.length;
       const started = peer(context, lifecycle.beforeStop === undefined ? undefined : async () => lifecycle.beforeStop?.(index),
-        lifecycle.beforeAnswer);
+        lifecycle.beforeAnswer, lifecycle.checkOwnCalls);
       peers.push(started);
       await lifecycle.beforeStart?.(index);
       return ok(started.session);
@@ -1008,6 +1010,77 @@ it("counts the first prompt guide before it stops a held chat", async () => {
   assert.deepEqual(round.peer.operations, []);
 });
 
+const dropPolicy = { ...yieldPolicy, resumeDroppedCalls: true };
+const messageLimit = { requestTimeoutMs: 500, holdTimeoutMs: 10_000 };
+for (const [label, giveUpPlace] of [
+  ["the agent dropped its call", async (_h: ReturnType<typeof rig>, round: Awaited<ReturnType<typeof held>>) => { round.peer.lose(); }],
+  ["it gave its place", async (h: ReturnType<typeof rig>) => { h.advance(120); assert.ok(h.submit([user("next")]).submitted.ok); }],
+] as const) {
+  it(`starts a new message after the message limit of a chat, if ${label}`, async () => {
+    const h = rig(dropPolicy, { ...messageLimit, maxLiveProcesses: 1, maxConversations: 4 });
+    const round = await held(h);
+    await giveUpPlace(h, round);
+    await tick();
+    h.advance(500);
+    await tick();
+    assert.deepEqual(h.submit(returned(round)).submitted, err("turn_timeout"));
+    assert.deepEqual(h.submit(returned(round, { type: "text", text: "go on" })).submitted, ok(undefined));
+  });
+}
+
+for (const [label, end] of [
+  ["ends its prompt", (p: Peer) => { p.end(); }],
+  ["exits", (p: Peer) => { p.context.onFailure("process_exited"); }],
+] as const) {
+  it(`gives a late result to a new chat, if the agent ${label} while a call waits`, async () => {
+    const h = rig(dropPolicy, { holdTimeoutMs: 10_000 });
+    const round = await held(h);
+    end(round.peer);
+    await tick();
+    assert.deepEqual(h.submit(returned(round)).submitted, ok(undefined));
+    await tick();
+    assert.equal((h.getPeer(1).prompts[0]?.text ?? "").split('"answer"').length - 1, 1);
+  });
+}
+
+for (const [label, giveUp] of [
+  ["dropped its call", (_h, p) => { p.lose(); }],
+  ["exited", (_h, p) => { p.context.onFailure("process_exited"); }],
+  ["gave its place", (h) => { h.advance(120); assert.ok(h.submit([user("next")]).submitted.ok); }],
+] as const satisfies readonly (readonly [string, (h: ReturnType<typeof rig>, p: Peer) => void])[]) {
+  it(`refuses a late result if a tool of the agent possibly ran before the agent ${label}`, async () => {
+    const h = rig(dropPolicy, { ...limited, holdTimeoutMs: 10_000 }, {}, { checkOwnCalls: () => false });
+    const round = await held(h);
+    giveUp(h, round.peer);
+    await tick();
+    const started = h.peers.length;
+    assert.deepEqual([h.reports, h.sources], [["builtin_tool_blocked"], ["controls_check"]]);
+    assert.deepEqual(h.submit(returned(round)).submitted, err("result_not_used"));
+    assert.equal(h.peers.length, started);
+  });
+}
+
+for (const reason of ["refusal", "max_tokens", "max_turn_requests", "cancelled"] as const) {
+  it(`refuses a late result if the prompt ended with ${reason} while a call waits`, async () => {
+    const h = rig(dropPolicy, { holdTimeoutMs: 10_000 });
+    const round = await held(h);
+    round.peer.end(reason);
+    await tick();
+    assert.deepEqual(h.reports, ["result_not_used"]);
+    assert.deepEqual(h.submit(returned(round)).submitted, err("result_not_used"));
+    assert.equal(h.peers.length, 1);
+  });
+}
+
+it("never resumes a chat that stopped for a different fault while a call waits", async () => {
+  const h = rig(dropPolicy, { holdTimeoutMs: 10_000 });
+  const round = await held(h);
+  round.peer.context.onFailure("acp_protocol");
+  await tick();
+  assert.notDeepEqual(h.submit(returned(round)).submitted, ok(undefined));
+  assert.equal(h.peers.length, 1);
+});
+
 it("does not stop a held chat at the conversation cap", async () => {
   const h = rig(yieldPolicy, { ...limited, maxConversations: 1 });
   const round = await held(h);
@@ -1143,6 +1216,15 @@ it("keeps earlier output out of the replacement prompt outcome and usage estimat
   await tick();
   assert.partialDeepStrictEqual(h.usage, [{ outputTokens: 2 }, { outputTokens: 0, outcome: "error" }]);
   assert.deepEqual(next.errors, [["sample_error", undefined]]);
+});
+
+it("starts no replacement after a tool search if a tool of the agent possibly ran", async () => {
+  const h = rig({}, {}, {}, { checkOwnCalls: () => false });
+  const { replace } = await search(h);
+  assert.deepEqual(replace().submitted, err("builtin_tool_blocked"));
+  await tick();
+  assert.deepEqual([h.reports, h.sources, h.peers.length], [["builtin_tool_blocked"], ["controls_check"], 1]);
+  assert.deepEqual(replace().submitted, err("result_not_used"));
 });
 
 it("starts a new text allowance after a replacement", async () => {

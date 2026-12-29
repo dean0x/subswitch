@@ -27,7 +27,7 @@ const rows = {
   system_text_changed: [409, "The system text changed during the Grok conversation. Send a new message."],
   tool_results_mismatch: [409, "The tool results do not match the held Grok tool calls."],
   result_not_used: [409, "The Grok conversation can not use this tool result. Send a new message."],
-  hold_timeout: [409, "This tool call took longer than the time limit (1800 s by default), with its permission prompt. Send your message again. Start long work in the background."],
+  hold_timeout: [409, "This tool call took longer than the time limit (3300 s by default), with its permission prompt. Send your message again. Start long work in the background."],
   builtin_tool_blocked: [409, "Grok used one of its own tools, outside the permissions of Claude Code. Subswitch stopped the chat. Send a new message to continue."],
   model_unavailable: [409, "Grok did not confirm the model for this chat."],
   request_already_failed: [409, "This request failed in an earlier reply."],

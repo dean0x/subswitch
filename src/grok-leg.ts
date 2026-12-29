@@ -6,6 +6,7 @@ import { createAcpLeg, replyAcpFailure, type AcpLegRuntime } from "./acp-leg.js"
 import { ACP_FIXED_LIMITS } from "./acp-limits.js";
 import { AcpUsageRecorder } from "./acp-usage.js";
 import { workspaceClock, type AcpStartTime, type AcpWorkspaceOptions } from "./acp-workspace.js";
+import { GROK_KEEPALIVE_MS } from "./grok-contract.js";
 import { GROK_ERRORS } from "./grok-errors.js";
 import type { GrokGuard, GrokGuardRecord } from "./grok-guard.js";
 import { createGrokChecks, grokProfile } from "./grok-profile.js";
@@ -17,8 +18,8 @@ import { err, ok, type Result } from "./result.js";
 export type GrokLegError = keyof typeof GROK_ERRORS;
 
 export const GROK_MCP_PATH = "/__subswitch/grok/mcp";
-export const createGrokBridge = () => createAcpBridge<GrokLegError>({ path: GROK_MCP_PATH,
-  capabilityHeader: "x-subswitch-capability", requestRefused: "Invalid request",
+export const createGrokBridge = (keepAliveMs: number = GROK_KEEPALIVE_MS) => createAcpBridge<GrokLegError>({
+  path: GROK_MCP_PATH, keepAliveMs, capabilityHeader: "x-subswitch-capability", requestRefused: "Invalid request",
   callRefused: "Subswitch did not accept this tool call. It did not run.", methodNotFound: "Method not found" });
 
 type Runtime = AcpLegRuntime<GrokWorkspace, GrokLegError, undefined>;
@@ -163,6 +164,7 @@ export const createGrokLeg = (options: GrokLegOptions) => {
           chat.guard.endPrompt();
           return chat.checks.endPrompt() ? ok(undefined) : err("builtin_tool_blocked");
         },
+        checkOwnCalls: workspace => chats.get(workspace.bridgeName)?.checks.endPrompt() === true,
         readStopEvidence: async () => undefined, initialStopEvidence: undefined,
       };
       return ok({ workspaces, controls, runner: startRunner(ready.value), stateDir, port });

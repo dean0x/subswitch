@@ -5,7 +5,7 @@ description: "Use for the Grok Build route, ACP start and turns, the tool guard,
 category: architecture
 directories: [src, test/helpers, test/unit, test/integration]
 created: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 
 # Grok Build route
@@ -21,7 +21,8 @@ updated: 2026-12-28
 - **KB-INV-8** `arm` starts a new guard generation after the self-test. `endPrompt` starts another generation and clears unused decisions. A request body from an old generation cannot grant a call. See `src/grok-guard.ts`.
 - **KB-INV-9** Read a call name from `_meta["x.ai/tool"].name` before `title`. Merge partial reports by call ID. Keep identity parts, not tool arguments, in `partialCalls` in `src/grok-profile.ts`.
 - **KB-INV-10** Keep the Grok profile options local. Do not change ACP defaults for Antigravity or Devin. `test/unit/acp-golden.test.ts` pins Antigravity bytes.
-- **KB-INV-11** Prefer an idle chat if it can give the needed place. Otherwise, only a chat that waits for a tool result can give its place. Resume it only with a full batch of its own tool result IDs. See `oldestHeld` and `yieldedResult` in `src/acp-conversation.ts`.
+- **KB-INV-11** Prefer an idle chat if it can give the needed place. Otherwise, only a chat that waits for a tool result can give its place. Resume it only with a full batch of its own tool result IDs. A held call that Grok closes resumes the same way, until the hold limit or the message limit. The same holds if Grok ends its prompt with `end_turn` or exits while a call waits, but never after another fault. Before each resume, and before a new chat replaces a held chat because a tool search added a tool, `checkOwnCalls` must find no open own call; else the chat stops as `builtin_tool_blocked`. The Grok bridge also sends signs of life on a held call. See `oldestHeld`, `giveUp`, `stopResumable` and `yieldedResult` in `src/acp-conversation.ts` and `keepOpen` in `src/acp-bridge.ts`.
+- **KB-INV-12** Never start a Grok prompt with the text of the user. Grok takes a leading `/` as its own command. The guide or the history preface starts the first message, and `messagePreface` in `src/grok-profile.ts` starts each later one.
 - **KB-AP-1** Do not use an ACP tool report as proof that the hook gave permission. The hook checks before a tool runs; `ownCalls` checks what Grok reports. Keep both controls.
 - **KB-AP-2** Do not admit a new own tool name on the strength of a list or a fake. Require live proof of hook refusal and a failed report first. Add only proven names to `GROK_OWN_TOOL_NAMES`. Never add a web tool.
 - **KB-AP-3** Do not start an installed program in tests. Keep the fake-only start exception in `test/helpers/deny-exec-file.ts` and the loopback guard in `test/helpers/network-guard.mjs`.
@@ -70,7 +71,7 @@ Refuse a truncated input. Refuse `file` and `tool_input_file` keys in the tool i
 
 The hook uses a bounded loopback request. A dropped connection fails the transport check. A silent connection reaches the curl time limit first. An incorrect reply fails the size or private-value check, even on HTTP 200. Only the pinned reply proves that the guard allowed this event. The shell prints the decision itself. The tool hook has `failClosed`; the start hook gives proof only and does not decide tool access.
 
-The relay checks reports independently. It checks for own calls even when Grok reports a call before the hook. `take` matches the full input and removes one decision. The guard record ends with the bridge binding or the child process. At the end of each prompt, the leg clears unused decisions and checks the final report state.
+The relay checks reports independently. It checks for own calls even when Grok reports a call before the hook. `take` matches the full input and removes one decision. The guard record ends with the bridge binding or the child process. At the end of each prompt, the leg clears unused decisions and checks the final report state. It also checks this state before a held chat can resume.
 
 ## Known limits
 
@@ -83,8 +84,12 @@ The relay checks reports independently. It checks for own calls even when Grok r
 
 ### Observed with Grok 2.0.25
 
+On 2026-12-29, two checks went through the relay with Grok 2.0.25 on macOS, first at commit `c6da2dee` with `grok-4.6`.
+It passed Claude Code tool calls, a large result and a second chat, but failed a `/` message and a call over 5 minutes.
+After the repair, both rows passed at `6ef0ea70` with `grok-4.7`, and the hook refused all 6 own tools of the two checks.
+No check covered `grok-4.5` or another operating system.
+
 The live check on 2026-12-26 used an earlier hook command and did not go through the relay.
-Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
 The results below apply only to that live check.
 
 - A bridge Bash call had hook name `<bridge>__Bash` and input `{tool_name, tool_input}`. It reported `use_tool` with the same wrapper in `rawInput` and ended `completed`.

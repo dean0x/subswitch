@@ -15,6 +15,7 @@ Look for `devin_report_skipped` or `grok_report_skipped`. The relay writes at mo
 Each `skipSource` value is a fixed word. If a Devin or Grok chat fails, `errorOutputBytes` can give the size of the CLI error output, but no text.
 
 `grok_held_yield` means a Grok chat that waits for a tool result gave its place to another chat. The event has no fields.
+`grok_result_not_used` means a Grok chat closed a tool call or could not use its result. A new chat can still use a result that comes later.
 For Grok, `grok_guard_allowed` and `grok_guard_refused` record tool decisions.
 `grok_guard_failed` means the tool guard did not pass its test. `grok_guard_timeout` means the test took too long.
 `grok_model_confirmed` means Grok named the model of the chat.

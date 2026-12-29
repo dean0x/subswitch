@@ -8,8 +8,7 @@ Its model names start with `grok:`. Bare `grok` selects this route too.
 Use this route from Claude Code. The route is on when the `grok` program is installed. You do not need a config block.
 It needs your Grok sign-in.
 
-**No live check of this route through the relay has run yet.**
-See [Grok Build tool calls and chats](#grok-build-tool-calls-and-chats) for what Subswitch tested.
+**All rows of the live check of this route have passed, in two checks on different commits.** Both checks ran on 2026-12-29 with Grok 2.0.25 on macOS. See [what the checks did and did not show](#grok-build-tool-calls-and-chats).
 
 1. Install Grok Build, version 2.0.25 or later in major version 2.
    Subswitch accepts the Homebrew cask `grok-build`. The formula `grok` is a different tool.
@@ -82,15 +81,23 @@ Before each start, Subswitch tests its tool guard. If the test fails, Grok does 
 The guard needs `/bin/sh`, `/usr/bin/curl` and `/usr/bin/grep`.
 If Grok does not load the guard, the relay does not send your message. Your organization can turn off Grok hooks.
 The relay stops the chat if an own tool completes or stays open at the end of a prompt.
+It does the same if Grok drops a tool call, exits or gives its place while an own tool is open.
+A tool search that adds a tool also starts no new chat then.
 It also stops the chat if an own tool fails after it began and the guard has no request to match.
 Subswitch refuses a tool call with a `file` or `tool_input_file` key in its input.
 It also refuses a call with an input that Grok shortens for its hook.
 Subswitch did not test the connectors of a Grok account.
 
-**Live check.** On 2026-12-26, Grok 2.0.25 loaded the hook file and a hook refusal stopped one of its own tools.
-That check ran without the relay and used an earlier hook command.
-Tests with a simulated program cover the current hook command and the relay path.
-No live check has used the current hook command.
+**Live check.** On 2026-12-29, two checks went through the relay with Grok 2.0.25 on macOS.
+The first used `grok-4.6` and commit `c6da2dee`. Read, edit and command calls of Claude Code, a large tool result and a second chat passed.
+Two rows failed: a message that starts with `/`, and a tool call of more than 5 minutes.
+The second used `grok-4.7` and commit `6ef0ea70`, after the repair of both. The two rows passed.
+Grok tried 6 of its own tools in these checks, and the hook refused each one.
+No check covered `grok-4.5` or another operating system.
+
+Grok runs a prompt that starts with `/` as its own command, and the model does not see it.
+Before each later message of a chat, Subswitch puts one line, so your text stays text.
+On 2026-12-29, a live check passed with a first and a later message that start with `/`.
 
 Each chat has its own Grok process.
 Plan for one tool call at a time, so a task with many calls takes longer.
@@ -130,6 +137,14 @@ That chat starts again with its full history when its tool results arrive, which
 If no place is free, the relay returns the busy reply: HTTP 503 with a wait time of 15 s.
 Nothing ran for that request, so Claude Code can send it again by itself. Claude Code sets the number of tries.
 
+While a tool call waits for its result, Subswitch sends Grok a sign of life every 15 s.
+Grok can still close a long call. Then the Grok chat stops, and Claude Code goes on with the tool.
+When the result arrives, a new chat starts with the full history and that result, which costs tokens.
+Subswitch does not run the tool again. `holdTimeoutMs` and `requestTimeoutMs` still limit that result.
+The message limit also counts the time before the call. So only a call in the first 5 minutes of a message can wait for the full 55 minutes.
+On 2026-12-29, a live check lost a call after about 5 minutes. After the repair, a tool call of about 10 minutes stayed open, and its result arrived whole.
+Tests with a simulated program cover the new chat. No live check has covered the new chat or a wait near 55 minutes.
+
 | Key or fixed limit | Default | Maximum | Effect |
 | --- | --- | --- | --- |
 | `providers.grok.enabled` | unset | none | Only `false` turns the route off. |
@@ -137,7 +152,7 @@ Nothing ran for that request, so Claude Code can send it again by itself. Claude
 | `providers.grok.startTimeoutMs` | `30000` | `120000` | Stop the start at the time limit. |
 | `providers.grok.requestTimeoutMs` | `3600000` | `3600000` | Limit the whole message, with tool calls and permission prompts. |
 | `providers.grok.streamIdleTimeoutMs` | `300000` | `900000` | End the turn after this much silence. |
-| `providers.grok.holdTimeoutMs` | `1800000` | `1800000` | End the conversation if a tool result does not arrive in time. A permission prompt counts. |
+| `providers.grok.holdTimeoutMs` | `3300000` | `3300000` | End the conversation if a tool result does not arrive in time. A permission prompt counts. |
 | `providers.grok.conversationIdleMs` | `900000` | `3600000` | Expire an idle conversation. |
 | `providers.grok.maxLiveProcesses` | `8` | `16` | At the limit, close an idle process or let an eligible chat give its place. Otherwise return the busy reply. |
 | `providers.grok.maxActivePrompts` | `8` | `16` | At the limit, let an eligible chat give its place or return the busy reply. |

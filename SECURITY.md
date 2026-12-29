@@ -342,9 +342,9 @@ The relay stops the chat if Grok reports a call to one of its own tools without 
 The tool lookup is an exception. A stop does not prove that a tool did not run.
 Your own Grok settings and hooks load. Subswitch sets no flag to turn off MCP servers from these settings.
 
-**Live check.** On 2026-12-26, Grok 2.0.25 loaded the hook file and a hook refusal stopped one of its own tools.
-That check ran without the relay and used an earlier hook command.
-Tests with a simulated program cover the current hook command and the relay path. Neither has a live check.
+**Live check.** On 2026-12-29, two checks went through the relay with Grok 2.0.25 on macOS.
+All rows passed across the two checks, which used different commits.
+Grok tried 6 of its own tools in these checks, and the hook refused each one.
 No live check shows if Grok starts your own MCP servers in a relay chat. Subswitch did not test Grok account connectors.
 
 **Local files.** Grok keeps its chats in `~/.grok/sessions`. Subswitch does not remove them.
