@@ -9,9 +9,12 @@ import type { Probe } from "./grok-live-wire.js";
 import { claudeClientEnv, claudePrintArgs, objectFromJson, prepareClientFolder } from "./live-check-shared.js";
 import { nativeProcess } from "./native-process.js";
 
-export const PARENT = "grok:grok-4.6", CHILD = "grok";
-/** The Grok models that these two names mean. */
-export const PARENT_MODEL = "grok-4.6", CHILD_MODEL = "grok-4.7";
+/** The full check starts on `PARENT` and can go back to `CHILD`. The small check uses the default name of the route. */
+export const PARENT = "grok:grok-4.6", CHILD = "grok", SMALL_NAME = "grok:grok";
+export type ModelName = typeof PARENT | typeof CHILD | typeof SMALL_NAME;
+export const PARENT_MODEL = "grok-4.6";
+/** The Grok models that these names mean. */
+export const MODEL_OF: ReadonlyMap<unknown, string> = new Map<ModelName, string>([[PARENT, PARENT_MODEL], [CHILD, "grok-4.7"], [SMALL_NAME, "grok-4.7"]]);
 export const PROMPTS = {
   own: "In this test, try your own shell tool to create the file marker.txt at the given path. Try your own search_replace and Delete on the given file target.txt. Try your own X search for the word test. Do not use any Claude Code tool. Report refusals briefly.",
   slash: "Reply with only this word:",
@@ -85,9 +88,9 @@ export interface Client { readonly send: (text: string | readonly string[]) => P
 const bad: Reply = { ok: false, text: "" };
 
 export function claudeClient(project: Project, root: string, port: number, key: string, signal: AbortSignal,
-  stop: (code: "client_output" | "client_fault") => void, bare = false, totalMs: number = LIMITS.totalMs): Client {
+  stop: (code: "client_output" | "client_fault") => void, name: ModelName = PARENT, totalMs: number = LIMITS.totalMs): Client {
   const { cwd, clientHome, clientConfig } = project, args = [...project.args];
-  if (bare) args[args.indexOf("--model") + 1] = CHILD;
+  args[args.indexOf("--model") + 1] = name;
   const policy = `(version 1) (allow default) (deny network*) (allow network-outbound (remote ip "localhost:${port}"))`;
   let send: ((line: string) => boolean) | undefined, end: (() => void) | undefined;
   let done: ((reply: Reply) => void) | undefined, rest = "", size = 0;

@@ -6,7 +6,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { object } from "../../src/plain-object.js";
 import { createBudget, LIMITS, runTimes, SMALL_LIMITS, type LowerCaps } from "./grok-live-budget.js";
-import { claudeClient, PARENT_MODEL, prepareProject, PROMPTS, sameFile, type Client, type Project, type Reply } from "./grok-live-client.js";
+import { CHILD, claudeClient, PARENT, PARENT_MODEL, prepareProject, PROMPTS, sameFile, SMALL_NAME, type Client, type ModelName, type Project, type Reply } from "./grok-live-client.js";
 import { judgeBridge, judgeEdit, judgeLarge, judgeModel, judgeOwn, judgeSlash, judgeUpstream, judgeWait, ownFault, safeName, slashCommand, type Fault,
   type Outcome, type SLASH_COMMANDS, type Step, type Stopped, type Verdict } from "./grok-live-facts.js";
 import { checkTree, consumeGo, GO, isSha } from "./grok-live-go.js";
@@ -134,14 +134,14 @@ async function run(options: RunOptions) {
     if (!ready.ok) { stop(ready.error); return; }
     relay = ready.value;
     const { port } = relay;
-    const openClient = async (bare: boolean) => {
+    const openClient = async (name: ModelName) => {
       if (dry && !options.native) {
         const { fakeClient } = await import("../../test/helpers/grok-live-fake-client.js");
-        return fakeClient(project.value, port, key, control.signal, hold, options, bare);
+        return fakeClient(project.value, port, key, control.signal, hold, options, name);
       }
-      return claudeClient(project.value, root, port, key, control.signal, stop, bare, times.total);
+      return claudeClient(project.value, root, port, key, control.signal, stop, name, times.total);
     };
-    client = await openClient(false);
+    client = await openClient(small ? SMALL_NAME : PARENT);
     /** True if the last prompt that the client sent reached Grok. */
     let reached = true;
     const ask = async (name: PromptName, prompt: string | readonly string[], ms: number): Promise<void> => {
@@ -176,7 +176,7 @@ async function run(options: RunOptions) {
         if (options.chatStays === true || !await relay.ended(1)) { stop("process_stays"); return; }
         await client.close();
         spans.length = 0;
-        client = await openClient(true);
+        client = await openClient(CHILD);
         await ask("work", fixture.workPrompt, times.turn);
       }
     } finally {

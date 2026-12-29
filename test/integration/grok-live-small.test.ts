@@ -11,6 +11,9 @@ const done = { do: "say", text: "Done" } as const;
 const leftCall = (command: string) => ({ do: "call", tool: "Bash", input: { command }, leavesAfterMs: 600 }) as const;
 /** As the live program ran a command of its own: a text of its own, then an end with no model call. */
 const ownCommand = [{ do: "say", text: "Context: 10 tokens" }, { do: "stop", reason: "end_turn" }] as const;
+/** The models that the client asked for, that the relay selected, and that the usage of the prompts names. */
+const modelsOf = (report: { modelChecks: { requested: string }[]; models: string[]; reports: { modelUsageKeys: string[] }[] }) =>
+  [report.modelChecks.map(({ requested }) => requested), report.models, [...new Set(report.reports.flatMap(turn => turn.modelUsageKeys))]];
 type Turns = readonly { prompt: string; chat: number; startsWithSlash: boolean; commandLines: string[]; exactModelCalls: number | null }[];
 
 describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
@@ -21,6 +24,7 @@ describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual([report.success, report.check, report.blockers, report.waitPath, report.newChatCause, report.droppedAfterMs, report.fault],
       [true, "small", [], "kept_open", null, null, null]);
     assert.deepEqual([report.counts.starts, report.counts.prompts], [1, 3]);
+    assert.deepEqual(modelsOf(report), [["grok-4.7"], ["grok-4.7"], ["grok-4.7"]]);
     assert.ok(report.counts.modelCalls >= 3 && report.counts.modelCalls <= 7, text);
     assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });
     assert.ok(report.signs.comment >= 1, text);
@@ -40,6 +44,7 @@ describe("the rows of the small Grok live check", { concurrency: 3 }, () => {
     assert.deepEqual(causes, PASS);
     assert.deepEqual([report.success, report.blockers, report.waitPath, report.counts.starts, report.counts.prompts],
       [true, [], "new_chat", 2, 4]);
+    assert.deepEqual(modelsOf(report), [["grok-4.7", "grok-4.7"], ["grok-4.7", "grok-4.7"], ["grok-4.7"]]);
     assert.ok(report.droppedAfterMs > 0 && report.droppedAfterMs < 5_000, text);
     assert.deepEqual([report.newChatCause, report.resultNotUsed, report.processExited], ["closed_call", 1, 0]);
     assert.deepEqual(report.bashUse, { calls: 1, runs: 1 });

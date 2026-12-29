@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { object } from "../../src/plain-object.js";
-import { CHILD, PARENT, type Client, type Project, type Reply } from "../../e2e/gates/grok-live-client.js";
+import { PARENT, type Client, type ModelName, type Project, type Reply } from "../../e2e/gates/grok-live-client.js";
 import { CLIENT_TOOLS } from "../../e2e/gates/grok-live-facts.js";
 import { readCapped } from "../../e2e/gates/live-check-shared.js";
 
@@ -20,7 +20,7 @@ export interface FakeClientOptions {
 
 /** A stand-in for Claude Code. It runs the calls in the order of the model, whatever their number. */
 export const fakeClient = (project: Project, port: number, key: string, signal: AbortSignal, holdMs: number,
-  options: FakeClientOptions = {}, bare = false): Client => {
+  options: FakeClientOptions = {}, name: ModelName = PARENT): Client => {
   const history: object[] = [];
   let used = false, bashCalls = 0, bashRuns = 0;
   const request = async (model: string, messages: readonly object[], names: readonly string[]) => {
@@ -79,7 +79,7 @@ export const fakeClient = (project: Project, port: number, key: string, signal: 
   return {
     send: text => {
       history.push(user([text].flat().map(part => ({ type: "text", text: part }))));
-      return converse(bare ? CHILD : PARENT, history, CLIENT_TOOLS);
+      return converse(name, history, CLIENT_TOOLS);
     },
     close: async () => {},
     bashUse: () => ({ calls: bashCalls, runs: bashRuns }),

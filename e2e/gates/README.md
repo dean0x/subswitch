@@ -372,6 +372,7 @@ See [Grok Build](../../docs/providers/grok.md#grok-build).
 ### Small mode
 
 The small mode tests only the text with `/` and the long wait, on one chat. It uses the same script.
+It uses `grok:grok`, the default name of the route, which selects `grok-4.7`. The report names the model in `models` and in `modelUsageKeys`.
 
 ```sh
 npm run probe:grok -- --print --small

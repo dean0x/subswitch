@@ -17,7 +17,7 @@ import { GROK_EVENTS } from "../../src/provider-events.js";
 import { err, ok } from "../../src/result.js";
 import { buildDeps, createProxyServer, listenServer, readAgyProcessStartTime } from "../../src/server.js";
 import { LIMITS, type createBudget } from "./grok-live-budget.js";
-import { CHILD, CHILD_MODEL, PARENT, PARENT_MODEL } from "./grok-live-client.js";
+import { MODEL_OF } from "./grok-live-client.js";
 import { anthropicStub, boundClaudeReply, close } from "./live-check-shared.js";
 import { CAPABILITY_HEADER, type wireEvidence } from "./grok-live-wire.js";
 import { judgeCleanup, safeName } from "./grok-live-facts.js";
@@ -116,8 +116,7 @@ export async function probeRelay(options: {
     children.push({ child, identity, exited, ...(folder === undefined ? {} : { folder }) });
     if (kind === "starts") {
       modelChecks.push({ verdict: "unconfirmed" });
-      const asked = askContext.getStore()?.model;
-      wire.attach(child, chat, asked === PARENT ? PARENT_MODEL : asked === CHILD ? CHILD_MODEL : undefined);
+      wire.attach(child, chat, MODEL_OF.get(askContext.getStore()?.model));
       child.stderr.on("data", (chunk: Buffer) => { if ((outputBytes += chunk.length) > LIMITS.bytes) stop("client_output"); });
     }
     if (kind === "versions") {
@@ -139,7 +138,7 @@ export async function probeRelay(options: {
   if (!built.ok) return err("setup_error" as const);
   const { sharedRouting: _sharedRouting, ...deps } = built.value;
   const stub = anthropicStub(() => {}, "", "Not a probe route");
-  const server = createProxyServer({ ...deps, resolve: name => name === CHILD || name === PARENT ? deps.resolve(name) : { kind: "unresolved" },
+  const server = createProxyServer({ ...deps, resolve: name => MODEL_OF.has(name) ? deps.resolve(name) : { kind: "unresolved" },
     forwardAnthropic: (req, res) => {
     if (req.url?.split("?")[0] === "/v1/messages/count_tokens") {
       tokenRequests++;
