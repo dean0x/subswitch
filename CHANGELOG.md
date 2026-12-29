@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **The Grok Build route is on by default.** If you are signed in to the `grok` program of Grok Build, its `grok:` names work with no login command, notice or question. The text of a request that uses such a name goes to xAI.
+  To turn the route off, add `"grok": { "enabled": false }` to the `providers` object of the config file that your relay reads. The default file is `~/.config/subswitch/config.json`. A project config file cannot hold this setting.
+  A `providers.grok` block only changes settings.
+  After the update, stop the old relay and start it again.
+- Grok Build needs version 2.0.25 or later in major version 2. All rows of its live check have passed on macOS, in two checks on different commits. No live check covered a wait near 55 minutes or a late result in a new chat. See [Grok Build](docs/providers/grok.md#grok-build).
+- A local program, or an agent file or settings file in a cloned repository, can start `grok` with your sign-in. With no `providers.grok` block, text `subswitch doctor` lists the pins that it finds in `.claude/agents`. It does not check settings files. Check them yourself. Its check of the program then looks only at the installation and does not change the exit code.
+- `subswitch models`, its `--json` form, the start banner and the health reply of the relay show the three Grok Build models by default, also when the program is not installed. `models --json` then also has a top-level `grok` object. With no block, the health reply has `state: "on"` and `configured: false`.
+- `subswitch login grok` has no step to do. It prints one line that tells you where to sign in, and exits 0.
+- `subswitch doctor --json` adds a `grok` row. Its `program` field reports `found`, `not_found`, `unknown` or `null` if the route is off. The check starts no program.
+- `subswitch models --json --schema-version 4` adds a Grok provider row. When the route is on, `families` has one row for `grok` and one for each of its three models.
+
+### Removed
+
+- **BREAKING:** The route through the Cursor CLI. Composer goes away. The `providers.cursor` block has no effect, and Subswitch does not start the Cursor CLI.
+  If you have only the Cursor CLI, install Grok Build and sign in. See [Set up Grok Build](docs/providers/grok.md#set-up-grok-build).
+  - `providers.cursor.enabled: false` has no effect. To turn the Grok route off, set `providers.grok.enabled` to `false`.
+  - Saved names such as bare `grok` and `cursor:grok-4.7-high` now select Grok Build by default. Requests on this route go to xAI instead of Cursor and use your Grok sign-in. The effort level and `-fast` have no effect.
+  - Bare `composer` and each other `cursor:` name get HTTP 400: "This name belongs to a route that was removed. Subswitch has only Grok models here. Select `grok:grok`." Subswitch sends nothing to Anthropic for them.
+  - An alias whose name starts with `grok:` does not work any more. Rename it.
+  - A saved redirect to a removed route loads and does nothing. A config that loaded before still loads.
+  - The relay drops a saved `authFallbacks` entry for bare `grok` or a saved Grok name, and logs the reason `source_not_allowed`.
+  - `subswitch models --json` removed the top-level `cursor` field but kept `schemaVersion: 1`. Check that a provider field is present before you use it.
+  - In `subswitch models --json --schema-version 4`, the `cursor` provider row has no `allowPaidModels` field. `families` has no Cursor rows, and `billing` no longer has the value `paid`.
+  - In `subswitch doctor --json`, the `cursor` row now has `state: "removed"` and `enabled: false` instead of a sign-in result.
+  - The old state folders stay on the disk: `cursor`, `cursor-config`, `cursor-cwd` and `cursor-usage` in `~/.cache/subswitch`, or in `subswitch` under `XDG_CACHE_HOME`. Stop the old relay first. You can delete them.
+
 ## [0.18.0] - 2026-12-26
 
 ### Changed

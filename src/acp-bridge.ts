@@ -52,6 +52,8 @@ interface AcpBridgeOptions {
   readonly requestRefused: string;
   readonly callRefused: string;
   readonly methodNotFound: string;
+  /** A held call answers as an event stream and sends a sign of life at this interval. Without it, it sends nothing. */
+  readonly keepAliveMs?: number;
 }
 
 interface HeldPost {
@@ -74,8 +76,12 @@ interface Binding<E extends string> {
 const token = (value: string | string[] | undefined): Buffer | undefined =>
   typeof value === "string" && TOKEN.exec(value)?.[0] === value ? Buffer.from(value, "ascii") : undefined;
 
+const sseEvent = (message: object): string => `event: message\ndata: ${JSON.stringify(message)}\n\n`;
+
 const answer = (res: ServerResponse, status: number, body?: object, headers: Record<string, string> = {}): void => {
   if (res.destroyed) return;
+  // A held call can have an open event stream. Its answer is the last event.
+  if (res.headersSent) { res.end(body === undefined ? undefined : sseEvent(body)); return; }
   // Keep the response headers visible to local observers through the finish event.
   for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
   if (body !== undefined) res.setHeader("content-type", "application/json");
@@ -84,7 +90,7 @@ const answer = (res: ServerResponse, status: number, body?: object, headers: Rec
 };
 
 type ReadFailure = "large" | "timeout" | "revoked" | "closed";
-const bodyBytes = (req: IncomingMessage, signal: AbortSignal): Promise<Result<Buffer, ReadFailure>> => {
+export const bodyBytes = (req: IncomingMessage, signal: AbortSignal): Promise<Result<Buffer, ReadFailure>> => {
   const cap = ACP_FIXED_LIMITS.maxMcpBodyBytes;
   if (signal.aborted) return Promise.resolve(err("revoked"));
   if (req.destroyed) return Promise.resolve(err("closed"));
@@ -118,9 +124,25 @@ const withinToolInputLimit = (input: ObjectValue): boolean => {
   catch { return false; }
 };
 
+/**
+ * A client can give up a request that sends nothing for some minutes. Send progress if the call has a token, else a
+ * comment. A call that ends before the first interval keeps the plain JSON form. Returns the stop of the signs.
+ */
+const keepOpen = (res: ServerResponse, intervalMs: number, params: unknown): (() => void) => {
+  const token = object(object(params)?._meta)?.progressToken;
+  let progress = 0;
+  const timer = setInterval(() => {
+    if (res.destroyed || res.writableEnded) return;
+    if (!res.headersSent) res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    res.write(isRpcId(token) ? sseEvent({ jsonrpc: "2.0", method: "notifications/progress",
+      params: { progressToken: token, progress: ++progress, message: "The tool is still running." } }) : ": wait\n\n");
+  }, intervalMs).unref();
+  return () => { clearInterval(timer); };
+};
+
 const hold = async <E extends string>(binding: Binding<E>, id: RpcId, params: unknown, res: ServerResponse,
   atHeaders: { readonly turn: AcpBridgeTurn<E> | undefined; readonly window: ReturnType<AcpBridgeTurn<E>["callWindow"]> | undefined },
-  notice: McpToolResult,
+  notice: McpToolResult, keepAliveMs: number | undefined,
 ): Promise<void> => {
   const turn = binding.owner.currentTurn();
   const data = object(params);
@@ -153,10 +175,12 @@ const hold = async <E extends string>(binding: Binding<E>, id: RpcId, params: un
   binding.reserved.add(id);
   if (budget !== undefined) budget.bridgeCalls++;
   const result = await new Promise<McpToolResult | undefined>((resolve) => {
+    let stopSigns: (() => void) | undefined;
     const finish = (result?: McpToolResult): boolean => {
       if (binding.held.get(id) !== post) return false;
       binding.held.delete(id);
       clearTimeout(timer);
+      stopSigns?.();
       res.off("close", reportLost);
       resolve(result);
       return true;
@@ -176,6 +200,7 @@ const hold = async <E extends string>(binding: Binding<E>, id: RpcId, params: un
     res.once("close", reportLost);
     const accepted = turn.hold(call);
     if (!accepted.ok && post.settleLost()) turn.fail(accepted.error);
+    if (keepAliveMs !== undefined && binding.held.get(id) === post) stopSigns = keepOpen(res, keepAliveMs, params);
   });
   if (result === undefined) return;
   if (res.destroyed) { turn.fail("process_exited"); return; }
@@ -190,7 +215,7 @@ const hold = async <E extends string>(binding: Binding<E>, id: RpcId, params: un
 };
 
 export const createAcpBridge = <E extends string = never>({ path, capabilityHeader, requestRefused, callRefused,
-  methodNotFound }: AcpBridgeOptions) => {
+  methodNotFound, keepAliveMs }: AcpBridgeOptions) => {
   const bindings = new Set<Binding<E>>();
   const capabilityHeaderKey = capabilityHeader.toLowerCase();
   const notice = { isError: true, content: [{ type: "text", text: callRefused }] } as const;
@@ -296,7 +321,12 @@ export const createAcpBridge = <E extends string = never>({ path, capabilityHead
           answer(res, 202);
           return;
         }
-        if (method === "tools/call") { await hold(binding, id, frame?.params, res, atHeaders, notice); return; }
+        if (method === "tools/call") {
+          // The client must say that it reads an event stream.
+          const signs = req.headers.accept?.includes("text/event-stream") === true ? keepAliveMs : undefined;
+          await hold(binding, id, frame?.params, res, atHeaders, notice, signs);
+          return;
+        }
         if (method === "tools/list") {
           const tools = binding.owner.currentTurn()?.tools ?? [];
           if (tools.some(({ name }) => !isToolName(name))) { refuse(res, 400, id); return; }

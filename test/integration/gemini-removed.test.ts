@@ -123,11 +123,9 @@ for (const [tp, label, block] of blockForms) {
     assert.equal(json.code, 0, json.stderr);
     assert.deepEqual(doctorReport.parse(JSON.parse(json.stdout)).providers.find(row => row.id === "gemini"),
       { id: "gemini", enabled: false, state: "removed", expiresAt: null, renewable: false });
-    // The Cursor and Z.ai presence probes prove that the darwin child records a real Keychain call attempt.
-    const login = join(keychainsPath(relay.folders), "login.keychain-db");
-    assert.deepEqual(json.calls.sort(), ["execFile /usr/bin/security", "execFile /usr/bin/security",
-      `keychain ${JSON.stringify(["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"])}`,
-      `keychain ${JSON.stringify(["find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", login])}`]);
+    // The Z.ai presence probe proves that the darwin child records a real Keychain call attempt.
+    assert.deepEqual(json.calls.sort(), ["execFile /usr/bin/security",
+      `keychain ${JSON.stringify(["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"])}`]);
     assert.deepEqual({ text: doctor.fileCalls, json: json.fileCalls }, { text: [], json: [] },
       "Doctor must not directly access Keychain files");
 

@@ -7,9 +7,12 @@ import { err, ok, type Result } from "./result.js";
 
 const MAX_PATH_ENTRIES = 1024;
 
-/** The usual install folders of a CLI, in search order. A login service does not have them on its PATH. */
-export const cliInstallFolders = (home: string): readonly string[] =>
-  [join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+/**
+ * The usual install folders of a CLI, in search order. A login service does not have them on its PATH.
+ * `own` holds the more folders of one program. They come before the Homebrew folders.
+ */
+export const cliInstallFolders = (home: string, own: readonly string[] = []): readonly string[] =>
+  [join(home, ".local", "bin"), ...own, "/opt/homebrew/bin", "/usr/local/bin"];
 
 type CheckLayout = (binary: string, directory: string, fs: BinaryTrustFs, uid: number, candidate: string) => boolean;
 

@@ -4,6 +4,7 @@ import { abortable } from "./abortable.js";
 import type { AgyRunner } from "./agy-runner.js";
 import { devinDataHome, type DevinCommandDeps } from "./devin-runner.js";
 import { inspectDevinLayout } from "./devin-sign-in.js";
+import type { GrokRunner } from "./grok-runner.js";
 import type { BoundedFileReadError } from "./bounded-file.js";
 import { codexRecordState } from "./codex-auth.js";
 import type { AppBundleTrustFs } from "./binary-trust.js";
@@ -14,7 +15,6 @@ import { probeOllama, type OllamaHttpBudget, type OllamaHttpDeps } from "./ollam
 import { connectRefused, detectOllamaInstall } from "./ollama-install.js";
 import { ollamaSnapshotLocation, readOllamaSnapshot, type OllamaSnapshot } from "./ollama-snapshot.js";
 import type { ProveOllamaOwner } from "./ollama-owner.js";
-import type { KeychainItem, KeychainReadError } from "./keychain-read.js";
 import type { KimiErrorCode } from "./kimi-errors.js";
 import type { KeyProviderId } from "./api-key-specs.js";
 import { PROVIDER_IDS, type ProviderId } from "./models.js";
@@ -25,7 +25,6 @@ const PROBE_MS = 1_000;
 const TOTAL_MS = 3_000;
 const MAX_PROVIDERS = 16;
 const MAX_OUTPUT_BYTES = 16 * 1024;
-const CURSOR_ITEM = { service: "cursor-access-token", account: "cursor-user" } as const;
 
 type Presence = "present" | "absent" | "unknown";
 type State = "signed_in" | "signed_out" | "expired" | "unknown" | "not_checked" | "removed";
@@ -58,18 +57,14 @@ export interface DoctorJsonDeps {
   readonly readBoundedFile: (path: string, cap: number, signal: AbortSignal) => Promise<Result<Buffer | undefined, BoundedFileReadError>>;
   /** Read the validated store record only. Stop the read on abort. */
   readonly readKimi: (path: string, signal: AbortSignal) => Promise<Result<{ readonly expires_at: number }, KimiErrorCode>>;
-  /**
-   * Query only attributes at the fixed login Keychain path. Omit `-w` and `-g`.
-   * Apply a deadline and use `SIGKILL` on timeout or abort.
-   * One test with a locked Keychain showed no dialog. This result is not a platform guarantee.
-   */
-  readonly probeKeychain: (item: KeychainItem, signal: AbortSignal) => Promise<Result<{ readonly modifiedAtMs: number }, KeychainReadError>>;
   /** Check the directory entry once. Do not open or follow the file. */
   readonly lstat: (path: string, signal: AbortSignal) => Promise<{ readonly isFile: () => boolean }>;
   /** For the layout check only. The type gives no way to start the program. */
   readonly agyRunner?: (binaryPath: string | undefined) => Pick<AgyRunner, "checkLayout">;
   /** For the layout check only: `inspectDevinLayout` starts no program. */
   readonly devin?: DevinCommandDeps;
+  /** For the layout check only. The type gives no way to start the program. */
+  readonly grokRunner?: (binaryPath: string | undefined) => Pick<GrokRunner, "checkLayout">;
 }
 
 type OllamaRow = { readonly name: string; readonly verdict: OllamaSnapshot["rows"][number]["verdict"]
@@ -152,13 +147,6 @@ const observe = async <T>(run: () => Promise<T>, signal: AbortSignal): Promise<T
   }
 };
 
-const keychainPresence = async (deps: DoctorJsonDeps, item: KeychainItem, signal: AbortSignal): Promise<Presence> => {
-  if (deps.platform !== "darwin") return "unknown";
-  const result = await observe(() => deps.probeKeychain(item, signal), signal);
-  if (result?.ok) return "present";
-  return result?.error === "missing" ? "absent" : "unknown";
-};
-
 const filePresence = async (path: string, deps: DoctorJsonDeps, signal: AbortSignal): Promise<Presence> => {
   const presence = await observe(async () => {
     try {
@@ -214,20 +202,14 @@ const probes: Readonly<Record<ProviderId, Probe>> = {
     apiKeyProbe("zai", false)(config, deps, config.providers.zai.enabled !== false, budget),
   gemini: async () => signIn("removed"),
   agy: async () => signIn("not_checked"),
+  grok: async () => signIn("not_checked"),
   devin: async (config, deps, _enabled, { signal }) => {
     if (!directProviderState(config, "devin").requestable) return signIn("not_checked");
     if (deps.home === undefined || !isAbsolute(deps.home)) return signIn("unknown");
     const presence = await filePresence(join(devinDataHome(deps.env ?? {}, deps.home), "devin", "credentials.toml"), deps, signal);
     return signIn(presenceState[presence]);
   },
-  cursor: async (_config, deps, _enabled, { signal }) => {
-    const { home } = deps;
-    const [keychain, file] = await Promise.all([keychainPresence(deps, CURSOR_ITEM, signal),
-      home === undefined || !isAbsolute(home) ? "unknown" : filePresence(join(home, ".cursor", "auth.json"), deps, signal)]);
-    if (keychain === "present" || file === "present") return signIn("signed_in");
-    if (keychain === "absent" && file === "absent") return signIn("signed_out");
-    return signIn("unknown");
-  },
+  cursor: async () => signIn("removed"),
   ollama: async (config, deps, enabled, budget) => signIn((await inspectOllama(config.providers.ollama, deps.ollama, enabled, budget)).state),
 };
 
@@ -243,7 +225,7 @@ const withDeadline = async <T>(ms: number, run: (budget: OllamaHttpBudget) => Pr
 };
 
 type Program = "found" | "not_found" | "unknown";
-type ProgramId = Extract<ProviderId, "agy" | "devin">;
+type ProgramId = Extract<ProviderId, "agy" | "devin" | "grok">;
 
 /** The install layout check of each CLI route. An error is its fault code. */
 const layoutChecks: Readonly<Record<ProgramId, (config: LoadConfigResult["config"], deps: DoctorJsonDeps) => Result<unknown, string>>> = {
@@ -252,7 +234,9 @@ const layoutChecks: Readonly<Record<ProgramId, (config: LoadConfigResult["config
     const layout = inspectDevinLayout(config.providers.devin, deps.devin);
     return layout.ok ? layout : err(layout.error.code);
   },
+  grok: (config, deps) => deps.grokRunner?.(config.providers.grok.binaryPath).checkLayout() ?? err("unwired"),
 };
+const hasProgram = (id: ProviderId): id is ProgramId => Object.hasOwn(layoutChecks, id);
 
 /** Null means that the route is off. A check that did not run, or found another fault, gives `unknown`. */
 const checkProgram = (
@@ -291,9 +275,7 @@ export const runDoctorJson = async (
     // Layout checks are synchronous, so the timer can not stop them. Run them last, one at a time,
     // and read the clock before each one.
     const expired = () => total.signal.aborted || cancel?.aborted === true || Date.now() >= total.deadline;
-    return rows.map((row) => row.id === "agy" || row.id === "devin"
-      ? { ...row, program: checkProgram(row.id, config, deps, expired) }
-      : row);
+    return rows.map((row) => hasProgram(row.id) ? { ...row, program: checkProgram(row.id, config, deps, expired) } : row);
   });
   const line = `${JSON.stringify({ schema: 1, version: SUBSWITCH_VERSION, checkedAt, providers })}\n`;
   return Buffer.byteLength(line, "utf8") <= MAX_OUTPUT_BYTES ? ok(line) : err("output_limit");

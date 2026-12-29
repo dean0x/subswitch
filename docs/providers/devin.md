@@ -128,7 +128,7 @@ See [Devin config keys and limits](#devin-config-keys-and-limits).
 
 ### Devin usage records
 
-Each recorded prompt adds a line to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [state folder location](grok.md#cursor-data-and-local-access).
+Each recorded prompt adds a line to `<stateDir>/devin-usage/<port>/devin-usage.jsonl`. See the [state folder location](grok.md#grok-build-data-and-local-files).
 A limit before the first prompt also adds a line, with zero counts.
 
 | Field | Content |

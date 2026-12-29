@@ -4,7 +4,7 @@ import type { ObjectValue } from "./plain-object.js";
 export type AcpPermissionDecision = boolean | "late_tool_call";
 export interface AcpAgentBudget { agentBytes: number }
 
-export type AcpRequestKind = "initialize" | "session/new" | "session/set_model" | "session/prompt";
+export type AcpRequestKind = "initialize" | "authenticate" | "session/new" | "session/set_model" | "session/prompt";
 export type AcpClientError = "acp_protocol" | "builtin_tool_blocked" | "controls_unavailable" | "conversation_busy"
   | "model_unavailable" | "permission_unanswerable" | "process_exited" | "relay_shutting_down" | "start_timeout" | "turn_timeout";
 
@@ -59,6 +59,8 @@ export interface AcpProfile<E extends string = never> {
    */
   readonly namesOwnTool?: (parts: ObjectValue, bridge: string, request?: ObjectValue) => boolean;
   readonly newSessionMeta?: (server: McpHttpServer) => ObjectValue;
+  /** The fixed parameters of one sign-in request between `initialize` and `session/new`. Without them, no such request goes out. */
+  readonly authenticate?: Readonly<ObjectValue>;
   readonly selectModel: boolean;
   readonly bridgeTool: (call: ObjectValue | undefined, bridge: string) => string | undefined;
   readonly admitPermission: (tool: string, toolCallId: string | undefined, tools: () => ReadonlySet<string> | undefined) => boolean;
@@ -71,7 +73,14 @@ export interface AcpProfile<E extends string = never> {
   readonly peerError: (error: AcpPeerError, command: AcpRequestKind) => E | AcpClientError | AcpProfileFault<E>;
   /** The model that a session reply or update names. */
   readonly sessionModel?: (frame: Readonly<ObjectValue>) => string | undefined;
-  readonly checkSession?: (kind: "reply" | "update", frame: Readonly<ObjectValue>, model: string) => AcpProfileFault<E> | undefined;
+  /**
+   * `reply` is the reply to `session/new`. `model_reply` is the reply to `session/set_model`.
+   * `foreign`: the update is not proven to be of this session.
+   */
+  readonly checkSession?: (kind: "reply" | "model_reply" | "update", frame: Readonly<ObjectValue>, model: string,
+    foreign?: boolean) => AcpProfileFault<E> | undefined;
+  /** The usage in the reply to `session/prompt`, if the peer does not put it in `usage`. */
+  readonly promptUsage?: (reply: Readonly<ObjectValue>, model: string) => ObjectValue | undefined;
   readonly failureDetail?: (error: E | AcpClientError, model: string, listed: readonly string[]) => string | undefined;
   readonly transportEnd: "partial_line" | "process_exited";
 }

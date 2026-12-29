@@ -10,31 +10,34 @@ const cases = [
     "  together  4 models  (not turned on)",
     "  kimi      4 models  (auto)",
     "  gemini    0 models  (removed)",
-    "  cursor    4 models  (auto)",
+    "  cursor    0 models  (removed)",
     "  zai       3 models  (not turned on)",
     "  agy       12 models  (auto)",
     "  devin     7 models  (auto)",
+    "  grok      3 models  (auto)",
   ]],
   ["off", { providers: {
     kimi: { enabled: false }, gemini: { enabled: false }, cursor: { enabled: false }, zai: { enabled: false }, agy: { enabled: false },
-    devin: { enabled: false },
+    devin: { enabled: false }, grok: { enabled: false },
   } }, [
     "  together  4 models  (not turned on)",
     "  kimi      4 models  (not turned on)",
     "  gemini    0 models  (removed); ignored keys: providers.gemini.enabled",
-    "  cursor    0 models  (not turned on)",
+    "  cursor    0 models  (removed)",
     "  zai       3 models  (not turned on)",
     "  agy       0 models  (not turned on)",
     "  devin     0 models  (not turned on)",
+    "  grok      0 models  (not turned on)",
   ]],
-  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true }, together: {}, zai: {}, agy: {}, devin: {} } }, [
+  ["configured", { providers: { kimi: {}, gemini: {}, cursor: { allowPaidModels: true }, together: {}, zai: {}, agy: {}, devin: {}, grok: {} } }, [
     "  together  4 models  → api.together.ai",
     "  kimi      4 models  → api.kimi.ai",
     "  gemini    0 models  (removed)",
-    "  cursor    12 models  → Cursor CLI",
+    "  cursor    0 models  (removed)",
     "  zai       3 models  → api.z.ai",
     "  agy       12 models  → agy CLI",
     "  devin     7 models  → Devin CLI",
+    "  grok      3 models  → Grok CLI",
   ]],
 ] as const;
 
@@ -54,9 +57,12 @@ for (const [mode, config, expected] of cases) {
     assert.deepEqual(body.providers.find(({ id }) => id === "devin"), {
       id: "devin", configured: enabled, modelCount: on ? 7 : 0, state: on ? "on" : "off",
     });
+    assert.deepEqual(body.providers.find(({ id }) => id === "grok"), {
+      id: "grok", configured: enabled, modelCount: on ? 3 : 0, state: on ? "on" : "off",
+    });
     assert.equal((await classifyRelay(relay.port, { home: relay.folders.home })).kind, "verified");
     assert.equal(rows.some(row => /^  zai terms:/.test(row)), false);
-    assert.deepEqual(rows.filter((row) => /^  (together|kimi|gemini|cursor|zai|agy|devin) +\d+ models?/.test(row)), expected);
+    assert.deepEqual(rows.filter((row) => /^  (together|kimi|gemini|cursor|zai|agy|devin|grok) +\d+ models?/.test(row)), expected);
     assert.deepEqual(await readExecLog(relay.folders), ["preload"], "Serve and health run no provider command");
   });
 
@@ -91,3 +97,25 @@ for (const [mode, config, expected] of cases) {
     assert.deepEqual(await readExecLog(folders), Array<string>(3).fill("preload"), "Model lists run no provider command");
   });
 }
+
+it("lists the three Grok models only when the route is on, and starts no program", async (t) => {
+  const folders = await cliChildFolders();
+  t.after(() => rm(folders.home, { recursive: true, force: true }));
+  const options = { offlineDarwin: true, env: { NO_COLOR: "1", PATH: "" } };
+  const names = ["grok-4.7", "grok-4.6", "grok-4.5"];
+  for (const [providers, on] of [[{ grok: {} }, true], [{ grok: { enabled: false } }, false], [{}, true]] as const) {
+    await writeFile(folders.configFile, JSON.stringify({ providers }));
+    const text = await runCliChild(folders, ["models"], options);
+    assert.equal(text.code, 0, text.stderr);
+    const lines = text.stdout.split("\n");
+    assert.deepEqual(lines.filter(line => line.startsWith("  grok:")), on ? names.map(name => `  grok:${name}`) : []);
+    assert.equal(lines.includes("  Grok models. Subswitch does not know what the account offers."), on);
+    const json = await runCliChild(folders, ["models", "--json"], options);
+    assert.equal(json.code, 0, json.stderr);
+    const body = JSON.parse(json.stdout) as { providers: { id: string }[]; grok?: unknown };
+    assert.deepEqual(body.providers.find(({ id }) => id === "grok"),
+      { id: "grok", displayName: "Grok", routing: "registry", state: on ? "on" : "off", modelCount: on ? 3 : 0 });
+    assert.deepEqual(body.grok, on ? { qualifier: "grok:", state: "on", modelCount: 3, families: names } : undefined);
+  }
+  assert.ok((await readExecLog(folders)).every(line => line === "preload"), "Model lists run no provider command");
+});

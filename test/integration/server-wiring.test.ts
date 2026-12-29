@@ -19,15 +19,13 @@ import type { AddressInfo } from "node:net";
 import { loadConfig, type Config } from "../../src/config.js";
 import { GEMINI_TIERS } from "../../src/gemini-models.js";
 import { object } from "../../src/plain-object.js";
-import { createProxyServer, listenServer, liveCursorDeps } from "../../src/server.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { buildTestDeps } from "../helpers/server-deps.js";
-import { err, ok } from "../../src/result.js";
-import { homedir, tmpdir } from "node:os";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { relayFolder } from "../../src/relay-record.js";
-import { prepareCursorWorkspaces } from "../../src/cursor-workspace.js";
+import { devinRelay } from "../helpers/devin-relay-fixture.js";
 import { cliChildFolders, offlineDoctorConfig, readExecLog, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
 import { runDoctor } from "../../src/doctor.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { createKimiNativeStore } from "../../src/kimi-native-store.js";
@@ -170,7 +168,7 @@ it("TP-129: unknown auto Kimi sign-in stops locally even with a fallback row", a
   assert.equal(origin.requests.length, 0);
 });
 
-it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Claude traffic", async t => {
+it("TP-122: auto Grok stays idle at bind, on health, in diagnostics and on Claude traffic", async t => {
   const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
   t.after(origin.close);
   const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url } });
@@ -180,7 +178,7 @@ it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Cla
   await writeFile(folders.configFile, JSON.stringify(await offlineDoctorConfig({ providers: { together: undefined, ollama: { enabled: false } } })));
   const bin = join(folders.cacheHome, "bin");
   await mkdir(bin, { recursive: true });
-  await writeFile(join(bin, "agent"), "", { mode: 0o600 });
+  await writeFile(join(bin, "grok"), "", { mode: 0o700 });
   const options = { env: { PATH: bin }, recordFsUnder: folders.cacheHome, offlineDarwin: true };
 
   const health = await fetch(`${proxy.url}/__subswitch/health`, { signal: t.signal });
@@ -193,10 +191,11 @@ it("TP-122: auto Cursor stays idle at bind, on health, in diagnostics and on Cla
   assert.match(doctor.stdout, /subswitch doctor/);
   const models = await runCliChild(folders, ["models"], options);
   assert.equal(models.code, 0);
-  assert.match(models.stdout, /cursor:<model-id>/);
-  // The preload refuses the separate Together Keychain probe and stubs TLS.
+  assert.match(models.stdout, /grok:grok/);
+  // The preload refuses the separate Together Keychain probe and stubs TLS. The layout check of a route reads file facts only.
   const calls = await readExecLog(folders);
-  assert.deepEqual(calls.filter(line => line !== "tls.connect" && line !== "execFile /usr/bin/security"), ["preload", "preload"]);
+  assert.deepEqual(calls.filter(line => line !== "tls.connect" && line !== "execFile /usr/bin/security"
+    && !/^fs\.(?:lstatSync|accessSync|realpathSync) /.test(line)), ["preload", "preload"]);
 });
 
 it("reports agy opt-in and tier models in health and models JSON without provider activity", async t => {
@@ -234,60 +233,23 @@ it("reports agy opt-in and tier models in health and models JSON without provide
   assert.deepEqual(await readExecLog(folders), ["preload", "preload"]);
 });
 
-it("TP-125: a configured Cursor sweeps its port once, at the first valid request", async t => {
-  const stateDir = await realpath(await mkdtemp(join(tmpdir(), "subswitch-cursor-sweep-")));
-  t.after(() => rm(stateDir, { recursive: true, force: true }));
-  const entryPath = join(stateDir, "cursor-mcp.js");
-  await writeFile(entryPath, "// Fake Cursor MCP entry.");
-  const calls: string[] = [];
-  const proxy = await startSubswitch({ providers: { cursor: {} } }, { providerDeps: { cursor: {
-    prepare: async port => {
-      calls.push(`prepare ${port}`);
-      return ok({ stateDir, entryPath, runnerFor: () => ({ start: form => { calls.push(form.kind); return err("binary_missing"); } }) });
-    },
-    prepareWorkspaces: (root, port, options) => {
-      calls.push(`sweep ${port}`);
-      return prepareCursorWorkspaces(root, port, options);
-    },
-  } } });
-  t.after(proxy.close);
-  const port = new URL(proxy.url).port;
-  const stale = join(stateDir, "cursor", port, "00000000-0000-4000-8000-000000000099");
-  await mkdir(stale, { recursive: true, mode: 0o700 });
-  assert.deepEqual(calls, []);
+it("TP-125: a configured Devin sweeps its port once, at the first valid request", async t => {
+  const relay = await devinRelay(t);
+  const stale = join(relay.state, "devin", String(relay.port), "00000000-0000-4000-8000-000000000099");
+  const addStale = () => mkdir(stale, { recursive: true, mode: 0o700 });
+  await addStale();
+  assert.equal((await relay.health()).status, 200);
+  assert.equal((await relay.post({}, { count: true })).status, 200);
+  assert.ok((await stat(stale)).isDirectory());
 
-  for (const _ of [1, 2]) {
-    const reply = await sendModel(proxy.url, "cursor:grok");
-    assert.equal(reply.status, 503);
-    assert.match(await reply.text(), /Cursor CLI could not complete its MCP checks/);
-    await assert.rejects(stat(stale), { code: "ENOENT" });
-  }
-  assert.deepEqual(calls, [`prepare ${port}`, `sweep ${port}`, "mcp-list", "mcp-list"]);
+  assert.equal((await relay.post()).status, 200);
+  await assert.rejects(stat(stale), { code: "ENOENT" });
+  await addStale();
+  assert.equal((await relay.post()).status, 200);
+  assert.ok((await stat(stale)).isDirectory());
 });
 
-it("TP-129: unverified auto Cursor sign-in stops locally even with a fallback row", async t => {
-  const origin = await startFakeUpstream((_req, res) => res.end("from Claude"));
-  t.after(origin.close);
-  const home = await mkdtemp(join(await realpath(tmpdir()), "subswitch-cursor-sign-in-"));
-  const entryPath = join(home, "cursor-mcp.js");
-  await writeFile(entryPath, "// Fake Cursor MCP entry.");
-  const binaryPath = await writeFakeCursorAgent(home, { status: { stdout: "Unknown status\n" } });
-  const proxy = await startSubswitch({ anthropic: { baseUrl: origin.url },
-    authFallbacks: { "cursor:grok": { claudeModel: "opus" } } }, { providerDeps: { cursor: { prepare: async port => {
-    const ready = await liveCursorDeps({ binaryPath, port }, { HOME: home, XDG_CACHE_HOME: join(home, "cache") }, home);
-    return ready.ok ? ok({ ...ready.value, entryPath, runnerFor: () => ready.value.runner }) : ready;
-  } } } });
-  t.after(async () => { await proxy.close(); await rm(home, { recursive: true, force: true }); });
-  const response = await sendModel(proxy.url, "cursor:grok");
-  assert.equal(response.status, 503);
-  assert.match(await response.text(), /Subswitch could not verify the Cursor sign-in/);
-  const trace = await readFile(join(home, "trace.jsonl"), "utf8");
-  assert.match(trace, /"kind":"status"/);
-  assert.doesNotMatch(trace, /"kind":"-p"/);
-  assert.equal(origin.requests.length, 0);
-});
-
-it("warns once about a legacy alias collision with bare Cursor routes active (TP-112)", t => {
+it("warns once about a legacy alias collision with the bare names active (TP-112)", t => {
   const loaded = loadConfig({ configPath: "/fixture/config.json", env: {}, readFile: () => JSON.stringify({ providers: {
     codex: { aliases: { grok: "gpt-5.5" } },
   } }) });
@@ -297,8 +259,8 @@ it("warns once about a legacy alias collision with bare Cursor routes active (TP
   assert.ok(result.ok);
   t.after(result.value.shutdownProviders);
   assert.deepEqual(result.value.resolve("grok"), { kind: "resolved", target: { id: "gpt-5.5", provider: "codex" } });
-  assert.deepEqual(result.value.resolve("cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "cursor" } });
-  assert.deepEqual(result.value.resolve("composer"), { kind: "resolved", target: { id: "composer-2.5", provider: "cursor" } });
+  assert.deepEqual(result.value.resolve("cursor:grok"), { kind: "resolved", target: { id: "grok-4.7", provider: "grok" } });
+  assert.deepEqual(result.value.resolve("composer"), { kind: "resolved", target: { id: "composer", provider: "cursor" } });
   assert.deepEqual(events.filter(event => event.includes("alias_")), ["warn:alias_shadowed"]);
 });
 

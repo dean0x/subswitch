@@ -1,4 +1,4 @@
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { buildDeps, type ProviderDepsById } from "../../src/server.js";
 import type { KimiStoreDeps } from "../../src/kimi-native-auth.js";
 import type { KimiNativeStore } from "../../src/kimi-native-store.js";
@@ -64,12 +64,6 @@ export const refusingProviderDeps = (refused: string[]) => ({
       throw new Error("Unexpected Z.ai fetch: inject the Z.ai deps");
     },
   },
-  cursor: {
-    prepare: async (_port: number) => {
-      refused.push("cursor.prepare");
-      throw new Error("Unexpected Cursor start: inject the Cursor deps");
-    },
-  },
   agy: {
     prepare: async () => {
       refused.push("agy.prepare");
@@ -80,12 +74,18 @@ export const refusingProviderDeps = (refused: string[]) => ({
     refused.push("devin.prepare");
     throw new Error("Unexpected Devin start: inject the Devin deps");
   } },
+  grok: { prepare: async () => {
+    refused.push("grok.prepare");
+    throw new Error("Unexpected Grok start: inject the Grok deps");
+  } },
   ollama: refusingOllamaDeps(refused),
 } satisfies ProviderDepsById);
 
-export const missingCursorBinaryDeps = {
-  prepare: async () => err("binary_missing"),
-} satisfies ProviderDepsById["cursor"];
+/** A prepared Devin start whose program is missing. The real workspaces and their sweep run below `stateDir`. */
+export const preparedDevin = (stateDir: string, sweep: () => boolean) => ok({
+  stateDir, workspaceOptions: { sweep }, runner: { start: async () => err({ code: "binary_missing" as const }) },
+  processIdentity: { startTime: async () => err("query_failed" as const), gone: () => true },
+});
 
 type TestOptions = NonNullable<Parameters<typeof buildDeps>[2]> & { readonly refusedStoreCalls?: string[] };
 

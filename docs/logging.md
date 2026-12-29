@@ -9,10 +9,19 @@ logged. When stderr is a TTY and `NO_COLOR` is unset, level and event tokens
 are colorized and a timestamp prefix is added; the key=value structure is
 unchanged.
 
-If the relay stops an `agy` or Devin chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
-If the relay ignores or refuses one message of Devin and the chat continues, the event `devin_report_skipped` gives the reason in `skipSource`.
-The relay writes at most 256 of these events for each Devin process.
-Each value is a fixed word. For a Devin chat, `errorOutputBytes` gives the size of the error output of the CLI, but no text.
+If the relay stops an `agy`, Devin or Grok chat because of its protocol or a tool call, `stopSource` gives the check that stopped it.
+If the relay ignores or refuses a report from Devin or Grok and the chat continues, `skipSource` gives the reason.
+Look for `devin_report_skipped` or `grok_report_skipped`. The relay writes at most 256 such events per process.
+Each `skipSource` value is a fixed word. If a Devin or Grok chat fails, `errorOutputBytes` can give the size of the CLI error output, but no text.
+
+`grok_held_yield` means a Grok chat that waits for a tool result gave its place to another chat. The event has no fields.
+`grok_result_not_used` means a Grok chat closed a tool call or could not use its result. A new chat can still use a result that comes later.
+For Grok, `grok_guard_allowed` and `grok_guard_refused` record tool decisions.
+`grok_guard_failed` means the tool guard did not pass its test. `grok_guard_timeout` means the test took too long.
+`grok_model_confirmed` means Grok named the model of the chat.
+`grok_model_accepted` means Grok accepted the model request but did not name the model. It is no proof of the model that answers.
+`grok_model_differs` means the usage report lists a different model.
+`grok_own_call_unmatched` means an own call failed without a guard match or a prior report that it began. The event has no fields.
 
 Color behavior is controlled by three environment variables (all standard):
 `NO_COLOR`: disable color output; `FORCE_COLOR`: force color even when stderr
@@ -77,15 +86,16 @@ how the request was dispatched. Valid values:
 | `codex:{endpoint}:{model}` | The relay sends the request to Codex, for example `codex:messages:gpt-6.2-sol` or `codex:count_tokens:gpt-6.2-sol`. |
 | `together:{endpoint}:{model}` | Request routed to the paid Together AI leg; `{model}` is the full id of the registered row, or for an unlisted model the id after the `together:` prefix |
 | `kimi:{endpoint}:{model}` | Kimi route, for example `kimi:messages:kimi-for-coding`. Direct requests can use auto mode. |
-| `cursor:{endpoint}:{model}` | Cursor route, for example `cursor:messages:composer-2.5`. Direct requests can use auto mode. |
+| `cursor:{endpoint}:{model}` | A name of the removed Cursor route, for example `cursor:messages:composer`. The relay returns a local 400. |
 | `zai:{endpoint}:{model}` | Z.ai route, for example `zai:messages:glm-5.4`. Direct requests require opt-in. |
 | `agy:{endpoint}:{model}` | Antigravity route, for example `agy:messages:gemini-4-hydrogen`. Direct requests can use auto mode. |
 | `ollama:{endpoint}:{model}` | Local Ollama route, for example `ollama:messages:gemma4:latest`. The label also applies if the route is off. |
 | `devin:{endpoint}:{model}` | Devin route, for example `devin:messages:swe`. Direct requests can use auto mode. |
+| `grok:{endpoint}:{model}` | Grok Build route, for example `grok:messages:grok-4.7`. Direct requests can use auto mode. |
 | `ollama:unread_model` | The model is unread, but the Ollama guard finds an `ollama:` name. The relay returns a local 400. |
 | `ollama:unsupported_path` | A `/v1/messages` path that the Ollama route does not serve names an `ollama:` model. The relay returns a local 400. |
 | `ollama:redirect_off` | A `target` rule selects an `ollama:` model, but the route is off. The relay returns a local 400. |
-| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `ollama:`, or `devin:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
+| `invalid_qualified` | Malformed ID after `together:`, `cursor:`, `ollama:`, `devin:` or `grok:`, an inexact `ollama:` prefix, or an unsupported `zai:` or `agy:` name. The relay returns a local 400. |
 | `redirect_refused` | A rule matches, but the request cannot use its route or the relay cannot rewrite a named source. The relay returns a local 400 and sends nothing upstream. |
 | `auth_fallback:{provider}` | The relay switches from this provider to Claude. |
 | `host_rejected` | Request refused by the loopback `Host`/`Origin` gate before routing; relay returned a synthesized 403 |
@@ -111,7 +121,7 @@ Check `redirect` to identify the match.
 | `model_redirect_source_not_catalog` | `warn` | model | At startup and on an accepted reload, the relay logs each reserved source that is not in the Claude catalog. |
 | `model_redirect_unsniffed` | `warn` | path | A `target` rule is on or a named rule exists. The prefix of a body above the buffer limit does not identify a model. |
 | `model_fallback` | `warn` | route, redirect, attemptOrder, fallbackTo, fallbackReason, cooldownUntil | The primary hits a configured trigger or recovers, a recovery probe starts, or a fallback hits a limit. |
-| `auth_fallback_ignored` | `warn` | model or entry, reason | The relay skips an entry at startup or reload: `unknown_model`, `provider_off` or `not_claude`. It uses `model=<catalog id>` if the source resolves to a non-Claude catalog ID. Otherwise it uses `entry=<n>` for the one-based file position. |
+| `auth_fallback_ignored` | `warn` | model or entry, reason | The relay skips an entry at startup or reload: `unknown_model`, `source_not_allowed`, `provider_off` or `not_claude`. It uses `model=<catalog id>` if the source resolves to a non-Claude catalog ID. Otherwise it uses `entry=<n>` for the one-based file position. |
 | `auth_fallback` | `warn` | provider, model or entry, target, reason | The relay sends one request to Claude. The reason is `upstream_auth`. The `target` field names the source: its non-Claude catalog ID or `entry=<n>`. |
 | `auth_fallback_declined` | `warn` | provider, model or entry, reason | A thinking block stops a switch that would run. The reason is `history_thinking`. |
 | `ambiguous_model_name` | `warn` | model | Two providers claim the same family name. `model` carries the ambiguous name annotated with the provider list: `"name (p1, p2)"`. Request is forwarded to Anthropic (route `anthropic:ambiguous`). |
@@ -155,8 +165,7 @@ This header is present on:
   translates Together Chat Completions → Anthropic Messages.
 - **Kimi-leg responses**: the same rule applies to the Kimi leg, which rebuilds the
   Kimi Messages stream before it reaches the client.
-- **Cursor-leg responses**: SubSwitch converts Cursor CLI output to Messages replies.
-  The header is present on these replies and on local Cursor errors.
+- **Removed routes**: the relay writes the reply for a name of a removed route, so the header is present.
 - **Relay management endpoints**: `/__subswitch/health` (200 OK), and any
   unrecognized `/__subswitch/*` path (404, fixed body, path not reflected).
 

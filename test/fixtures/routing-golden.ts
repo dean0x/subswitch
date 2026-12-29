@@ -1,23 +1,25 @@
 // Base capture from d65b686. Keep these literals independent of the source.
 export const routingGolden = {
   banner: `subswitch ready — http://127.0.0.1:<port>
-  cursor  4 models  → Cursor CLI
+  cursor  0 models  (removed)
   agy  12 models  → agy CLI
   run \`subswitch doctor\` to verify setup
 
 `,
 
-  routingTable: `composer: {"kind":"resolved","target":{"id":"composer-2.5","provider":"cursor"}}
-cursor:composer: {"kind":"resolved","target":{"id":"composer-2.5","provider":"cursor"}}
-cursor:composer-2.5: {"kind":"resolved","target":{"id":"composer-2.5","provider":"cursor"}}
-cursor:sample: {"kind":"resolved","target":{"id":"composer-2.5","provider":"cursor"}}
-cursor:unlisted: {"kind":"resolved","target":{"id":"unlisted","provider":"cursor"}}
+  routingTable: `composer: {"kind":"resolved","target":{"provider":"cursor","id":"composer"}}
+cursor:composer: {"kind":"resolved","target":{"provider":"cursor","id":"composer"}}
+cursor:composer-2.5: {"kind":"resolved","target":{"provider":"cursor","id":"composer-2.5"}}
+cursor:sample: {"kind":"resolved","target":{"provider":"cursor","id":"sample"}}
+cursor:unlisted: {"kind":"resolved","target":{"provider":"cursor","id":"unlisted"}}
 neon: {"kind":"resolved","target":{"id":"gemini-4-neon","provider":"gemini","family":"neon"}}
 agy:neon: {"kind":"resolved","target":{"id":"gemini-4-neon","provider":"agy"}}
 agy:gemini-4-neon-high: {"kind":"resolved","target":{"id":"gemini-4-neon-high","provider":"agy"}}
 agy:sample: {"kind":"invalid_qualified","provider":"agy"}
 agy:unlisted: {"kind":"invalid_qualified","provider":"agy"}
 sample: {"kind":"unresolved"}
+grok: {"kind":"resolved","target":{"provider":"grok","id":"grok-4.7"}}
+cursor:grok-4.7-high: {"kind":"resolved","target":{"provider":"grok","id":"grok-4.7"}}
 agy:gemini-4-hydrogen-low: {"kind":"resolved","target":{"id":"gemini-4-hydrogen-low","provider":"agy"}}
 agy:gemini-4-hydrogen-medium: {"kind":"resolved","target":{"id":"gemini-4-hydrogen-medium","provider":"agy"}}
 agy:gemini-4-hydrogen-high: {"kind":"resolved","target":{"id":"gemini-4-hydrogen-high","provider":"agy"}}
@@ -30,9 +32,7 @@ agy:gemini-4-hydrogen: {"kind":"resolved","target":{"id":"gemini-4-hydrogen","pr
 agy:gemini-4-neon: {"kind":"resolved","target":{"id":"gemini-4-neon","provider":"agy"}}
 agy:gemini-4-carbon: {"kind":"resolved","target":{"id":"gemini-4-carbon","provider":"agy"}}
 agy:hydrogen: {"kind":"resolved","target":{"id":"gemini-4-hydrogen","provider":"agy"}}
-agy:carbon: {"kind":"resolved","target":{"id":"gemini-4-carbon","provider":"agy"}}
-grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}
-cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`,
+agy:carbon: {"kind":"resolved","target":{"id":"gemini-4-carbon","provider":"agy"}}`,
 
   modelsText: `subswitch models
   →  agy:gemini-4-hydrogen-low  agy  gen:  enabled  (direct)
@@ -48,7 +48,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   →  agy:gemini-4-neon  agy  gen:4  enabled  (direct)
   →  agy:gemini-4-carbon  agy  gen:4  enabled  (direct)
   agy  12 models  → agy CLI
-  cursor:<model-id>  →  base pool only; base pool: cursor:composer-2.5
+  cursor:<model-id>  →  removed
   Devin families. Subswitch does not know what the account offers.
   devin:swe
   devin:fable
@@ -57,11 +57,15 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   devin:gemini
   devin:gpt
   devin:claude
+  Grok models. Subswitch does not know what the account offers.
+  grok:grok-4.7
+  grok:grok-4.6
+  grok:grok-4.5
 `,
 
   modelsLegacy: `{
   "providers": [
-    {"id":"cursor","displayName":"Cursor CLI","routing":"registry"},
+    {"id":"cursor","displayName":"Cursor CLI","routing":"registry","state":"removed"},
     {"id":"agy","displayName":"agy","routing":"registry","state":"on","modelCount":12}
   ],
   "models": [
@@ -86,8 +90,8 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "configPath": "<tmp>/subswitch-cli-child-<id>/subswitch-test-config.json",
   "configFileFound": true,
   "modelRedirects": [],
-  "cursor": {"qualifier":"cursor:","active":true,"allowPaidModels":false,"basePool":["composer-2.5","composer-2.5-fast","grok-4.7-high","grok-4.7-low","grok-4.7-medium","grok-4.7-xhigh","grok-4.7-low-fast","grok-4.7-medium-fast","grok-4.7-high-fast","grok-4.7-xhigh-fast","cursor-grok-4.6-high","cursor-grok-4.6-low","cursor-grok-4.6-medium","cursor-grok-4.6-xhigh","cursor-grok-4.6-low-fast","cursor-grok-4.6-medium-fast","cursor-grok-4.6-high-fast","cursor-grok-4.6-xhigh-fast","cursor-grok-4.5-high","cursor-grok-4.5-low","cursor-grok-4.5-medium","cursor-grok-4.5-low-fast","cursor-grok-4.5-medium-fast","cursor-grok-4.5-high-fast"]},
-  "devin": {"qualifier":"devin:","state":"on","modelCount":7,"families":["swe","fable","opus","sonnet","gemini","gpt","claude"]}
+  "devin": {"qualifier":"devin:","state":"on","modelCount":7,"families":["swe","fable","opus","sonnet","gemini","gpt","claude"]},
+  "grok": {"qualifier":"grok:","state":"on","modelCount":3,"families":["grok-4.7","grok-4.6","grok-4.5"]}
 }`,
 
   modelsDiscovery: `{
@@ -103,7 +107,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
 
   modelsPicker: `{
   "providers": [
-    {"id":"cursor","qualifier":"cursor:","enabled":true,"allowPaidModels":false},
+    {"id":"cursor","qualifier":"cursor:","enabled":false,"state":"removed"},
     {"id":"agy","qualifier":"agy:","enabled":true,"state":"on","modelCount":12}
   ],
   "families": [
@@ -118,16 +122,7 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
     {"provider":"agy","family":null,"bareName":null,"routedName":"agy:gemini-4-carbon-high","modelLine":"agy:gemini-4-carbon-high","resolvedId":"gemini-4-carbon-high","efforts":[],"defaultEffort":null,"contextWindow":null,"aliases":[],"routable":true,"retired":false,"picker":false,"billing":"unknown"},
     {"provider":"agy","family":"hydrogen","bareName":null,"routedName":"agy:hydrogen","modelLine":"agy:hydrogen","resolvedId":"gemini-4-hydrogen","efforts":["low","medium","high","xhigh"],"defaultEffort":"high","contextWindow":null,"aliases":[],"routable":true,"retired":false,"picker":true,"billing":"unknown"},
     {"provider":"agy","family":"neon","bareName":null,"routedName":"agy:neon","modelLine":"agy:neon","resolvedId":"gemini-4-neon","efforts":["high","xhigh"],"defaultEffort":"high","contextWindow":null,"aliases":[],"routable":true,"retired":false,"picker":true,"billing":"unknown"},
-    {"provider":"agy","family":"carbon","bareName":null,"routedName":"agy:carbon","modelLine":"agy:carbon","resolvedId":"gemini-4-carbon","efforts":["low","medium","high"],"defaultEffort":"high","contextWindow":null,"aliases":[],"routable":true,"retired":false,"picker":true,"billing":"unknown"},
-    {"provider":"cursor","family":"composer","bareName":"composer","routedName":"cursor:composer","modelLine":"composer","resolvedId":"composer-2.5","efforts":[],"defaultEffort":null,"contextWindow":200000,"aliases":[{"name":"sample","source":"config"},{"name":"composer","source":"derived"}],"routable":true,"retired":false,"picker":true,"billing":"included"},
-    {"provider":"cursor","family":"grok","bareName":"grok","routedName":"cursor:grok","modelLine":"grok","resolvedId":"grok-4.7","efforts":["low","medium","high","xhigh"],"defaultEffort":"high","contextWindow":256000,"aliases":[{"name":"grok","source":"derived"}],"routable":true,"retired":false,"picker":true,"billing":"included"},
-    {"provider":"cursor","family":"opus","bareName":null,"routedName":"cursor:opus","modelLine":"cursor:opus","resolvedId":"claude-opus-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"sonnet","bareName":null,"routedName":"cursor:sonnet","modelLine":"cursor:sonnet","resolvedId":"claude-sonnet-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":200000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"fable","bareName":null,"routedName":"cursor:fable","modelLine":"cursor:fable","resolvedId":"claude-fable-5-2","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"haiku","bareName":null,"routedName":"cursor:haiku","modelLine":"cursor:haiku","resolvedId":"claude-haiku-5-5","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":300000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"astra","bareName":null,"routedName":"cursor:astra","modelLine":"cursor:astra","resolvedId":"gpt-6.3-astra","efforts":["low","medium","high","xhigh","max"],"defaultEffort":"high","contextWindow":272000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"carbon","bareName":null,"routedName":"cursor:carbon","modelLine":"cursor:carbon","resolvedId":"gemini-4-carbon","efforts":["low","medium","high"],"defaultEffort":"high","contextWindow":200000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"},
-    {"provider":"cursor","family":"neon","bareName":null,"routedName":"cursor:neon","modelLine":"cursor:neon","resolvedId":"gemini-4-neon","efforts":["low","medium","high","xhigh"],"defaultEffort":"high","contextWindow":200000,"aliases":[],"routable":false,"retired":false,"picker":false,"billing":"paid"}
+    {"provider":"agy","family":"carbon","bareName":null,"routedName":"agy:carbon","modelLine":"agy:carbon","resolvedId":"gemini-4-carbon","efforts":["low","medium","high"],"defaultEffort":"high","contextWindow":null,"aliases":[],"routable":true,"retired":false,"picker":true,"billing":"unknown"}
   ],
   "kind": "models",
   "schemaVersion": 4,
@@ -136,21 +131,20 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
   "danglingAliases": []
 }`,
 
-  doctorJsonOn: `{"id":"cursor","enabled":true,"state":"unknown","expiresAt":null,"renewable":false}
+  doctorJsonOn: `{"id":"cursor","enabled":false,"state":"removed","expiresAt":null,"renewable":false}
 {"id":"agy","enabled":true,"state":"not_checked","expiresAt":null,"renewable":false,"program":"not_found"}`,
 
   doctorOff: `1
-  cursor auth:        not turned on (add a "providers.cursor" block to the user configuration or to a file selected with SUBSWITCH_CONFIG)
+  cursor auth:        removed
+  cursor config:      An old \`providers.cursor\` block does nothing. You can delete it.
   agy auth:           not turned on (set \`providers.agy.enabled\` to \`true\`)`,
 
-  doctorJsonOff: `{"id":"cursor","enabled":false,"state":"unknown","expiresAt":null,"renewable":false}
+  doctorJsonOff: `{"id":"cursor","enabled":false,"state":"removed","expiresAt":null,"renewable":false}
 {"id":"agy","enabled":false,"state":"not_checked","expiresAt":null,"renewable":false,"program":null}`,
 
   doctorReady: `1
-  cursor.binary:      "/fixture/bin/cursor-agent"
-  cursor version:     <version>
-  cursor sign-in:     signed in
-  cursor paid models: disabled (1 base pool available) — providers.cursor.allowPaidModels
+  cursor auth:        removed
+  cursor config:      An old \`providers.cursor\` block does nothing. You can delete it.
   agy.binary:         "/mock/bin/agy"
   agy layout:         native
   agy version:        <version>
@@ -165,27 +159,25 @@ cursor:grok: {"kind":"resolved","target":{"id":"grok-4.7","provider":"cursor"}}`
                       F. Relay bridge tools: unknown
                       G. Client-side ACP methods: unknown`,
 
-  cursorPaid: `400 Bad Request
+  removedPaid: `400 Bad Request
 connection: keep-alive
 content-type: application/json
 date: <time>
 keep-alive: timeout=300
 transfer-encoding: chunked
-x-should-retry: false
 x-subswitch-synthesized: 1
 
-{"type":"error","error":{"type":"invalid_request_error","message":"This model is not in the Cursor base pool. To use paid models, set providers.cursor.allowPaidModels to true."}}`,
+{"type":"error","error":{"type":"invalid_request_error","message":"This name belongs to a route that was removed. Subswitch has only Grok models here. Select \`grok:grok\`."}}`,
 
-  cursorBadId: `400 Bad Request
+  removedBadId: `400 Bad Request
 connection: keep-alive
 content-type: application/json
 date: <time>
 keep-alive: timeout=300
 transfer-encoding: chunked
-x-should-retry: false
 x-subswitch-synthesized: 1
 
-{"type":"error","error":{"type":"invalid_request_error","message":"Subswitch has no verified billing for this Cursor model."}}`,
+{"type":"error","error":{"type":"invalid_request_error","message":"This name belongs to a route that was removed. Subswitch has only Grok models here. Select \`grok:grok\`."}}`,
 
   agyOff: `400 Bad Request
 connection: keep-alive
@@ -208,67 +200,4 @@ x-subswitch-synthesized: 1
 
 {"type":"error","error":{"type":"invalid_request_error","message":"The agy: qualifier must name a listed agy model ID."}}`,
 
-  cursorTextSse: `200 OK
-cache-control: no-cache
-connection: keep-alive
-content-type: text/event-stream; charset=utf-8
-date: <time>
-keep-alive: timeout=300
-transfer-encoding: chunked
-x-subswitch-synthesized: 1
-
-event: message_start
-data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
-
-event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sample reply"}}
-
-event: content_block_stop
-data: {"type":"content_block_stop","index":0}
-
-event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":17,"output_tokens":11,"cache_read_input_tokens":23,"cache_creation_input_tokens":7}}
-
-event: message_stop
-data: {"type":"message_stop"}
-
-`,
-
-  cursorToolSse: `200 OK
-cache-control: no-cache
-connection: keep-alive
-content-type: text/event-stream; charset=utf-8
-date: <time>
-keep-alive: timeout=300
-transfer-encoding: chunked
-x-subswitch-synthesized: 1
-
-event: message_start
-data: {"type":"message_start","message":{"id":"msg_cursor_<id>","type":"message","role":"assistant","model":"composer-2.5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
-
-event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_<id>","name":"alpha","input":{}}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"name\\":\\"alpha\\"}"}}
-
-event: content_block_stop
-data: {"type":"content_block_stop","index":0}
-
-event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":4}}
-
-event: message_stop
-data: {"type":"message_stop"}
-
-`,
-
-  cursorRestart: `The following JSON lines contain the conversation history in order.
-{"role":"user","type":"text","text":"find"}
-{"role":"assistant","type":"tool_use","id":"toolu_<id>","name":"ToolSearch","input":{"name":"ToolSearch"}}
-{"role":"user","type":"tool_result","tool_use_id":"toolu_<id>","content":[{"type":"text","text":"Tool found: WebFetch"}]}
-{"role":"system","type":"text","text":"after search"}`,
 } as const;

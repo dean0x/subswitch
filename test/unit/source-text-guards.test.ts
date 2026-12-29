@@ -487,17 +487,9 @@ describe("source-text guards: provider fixtures", () => {
   }
 });
 
-const CURSOR_TEST_FILE = /(?:^|\/)cursor-[^/]*\.ts$/;
-// The shared exec recorder names the executable, not its fixture data.
-const CURSOR_FIXTURE_MARKER = /FAKE-CURSOR/i;
-const misplacedCursorFixture = (file: string, source: string): boolean =>
-  file !== THIS_GUARD && !CURSOR_TEST_FILE.test(file) && CURSOR_FIXTURE_MARKER.test(
-    file === "helpers/deny-exec-file.ts" ? source.replace('"fake-cursor-agent"', "") : source);
-
-const CURSOR_MCP_ENTRY = "cursor-mcp.ts";
 const MODULE_LITERAL_IMPORT = /\b(?:from\s*|import\s*|(?:import|require|getBuiltinModule)\s*\(\s*)(["'`])([^"'`]+)\1/g;
 const SHARED_CLI_FILES = ["cli-binary.ts", "cli-process.ts"];
-const PROVIDER_SOURCE = /(?:^|\/)(?:cursor|agy|devin)-[^/]+$/;
+const PROVIDER_SOURCE = /(?:^|\/)(?:agy|devin|grok)-[^/]+$/;
 const MODULE_REEXPORT = /\bexport\s+(?:type\s+)?(?:\*(?:\s+as\s+\w+)?|\{[^}]*\})\s+from\s*(["'])([^"']+)\1/g;
 const LOCAL_EXPORT = /^\s*export\s+(?:type\s+)?\{[^}]*\}\s*;?\s*$/gm;
 const STATIC_IMPORT = /^\s*import\s+(?:[^;"'`]*?\s+from\s*)?(["'])[^"']+\1\s*;?\s*$/gm;
@@ -544,10 +536,10 @@ it("shared source control catches a Devin module import", () => {
 
 it("shared source control catches a provider module behind a neutral export", () => {
   for (const entry of ['import { X } from "./pass.js";', 'export { X } from "./pass.js";']) {
-    for (const pass of ['export * from "./nested/../cursor-x.js";', 'export type { X } from "./cursor-x.js";',
-      'import { X } from "./cursor-x.js";\nexport { X };']) {
+    for (const pass of ['export * from "./nested/../grok-x.js";', 'export type { X } from "./grok-x.js";',
+      'import { X } from "./grok-x.js";\nexport { X };']) {
       assert.deepEqual(sharedImportViolations("acp-sample.ts", (name) => name === "pass.ts" ? pass : entry),
-        ["pass.ts -> cursor-x.ts"], pass);
+        ["pass.ts -> grok-x.ts"], pass);
     }
   }
 });
@@ -625,7 +617,7 @@ describe("source-text guards: Devin route", () => {
       "--respect-workspace-trust", "--force-manual-token-flow"]) {
       for (const value of [flag, `${flag}=sample`]) {
         const source = JSON.stringify(value);
-        assert.ok(forbiddenCursorFlag(source) || devinSourceViolations("server.ts", source).length > 0, value);
+        assert.ok(forbiddenApprovalFlag(source) || devinSourceViolations("server.ts", source).length > 0, value);
       }
     }
     for (const mode of ["dangerous", "bypass", "autonomous", "accept-edits", "yolo"]) {
@@ -703,73 +695,19 @@ describe("source-text guards: Devin route", () => {
   });
 });
 
-const CURSOR_MCP_ALLOWED = new Set(["node:fs", "node:fs/promises", "node:path", "./cursor-mcp.js"]);
-const CURSOR_RUNNER_MAKER = /\bcreateCursorRunner\b/;
-const cursorSourceViolations = (file: string, source: string): string[] => {
-  const violations: string[] = [];
-  if (/(?:^|\/)cursor-[^/]*\.[cm]?[jt]s$/.test(file) && CHILD_PROCESS_MODULE.test(source)) {
-    violations.push("loads node:child_process");
-  }
-  if (file === CURSOR_MCP_ENTRY) {
-    for (const [, , name] of source.matchAll(MODULE_LITERAL_IMPORT)) {
-      if (name === undefined || !CURSOR_MCP_ALLOWED.has(name)) violations.push("loads a module outside the MCP import list");
-    }
-  }
-  if (file !== LIVE_FACTORY_HOME && file !== "cursor-runner.ts" && CURSOR_RUNNER_MAKER.test(source)) {
-    violations.push("builds a Cursor runner outside server.ts");
-  }
-  return violations;
-};
-const forbiddenCursorFlag = (source: string): boolean => /--(?:force|yolo|approve-mcps)\b/.test(source);
+/** A flag that turns off the approvals of a program. */
+const forbiddenApprovalFlag = (source: string): boolean => /--(?:force|yolo|approve-mcps)\b/.test(source);
 const liveCheckHasOverride = (source: string): boolean => CLIENT_VARIABLE.test(source);
 
-it("G4: only Cursor-named test files hold marked Cursor fixtures", () => {
-  const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs,json,sse}", { cwd: TEST_DIR });
-  assert.match(readFileSync(join(TEST_DIR, "fixtures/cursor-events.ts"), "utf8"), CURSOR_FIXTURE_MARKER);
-  assert.deepEqual(files.filter((file) => misplacedCursorFixture(file, readFileSync(join(TEST_DIR, file), "utf8"))), []);
-});
-
-it("limits Cursor module loads, runner factories and CLI flags in source", () => {
+it("no source passes a flag that turns off the approvals of a program", () => {
   const files = globSync("**/*.{ts,mts,cts,js,mjs,cjs}", { cwd: SRC_DIR });
-  for (const file of ["cursor-runner.ts", CURSOR_MCP_ENTRY, LIVE_FACTORY_HOME]) assert.ok(files.includes(file));
-  assert.match(readSrc(LIVE_FACTORY_HOME), CURSOR_RUNNER_MAKER);
-  for (const file of files) {
-    const source = readSrc(file);
-    assert.deepEqual(cursorSourceViolations(file, source), [], file);
-    assert.equal(forbiddenCursorFlag(source), false, file);
-  }
+  assert.ok(files.includes(LIVE_FACTORY_HOME), "The search must find the live factories");
+  assert.deepEqual(files.filter((file) => forbiddenApprovalFlag(readSrc(file))), []);
 });
 
-it("G4 control: catches a marked Cursor fixture in a shared file", () => {
-  assert.equal(misplacedCursorFixture("integration/shared.test.ts", "// fake-cursor fixture"), true);
-  assert.equal(misplacedCursorFixture("cursor/shared.test.ts", "FAKE-CURSOR"), true);
-  assert.equal(misplacedCursorFixture("fixtures/cursor-events.ts", "// FAKE-CURSOR"), false);
-  assert.equal(misplacedCursorFixture("helpers/deny-exec-file.ts", '"fake-cursor-agent"'), false);
-});
-
-it("Cursor source control catches child_process loads", () => {
-  for (const sample of ['import { spawn } from "node:child_process";', "const child = await import('child_process');",
-    'const child = require("node:child_process");', 'export { spawn } from "node:child_process";',
-    'process.getBuiltinModule("node:child_process");']) {
-    assert.deepEqual(cursorSourceViolations("cursor-runner.ts", sample), ["loads node:child_process"], sample);
-  }
-});
-
-it("Cursor MCP control catches each load outside the import list", () => {
-  for (const sample of ['import "./config.js";', 'const deps = await import("./config.js");',
-    'const deps = require("./config.js");', 'export * from "./config.js";', 'import module = require("pkg");']) {
-    assert.notDeepEqual(cursorSourceViolations("cursor-mcp.ts", sample), [], sample);
-  }
-  assert.deepEqual(cursorSourceViolations("cursor-mcp.ts", 'import { open } from "node:fs/promises";'), []);
-});
-
-it("Cursor runner control catches factories outside server.ts", () => {
-  assert.notDeepEqual(cursorSourceViolations("cli.ts", "const runner = createCursorRunner(path, folders, io);"), []);
-});
-
-it("Cursor flag control catches all three forbidden flag literals", () => {
+it("approval flag control catches all three forbidden flag literals", () => {
   for (const flag of ["--force", "--yolo", "--approve-mcps"]) {
-    assert.equal(forbiddenCursorFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
+    assert.equal(forbiddenApprovalFlag(`args.push(${JSON.stringify(flag)})`), true, flag);
   }
 });
 
@@ -811,6 +749,15 @@ const AGY_TEST_FILE = /(?:^|\/)agy-[^/]*\.ts$/;
 const AGY_FIXTURE_MARKER = /FAKE-AGY/i;
 const FORBIDDEN_AGY_FLAG = /(?<![\w-])--?(?:cloud[-_]code[-_]endpoint|override[-_]user[-_]agent[-_]name|dangerously[-_]skip[-_]permissions|use[-_]stubby[-_]auth)(?![\w-])/i;
 const FORBIDDEN_AGY_METHOD = /(["'`])(?:authenticate|session\/(?:set_mode|set_config_option|load|resume|list))\1/;
+/** The only lines that name the sign-in request. The shared engine sends it for a profile that sets its parameters. */
+const ENGINE_SIGN_IN_LINES: Readonly<Record<string, readonly string[]>> = {
+  "acp-client.ts": ['| { readonly kind: "authenticate"; readonly params: ObjectValue }', 'case "authenticate": return command.params;',
+    'const authenticated = await startRequest({ kind: "authenticate", params: profile.authenticate });'],
+  "acp-profile.ts": ['export type AcpRequestKind = "initialize" | "authenticate" | "session/new" | "session/set_model" | "session/prompt";'],
+  "grok-profile.ts": ['if (command === "authenticate") return "grok_not_signed_in";'],
+};
+const withoutEngineSignIn = (file: string, source: string): string =>
+  source.split("\n").filter(line => !ENGINE_SIGN_IN_LINES[file]?.includes(line.trim())).join("\n");
 const AGY_LOGIN_PRIVATE_TEXT = /keychain|["'`](?:\/usr\/bin\/)?security(?=["'`\s])|(?:["'`/])\.(?:agy|antigravity|gemini)(?=["'`/])|\b(?:settings|auth|credentials)\.json\b/i;
 
 const nonBuiltinHookImports = (source: string): string[] => [...source.matchAll(MODULE_LITERAL_IMPORT)]
@@ -866,7 +813,15 @@ describe("source-text guards: agy route", () => {
   });
 
   it("source names no forbidden ACP method literal", () => {
-    for (const file of files) assert.equal(FORBIDDEN_AGY_METHOD.test(readSrc(file)), false, `Forbidden ACP method in ${file}`);
+    for (const file of files) {
+      assert.equal(FORBIDDEN_AGY_METHOD.test(withoutEngineSignIn(file, readSrc(file))), false, `Forbidden ACP method in ${file}`);
+    }
+  });
+
+  it("no Antigravity or Devin file sets the sign-in parameters", () => {
+    const routes = files.filter(file => /^(?:agy|devin)-/.test(file));
+    assert.ok(routes.includes("agy-acp.ts") && routes.includes("devin-profile.ts"));
+    for (const file of routes) assert.doesNotMatch(readSrc(file), /\bauthenticate\b/, file);
   });
 
   it("agy flag control catches each dash, separator, case and value form", () => {
@@ -895,7 +850,7 @@ describe("source-text guards: agy route", () => {
   });
 
   it("agy passes only the shared allow-listed env to its child", () => {
-    const allowList = readSrc("cursor-runner.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
+    const allowList = readSrc("cli-process.ts").match(/^const ENV_NAME\s*=\s*(.+);$/m)?.[1];
     assert.equal(allowList, "/^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/");
     assert.match(readSrc(AGY_RUNNER_FILE), /\bio\.spawn\([^\n]+,\s*\{\s*cwd\s*,\s*env:\s*cliChildEnv\(io\.env,\s*install\.binaryPath\)\s*\}\s*\)/);
   });
@@ -923,7 +878,7 @@ describe("source-text guards: agy route", () => {
   });
 });
 
-it("G5 Cursor control catches a Claude Code override", () => {
+it("G5 control catches a Claude Code override", () => {
   assert.equal(liveCheckHasOverride("env.ANTHROPIC_BASE_URL = base;"), true);
 });
 
@@ -1054,12 +1009,12 @@ describe("source-text guards: removed Gemini route", () => {
 // G5: only named native children receive a loopback URL and in-memory admission value.
 const REPO_DIR = join(SRC_DIR, "..");
 const DEVIN_FORMS_CHILD = "e2e/gates/devin-client-forms.ts";
-const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts", "e2e/gates/cursor-live-check.ts",
+const LIVE_CHECKS = ["e2e/gates/kimi-live-check.ts",
   "e2e/gates/zai-live-check.ts", "e2e/gates/live-check-shared.ts", "e2e/gates/agy-live-check.ts", "e2e/gates/agy-live-dry.ts",
   "e2e/gates/devin-live-check.ts", "e2e/gates/devin-live-step1.ts", DEVIN_FORMS_CHILD,
   "e2e/gates/devin-live-step2.ts", "e2e/gates/devin-live-step2-facts.ts",
   "e2e/gates/agy-live-mode.ts"];
-const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/cursor-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
+const LIVE_CHECK_FILES = ["e2e/gates/kimi-live-*", "e2e/gates/zai-live-*", "e2e/gates/agy-live-*",
   "e2e/gates/devin-live-*", DEVIN_FORMS_CHILD,
   "e2e/gates/live-check-shared.ts"];
 const CLIENT_VARIABLE = /\b(?:ANTHROPIC_BASE_URL|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)\b/;
@@ -1101,13 +1056,12 @@ it("the package smoke script isolates each serve and checks repair and normal ex
   assert.match(script, /wait_for_health\n[\s\S]*?subswitch-backup-1[\s\S]*?readFileSync\(copy,[\s\S]*?\/codex\/v1\/responses[\s\S]*?subswitch_codex_client_removed[\s\S]*?\nstop_serve/);
 });
 
-const CURSOR_LIVE_CHILD = "e2e/gates/cursor-live-check.ts";
 const AGY_LIVE_CHILD = "e2e/gates/agy-live-check.ts";
 const CLIENT_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_AUTH_TOKEN: session\.key \}/;
 const FORMS_CHILD_ENV = /env: \{ PATH: process\.env\["PATH"\], HOME: clientHome, CLAUDE_CONFIG_DIR: clientConfig, TMPDIR: root,\s+\.\.\.claudeClientEnv\(MAX_OUTPUT_TOKENS\), ANTHROPIC_BASE_URL: `http:\/\/127\.0\.0\.1:\$\{address\.port\}`,\s+ANTHROPIC_API_KEY: clientKey \}/u;
 const stripNativeChildEnv = (file: string, text: string): string => {
   if (file === DEVIN_FORMS_CHILD) return text.replace(FORMS_CHILD_ENV, "");
-  return file === CURSOR_LIVE_CHILD || file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
+  return file === AGY_LIVE_CHILD ? text.replace(CLIENT_CHILD_ENV, "") : text;
 };
 
 describe("source-text guards: live checks", () => {
@@ -1122,11 +1076,9 @@ describe("source-text guards: live checks", () => {
 
   it("G5: only the permitted native children get a loopback URL and admission value", () => {
     const files = globSync(LIVE_CHECK_FILES, { cwd: REPO_DIR });
-    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs",
-      "e2e/gates/cursor-live-fake-client.ts"]) {
+    for (const file of [...LIVE_CHECKS, "e2e/gates/kimi-live-fake-client.mjs"]) {
       assert.ok(files.includes(file), `The search must find ${file}`);
     }
-    assert.match(readRepo(CURSOR_LIVE_CHILD), CLIENT_CHILD_ENV);
     assert.match(readRepo(AGY_LIVE_CHILD), CLIENT_CHILD_ENV);
     const checked = (file: string): string => stripNativeChildEnv(file, readRepo(file));
     assert.deepEqual(LIVE_CHECKS.filter((file) => liveCheckHasOverride(checked(file))), []);
@@ -1134,7 +1086,7 @@ describe("source-text guards: live checks", () => {
   });
 
   it("G5 control: refuses the exact native child environment in a third gate file", () => {
-    const exact = CLIENT_CHILD_ENV.exec(readRepo(CURSOR_LIVE_CHILD))?.[0];
+    const exact = CLIENT_CHILD_ENV.exec(readRepo(AGY_LIVE_CHILD))?.[0];
     assert.ok(exact);
     assert.match(stripNativeChildEnv("e2e/gates/agy-live-third.ts", exact), CLIENT_VARIABLE_SET);
   });
@@ -1216,9 +1168,9 @@ describe("source-text guards: public text", () => {
 // G12: each assert.ok or assert call in src/ and e2e/gates gives a fixed message.
 //
 //   Background: without a message, Node 22.15 makes the assert.ok message from the source text.
-//   It reads the file at the stack position and parses it again and again with acorn. For the Cursor
-//   fake client, which tsx runs, this parse did not end within 30 s, so the client did not exit and the
-//   byte-cap dry run timed out on Node 22.15.0 in CI. Node 22.22 and 24.22 do not parse the file.
+//   It reads the file at the stack position and parses it again and again with acorn. For a file that
+//   tsx runs, this parse can take more than 30 s, so the process does not exit. Node 22.15.0 does this.
+//   Node 22.22 and 24.22 do not parse the file.
 //   The package supports Node ^22.15.0, so a failed product assert without a message can stop the relay
 //   for users on that version.
 //
@@ -1280,10 +1232,9 @@ const assertsWithoutMessage = (text: string): number[] => [...text.matchAll(ASSE
 describe("source-text guards: assert messages", () => {
   it("G12: each assert.ok call in src/ and e2e/gates gives a fixed message", () => {
     const files = globSync(["src/**/*.{ts,mts,cts,js,mjs,cjs}", "e2e/gates/**/*.{ts,mts,cts,js,mjs,cjs}"], { cwd: REPO_DIR });
-    for (const [file, calls] of [["e2e/gates/cursor-live-fake-client.ts", 8], ["src/reasoning-cache.ts", 5]] as const) {
-      assert.ok(files.includes(file), `The search must find ${file}`);
-      assert.ok([...readRepo(file).matchAll(ASSERT_CALL)].length >= calls, `The scan must find the assert calls in ${file}`);
-    }
+    assert.ok(files.includes("e2e/gates/agy-live-check.ts"), "The search must find the gate files");
+    assert.ok(files.includes("src/reasoning-cache.ts"), "The search must find src/reasoning-cache.ts");
+    assert.ok([...readRepo("src/reasoning-cache.ts").matchAll(ASSERT_CALL)].length >= 5, "The scan must find the assert calls");
     const found = files.flatMap((file) => assertsWithoutMessage(readRepo(file)).map((line) => `${file}:${line}`));
     assert.deepEqual(found, [], "Give each of these assert.ok calls a fixed message");
   });
@@ -1298,5 +1249,41 @@ describe("source-text guards: assert messages", () => {
       'assert.ok(\n  a,\n  "m",\n);', 'assert.ok(x / 2 > 1, "m");', 'assert.equal(a, b); notassert(a); x.assert(a);']) {
       assert.deepEqual(assertsWithoutMessage(text), [], text);
     }
+  });
+});
+
+describe("source-text guards: removed program routes", () => {
+  // The package holds only the build output of src, so a file that src does not have can not ship.
+  it("keeps no source file of a removed program route", () => {
+    assert.deepEqual(globSync("cursor-*.ts", { cwd: SRC_DIR }), []);
+  });
+});
+
+// The environment names that turn off Grok's use of the settings of another tool are fixed by Grok.
+const FIXED_GROK_ENV = /\bGROK_CURSOR_(?:SKILLS|RULES|AGENTS|MCPS|HOOKS)_ENABLED\b/g;
+// The map from a saved name holds the prefix of the released IDs.
+const SAVED_ID_PREFIX = "(?:cursor-)?";
+const namesOlderProduct = (text: string): boolean => /cursor/i.test(text.replace(FIXED_GROK_ENV, "").replace(SAVED_ID_PREFIX, ""));
+
+describe("source-text guards: the Grok Build route", () => {
+  it("TP-74: no source file or text of the route names the older product", () => {
+    const files = globSync("grok-*.ts", { cwd: SRC_DIR });
+    for (const name of ["grok-contract.ts", "grok-doctor.ts", "grok-errors.ts", "grok-leg.ts", "grok-profile.ts"]) {
+      assert.ok(files.includes(name), `The search must find ${name}`);
+    }
+    assert.deepEqual(files.filter(file => namesOlderProduct(readSrc(file))), [], "Remove the older name from these files");
+    for (const [page, heading] of [["docs/providers/grok.md", "## Set up Grok Build"], ["SECURITY.md", "## Grok Build sign-in"]] as const) {
+      const text = readRepo(page).split(`\n${heading}\n`)[1]?.split("\n## ", 1)[0];
+      assert.ok(text, `${page} must hold ${heading}`);
+      assert.equal(namesOlderProduct(text), false, `${page}: ${heading} names the older product`);
+    }
+  });
+
+  it("TP-74 positive control: the name is found, apart from a fixed environment name", () => {
+    for (const text of ["// as for Cursor", 'const id = "cursor";', "GROK_CURSOR_OTHER_ENABLED", "createCursorLeg",
+      "/^(?:cursor-)?x/ and cursor-grok", "(?:cursor-)?(?:cursor-)?"]) {
+      assert.equal(namesOlderProduct(text), true, text);
+    }
+    assert.equal(namesOlderProduct('GROK_CURSOR_SKILLS_ENABLED: "0", GROK_CURSOR_HOOKS_ENABLED: "0",'), false);
   });
 });

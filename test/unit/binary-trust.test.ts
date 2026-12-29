@@ -4,7 +4,7 @@ import {
   resolveTrustedAppBundle, resolveTrustedAppCli, resolveTrustedExecutable, resolveTrustedFile, type AppBundleTrustFs,
 } from "../../src/binary-trust.js";
 import { cliInstallFolders } from "../../src/cli-binary.js";
-import { resolveCliBinary, resolveCursorBinary } from "../../src/cursor-runner.js";
+import { resolveCliBinary } from "../../src/cli-binary.js";
 import { err, ok } from "../../src/result.js";
 import * as trust from "../../src/binary-trust.js";
 
@@ -98,7 +98,7 @@ it("refuses another group-writable parent with the same metadata", () => {
   assert.deepEqual(resolveTrustedAppBundle(bundle, fsWith({ "/install": adminDirectory }), allowMacApplications), refused);
 });
 
-it("keeps the sticky ancestor rule for Cursor only", () => {
+it("keeps the sticky ancestor rule for CLI programs only", () => {
   const fs = fsWith({ "/install": { ...directory, mode: 0o1777 } });
   assert.deepEqual(resolveTrustedExecutable(cliLink, fs), ok(cli));
   assert.deepEqual(resolveTrustedAppCli(cliLink, fs), refused);
@@ -284,11 +284,11 @@ it("keeps the Homebrew option separate from the Applications option", () => {
   assert.deepEqual(resolveTrustedAppCli(brew.node, cellarFs(), mixed), refused);
 });
 
-it("does not give the Cellar option to the Cursor, app or agy executable checks", () => {
+it("does not give the Cellar option to the app or CLI executable checks", () => {
   const fs = cellarFs();
   assert.deepEqual(resolveTrustedExecutable(brew.node, fs), refused);
   assert.deepEqual(resolveTrustedFile(brew.node, fs), refused);
-  assert.deepEqual(resolveCursorBinary(brew.node, undefined, fs), err("binary_missing"));
+  assert.deepEqual(resolveCliBinary(brew.node, undefined, fs, ["first", "second"], () => true), refused);
   assert.deepEqual(resolveCliBinary(brew.node, undefined, fs, ["agy"]), refused);
   assert.deepEqual(resolveTrustedAppCli(brew.node, fs, allowMacApplications), refused);
 });
@@ -424,7 +424,7 @@ for (const [name, overrides] of Object.entries<Readonly<Record<string, Entry>>>(
 
 it("does not admit a Caskroom program for other trust rules", () => {
   const fs = caskFs();
-  assert.deepEqual(resolveCursorBinary(caskFile, undefined, fs), err("binary_missing"));
+  assert.deepEqual(resolveCliBinary(caskFile, undefined, fs, ["first", "second"], () => true), refused);
   assert.deepEqual(resolveCliBinary(caskFile, undefined, fs, ["agy"]), refused);
   assert.deepEqual(resolveTrustedAppCli(caskFile, fs, allowMacApplications), refused);
   assert.deepEqual(resolveTrustedExecutable(caskFile, fs, allowHomebrewCellar), refused);
@@ -443,12 +443,12 @@ it("applies the same Caskroom rule to a Homebrew link that the install folder se
   assert.deepEqual(search(undefined), refused);
 });
 
-it("gives the Cursor lookup no install folder", () => {
+it("gives a lookup with no folder list no install folder", () => {
   const asked: string[] = [];
   const fs = { ...caskFs(), realpath: (path: string) => {
     asked.push(path);
     throw Object.assign(new Error("No entry"), { code: "ENOENT" });
   } };
-  assert.deepEqual(resolveCursorBinary(undefined, "/tools", fs), err("binary_missing"));
-  assert.deepEqual(asked, ["/tools/agent", "/tools/cursor-agent"]);
+  assert.deepEqual(resolveCliBinary(undefined, "/tools", fs, ["first", "second"]), err("missing_path"));
+  assert.deepEqual(asked, ["/tools/first", "/tools/second"]);
 });

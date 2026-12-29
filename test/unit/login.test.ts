@@ -438,3 +438,18 @@ it("uses only the exact flags of the selected provider and lists fake and real r
   }
   assert.ok(parseLogin(["fixture", "--other"], table).ok);
 });
+
+it("answers a grok login with one line, does not list it, and uses no login dependency", async t => {
+  const f = await fixture(t, "not a config");
+  const unused = async () => assert.fail("The grok login must not use this dependency");
+  for (const args of [["grok"], ["grok", "--accept-terms"]]) {
+    const parsed = parseLogin(args);
+    assert.ok(parsed.ok);
+    assert.equal(await runLogin(parsed.value, { ...f.deps, fs: { readFile: unused, stageWrite: unused }, prompts: unused }), 0);
+  }
+  assert.deepEqual(f.lines, Array.from({ length: 2 },
+    () => "Subswitch has no sign-in command for Grok. Start `grok` in your terminal and sign in there."));
+  assert.deepEqual(f.events, ["output", "output"]);
+  assert.ok(!loginUsage().some(line => line.includes("grok")));
+  assert.equal(parseLogin(["grok", "--other"]).ok, false);
+});

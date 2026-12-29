@@ -14,7 +14,8 @@ it("reports one fallback to fake Anthropic after a simulated inference refusal",
   const root = await mkdtemp(join(await realpath(tmpdir()), "auth-fallback-evidence-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const result = await new Promise<{ code: number | string | null; stdout: string; stderr: string }>(resolve => {
-    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), fileURLToPath(gate), "--dry-run", "--evidence-root", root], {
+    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", import.meta.resolve("../helpers/network-guard.mjs"),
+      fileURLToPath(gate), "--dry-run", "--evidence-root", root], {
       cwd: root, env: { HOME: root, PATH: root, CI: "true" }, timeout: 20_000, maxBuffer: 4096,
     }, (error, stdout, stderr) => resolve({ code: error === null ? 0 : (error.code ?? null), stdout, stderr }));
   });

@@ -52,7 +52,8 @@ writeFileSync(codexAuth, makeAuthFileContent(makeAccessToken(Date.now() + 3_600_
 interface ProviderFake {
   /** A name that selects this provider. The control test proves that the fake then counts. */
   readonly model: string;
-  readonly kind: "server" | "program" | "removed";
+  /** `refused`: the relay answers the name itself, so no fake counts it. */
+  readonly kind: "server" | "program" | "refused";
   readonly block: (url: string) => Record<string, unknown>;
 }
 
@@ -60,11 +61,12 @@ const PROVIDERS = {
   codex: { model: REMOTE_TARGET, kind: "server", block: url => ({ baseUrl: url, oauthTokenUrl: `${url}/token`, authFile: codexAuth }) },
   together: { model: "together:fixture/privacy", kind: "server", block: url => ({ baseUrl: `${url}/v1` }) },
   kimi: { model: "kimi:k3", kind: "server", block: url => ({ baseUrl: url, oauthTokenUrl: url }) },
-  gemini: { model: "gemini:gemini-4-neon", kind: "removed", block: url => ({ baseUrl: url }) },
-  cursor: { model: "cursor:composer-2.5", kind: "program", block: () => ({}) },
+  gemini: { model: "gemini:gemini-4-neon", kind: "refused", block: url => ({ baseUrl: url }) },
+  cursor: { model: "cursor:composer-2.5", kind: "refused", block: () => ({}) },
   zai: { model: "zai:glm-5.4", kind: "server", block: url => ({ baseUrl: url }) },
   agy: { model: "agy:gemini-4-neon-high", kind: "program", block: () => ({}) },
   devin: { model: "devin:swe", kind: "program", block: () => ({ enabled: true }) },
+  grok: { model: "grok:grok", kind: "program", block: () => ({}) },
 } satisfies Record<Exclude<ProviderId, "ollama">, ProviderFake>;
 const PROVIDER_FAKES: readonly (readonly [string, ProviderFake])[] = Object.entries(PROVIDERS);
 
@@ -274,8 +276,8 @@ async function start(t: TestContext, way: Way, state: State) {
       together: { env: { [TOGETHER_API_KEY_ENV]: randomUUID() }, platform: "linux", setTimer: () => () => {},
         exec: async () => assert.fail("Unexpected Keychain call") },
       kimi: kimiDeps, zai: { transport: "fake", fetch, keyEnv: { [ZAI_KEY_SPEC.envName]: zaiKeys.primary } },
-      cursor: { prepare: startProgram("cursor") }, agy: { prepare: startProgram("agy") },
-      devin: { prepare: startProgram("devin") }, ollama: createRuntime,
+      agy: { prepare: startProgram("agy") },
+      devin: { prepare: startProgram("devin") }, grok: { prepare: startProgram("grok") }, ollama: createRuntime,
     },
   });
   t.after(relay.close);
@@ -293,7 +295,7 @@ async function start(t: TestContext, way: Way, state: State) {
       ...[...servers].map(([id, server]) => [id, server.bytesReceived - (id === "anthropic" ? userRuleBytes : 0)] as const),
       ...[...servers].map(([id, server]) => [`${id} connections`,
         server.connectionCount - (id === "anthropic" && userRuleBytes > 0 ? 1 : 0)] as const),
-      ...PROVIDER_FAKES.filter(([, fake]) => fake.kind === "program").map(([id]) => [id, programs.get(id) ?? 0] as const),
+      ...programs,
     ].filter(([, count]) => count !== 0)),
   };
 }
@@ -350,7 +352,7 @@ test("control: the fake of each other provider counts a request for that provide
     if (id !== undefined) expected.push(id);
     assert.deepEqual(servedBy(rig).sort(), [...expected].sort());
   };
-  for (const [id, fake] of PROVIDER_FAKES) await reaches(fake.kind === "removed" ? undefined : id, chat(fake.model)("fixture", false));
+  for (const [id, fake] of PROVIDER_FAKES) await reaches(fake.kind === "refused" ? undefined : id, chat(fake.model)("fixture", false));
   await reaches("anthropic", chat(SOURCE)("fixture", false));
   const refusal = await rig.send(JSON.stringify({ model: "gpt-6.2-sol", input: "fixture" }), "/codex/v1/responses");
   assert.equal(refusal.status, 400);

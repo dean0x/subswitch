@@ -139,7 +139,7 @@ const loadZai = (zai: Record<string, unknown>) => loadConfig({
 });
 
 it("requires an explicit block for Together, Z.ai and Ollama", () => {
-  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "auto", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto" });
+  assert.deepEqual(PROVIDER_ADMISSION, { codex: "auto", together: "opt-in", kimi: "auto", gemini: "removed", cursor: "removed", zai: "opt-in", agy: "auto", ollama: "opt-in", devin: "auto", grok: "auto" });
   const loaded = loadZai({});
   assert.ok(loaded.ok);
   const { config } = loaded.value;
@@ -180,7 +180,7 @@ it("separates direct request eligibility from the configured auth state", () => 
   assert.ok(loaded.ok);
   const { config } = loaded.value;
 
-  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, true, false, true, false, true]);
+  assert.deepEqual(PROVIDER_IDS.map(id => directRequestable(config, id)), [true, false, false, false, false, false, true, false, true, true]);
   const together = providerConfigFor(config, "together");
   assert.ok(together.kind === "api-key" && together.active);
   assert.equal(together.keySpec, PROVIDER_KEY_SPECS.together);
@@ -191,7 +191,6 @@ it("dispatches a removed credential to its own arm", () => {
     "oauth-file": () => "file",
     "api-key": () => "key",
     "plan-key": () => "plan",
-    "cli-signin": () => "cli",
     "acp-cli": () => "acp",
     removed: () => "removed",
     local: () => "local",
@@ -205,17 +204,29 @@ const missingFile = (): never => {
   throw error;
 };
 
-for (const id of ["kimi", "cursor"] as const) {
-  it(`TP-126: ${id} uses an explicit off key, an empty block is on, and no block is auto`, () => {
-    for (const [block, state] of [[{ enabled: false }, "off"], [{}, "configured"], [undefined, "auto"]] as const) {
-      const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
-        readFile: () => JSON.stringify({ providers: { [id]: block } }) });
-      assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
-      assert.deepEqual(providerState(id, loaded.value.config.providers[id]), { kind: state, requestable: state !== "off" });
-      assert.equal(providerConfigFor(loaded.value.config, id).active, state === "configured");
-    }
-  });
+it("TP-126: kimi uses an explicit off key, an empty block is on, and no block is auto", () => {
+  for (const [block, state] of [[{ enabled: false }, "off"], [{}, "configured"], [undefined, "auto"]] as const) {
+    const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
+      readFile: () => JSON.stringify({ providers: { kimi: block } }) });
+    assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
+    assert.deepEqual(providerState("kimi", loaded.value.config.providers.kimi), { kind: state, requestable: state !== "off" });
+    assert.equal(providerConfigFor(loaded.value.config, "kimi").active, state === "configured");
+  }
+});
 
+it("an old block of the removed provider gives the removed state in each form", () => {
+  for (const block of [{ enabled: false }, { enabled: true }, {}, undefined]) {
+    const loaded = loadConfig({ env: { SUBSWITCH_CONFIG: "/fixture/config.json" },
+      readFile: () => JSON.stringify({ providers: { cursor: block } }) });
+    assert.ok(loaded.ok, loaded.ok ? "" : loaded.error.message);
+    const { config } = loaded.value;
+    assert.deepEqual(providerState("cursor", config.providers.cursor), { kind: "removed", requestable: false });
+    assert.equal(providerConfigFor(config, "cursor").active, false);
+    assert.equal(config.removedBlocks?.includes("cursor") ?? false, block !== undefined);
+  }
+});
+
+for (const id of ["kimi", "cursor"] as const) {
   it(`TP-127: refuses the ${id} off key from a project file`, () => {
     const loaded = loadConfig({ cwd: "/project", globalConfigPath: "/user/config.json", env: {},
       readFile: path => path === "/user/config.json" ? "{}" : JSON.stringify({ providers: { [id]: { enabled: false } } }) });
@@ -374,30 +385,72 @@ it("refuses both Ollama endpoints when off or without an active runtime", async 
   }
 });
 
-describe("Cursor paid model default", () => {
-  const loadCursor = (cursor: unknown) => loadConfig({
+describe("the old block of the removed provider", () => {
+  const loadOld = (cursor: unknown) => loadConfig({
     configPath: "/fixture/selected/subswitch.json",
     env: {},
     readFile: () => JSON.stringify({ providers: { cursor } }),
   });
+  const defaults = {
+    allowPaidModels: false, requestTimeoutMs: 600_000, streamIdleTimeoutMs: 300_000, maxRunOutputTokens: 32_000,
+    maxConversationTokens: 2_000_000, toolCallWindowMs: 150, maxConversations: 32, conversationIdleMs: 14_400_000,
+    maxConcurrentRuns: 4,
+  };
 
-  it("accepts an empty Cursor block and defaults paid models to false", () => {
-    const result = loadCursor({});
+  it("keeps the defaults of an empty block, which does not opt in", () => {
+    const result = loadOld({});
     assert.ok(result.ok, result.ok ? "" : result.error.message);
-    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
+    assert.deepEqual(result.value.config.providers.cursor, { ...defaults, aliases: {}, optedIn: false });
+    assert.equal(result.value.configuredProviders.has("cursor"), false);
   });
 
-  it("keeps an explicit true", () => {
-    const result = loadCursor({ allowPaidModels: true });
+  it("loads each key that a released version accepted", () => {
+    const block = { ...defaults, allowPaidModels: true, binaryPath: "/fixture/bin/agent",
+      aliases: { quick: "grok", pinned: "grok-4.6", exact: "grok-4.7-medium" } };
+    const result = loadOld(block);
     assert.ok(result.ok, result.ok ? "" : result.error.message);
-    assert.equal(result.value.config.providers.cursor.allowPaidModels, true);
+    const { optedIn: _optedIn, ...loaded } = result.value.config.providers.cursor;
+    assert.deepEqual(loaded, block);
   });
 
-  it("keeps an explicit false", () => {
-    const result = loadCursor({ allowPaidModels: false });
-    assert.ok(result.ok, result.ok ? "" : result.error.message);
-    assert.equal(result.value.config.providers.cursor.allowPaidModels, false);
-  });
+  for (const [label, aliases, message] of [
+    ["a reserved key", { opus: "composer" }, /alias keys matching/],
+    ["a reserved target", { quick: "claude-opus-5-5" }, /alias targets matching/],
+    ["a malformed key", { "cursor:quick": "composer" }, /use valid Cursor model IDs/],
+    ["a malformed target", { quick: "composer/2.5" }, /use valid Cursor model IDs/],
+  ] as const) {
+    it(`refuses aliases with ${label}`, () => {
+      const result = loadOld({ aliases });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^invalid config: providers\.cursor\.aliases:/);
+      assert.match(result.error.message, message);
+    });
+  }
+
+  for (const key of ["unknown", "optedIn", "modelListTtlMs", "maxStdoutLineBytes", "configDir", "cwd"]) {
+    it(`refuses the ${key} key`, () => {
+      const result = loadOld({ [key]: true });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^invalid config: providers\.cursor:/);
+      assert.ok(result.error.message.includes(`"${key}"`));
+    });
+  }
+
+  for (const [key, value] of [
+    ["binaryPath", "bin/agent"],
+    ["binaryPath", "/fixture/bin/agent\0"],
+    ["toolCallWindowMs", 2001],
+    ["requestTimeoutMs", 2_147_483_648],
+    ["streamIdleTimeoutMs", 2_147_483_648],
+    ["conversationIdleMs", 2_147_483_648],
+    ...Object.keys(defaults).filter((key) => key !== "allowPaidModels").map((key) => [key, 0] as const),
+  ] as const) {
+    it(`refuses ${key} when its value is ${JSON.stringify(value)}`, () => {
+      const result = loadOld({ [key]: value });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, new RegExp(`^invalid config: providers\\.cursor\\.${key}:`));
+    });
+  }
 });
 
 describe("hints schema", () => {
@@ -514,7 +567,7 @@ describe("modelRedirects config sources", () => {
   for (const [source, target] of Object.entries({
     kimi: "kimi:k3.1-pro", "kimi-highspeed": "kimi:k3.1-pro-highspeed",
     hydrogen: "gemini:gemini-4-hydrogen", neon: "gemini:gemini-4-neon", carbon: "gemini:gemini-4-carbon",
-    grok: "cursor:grok-4.7", composer: "cursor:composer-2.5",
+    grok: "grok:grok-4.7", composer: "cursor:composer",
   })) {
     it(`refuses a named redirect source that claims the ${source} family`, () => {
       const result = loadFiles({ [userPath]: { modelRedirects: {
@@ -2474,7 +2527,7 @@ describe("project alias overrides", () => {
       : JSON.stringify({ providers: { codex: { aliases } } }),
   });
   const resolve = (config: Parameters<typeof aliasesByProvider>[0], name: string) =>
-    resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { cursorFamilies: true }).table, name);
+    resolveModel(buildRoutingTable(MODEL_REGISTRY, aliasesByProvider(config), { bareNames: true }).table, name);
 
   for (const { label, user } of [
     { label: "an empty user file", user: {} },
@@ -2778,5 +2831,64 @@ describe("userConfigPath — XDG_CONFIG_HOME counts only as an absolute path", (
 
   it("uses an absolute XDG_CONFIG_HOME", () => {
     assert.equal(userConfigPath({ XDG_CONFIG_HOME: "/fixture/xdg" }, homeDir), "/fixture/xdg/subswitch/config.json");
+  });
+});
+
+const loadUser = (raw: object) =>
+  loadConfig({ configPath: "/fixture/.config/subswitch/config.json", env: {}, readFile: () => JSON.stringify(raw) });
+
+describe("the Grok route config", () => {
+  it("has the limits of 8 processes, 8 prompts, a 55 minute hold and a 60 minute message", () => {
+    const loaded = loadUser({});
+    assert.ok(loaded.ok);
+    const { grok } = loaded.value.config.providers;
+    assert.deepEqual([grok.maxLiveProcesses, grok.maxActivePrompts, grok.holdTimeoutMs, grok.requestTimeoutMs],
+      [8, 8, 3_300_000, 3_600_000]);
+    assert.equal("termsNotice" in grok, false);
+    assert.deepEqual(aliasesByProvider(loaded.value.config).grok, {});
+  });
+
+  for (const [key, limit] of [["maxLiveProcesses", 16], ["maxActivePrompts", 16], ["holdTimeoutMs", 3_300_000],
+    ["requestTimeoutMs", 3_600_000]] as const) {
+    it(`accepts providers.grok.${key} up to ${limit}`, () => {
+      assert.ok(loadUser({ providers: { grok: { [key]: limit } } }).ok);
+      const above = loadUser({ providers: { grok: { [key]: limit + 1 } } });
+      assert.ok(!above.ok);
+      assert.match(above.error.message, new RegExp(`providers\\.grok\\.${key}`));
+    });
+  }
+
+  it("is on with no block, and only enabled false turns it off", () => {
+    assert.equal(PROVIDER_ADMISSION.grok, "auto");
+    for (const [grok, on] of [[undefined, true], [{}, true], [{ enabled: true }, true], [{ enabled: false }, false]] as const) {
+      const loaded = loadUser({ providers: { grok } });
+      assert.ok(loaded.ok);
+      assert.equal(directRequestable(loaded.value.config, "grok"), on, JSON.stringify(grok));
+    }
+  });
+
+  for (const grok of [{ enabled: true }, { enabled: false }, {}, null]) {
+    it(`refuses project providers.grok: ${JSON.stringify(grok)}`, () => {
+      const result = loadConfig({ cwd: "/fixture/project", homeDir: "/fixture", globalConfigPath: false, env: {},
+        readFile: () => JSON.stringify({ providers: { grok } }) });
+      assert.ok(!result.ok);
+      assert.match(result.error.message, /^providers\.grok not allowed in project configuration/);
+    });
+  }
+
+  it("loads a sign-in fallback row with a saved Grok name or a removed name", () => {
+    const names = ["grok", "composer", "cursor:grok", "cursor:grok-4.7-high", "cursor:cursor-grok-4.6-low-fast",
+      "cursor:composer", "cursor:composer-2.5", "cursor:claude-opus-5-5-high", "cursor:quick", "cursor:bad/id",
+      "grok:grok", "grok:grok-4.5", "grok:bad/id"];
+    const row = { claudeModel: "claude-opus-5-5" };
+    const rows = [...names.map(name => ({ [name]: row })), Object.fromEntries(names.map(name => [name, row]))];
+    const blocks = [{}, { grok: { enabled: true } }, { grok: { enabled: false } }, { cursor: { enabled: false } },
+      { cursor: { aliases: { quick: "composer" } } }];
+    for (const providers of blocks) {
+      for (const authFallbacks of rows) {
+        const loaded = loadUser({ providers, authFallbacks });
+        assert.ok(loaded.ok, `${Object.keys(authFallbacks).join()} ${JSON.stringify(providers)}`);
+      }
+    }
   });
 });

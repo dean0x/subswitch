@@ -8,7 +8,7 @@ Claude Code keeps its agents, tools, permissions and execution loop. The relay d
 | Anthropic | Claude models, and each name with no other route | Your Claude Code sign-in | Yes | [Redirects and fallback](redirects.md) |
 | OpenAI, through Codex | Registered OpenAI models and aliases, such as `sol` | `codex login` | Yes | [GPT](providers/codex.md) |
 | Kimi Code | `kimi`, `kimi:<id>` | `kimi login` | Yes, for the global region | [Kimi](providers/kimi.md) |
-| Cursor CLI | `composer`, `grok`, `cursor:<id>` | `agent login` | Yes. Paid models need an opt-in and can incur charges | [Grok and Composer](providers/grok.md) |
+| Grok Build | `grok:<id>`, `grok` | Sign in to `grok` | Yes, if the `grok` program is installed. All rows of its live check have passed on macOS, in two checks on different commits | [Grok Build](providers/grok.md) |
 | Devin CLI | `devin:<id>` | `devin auth login` | Yes. Experimental | [Devin](providers/devin.md) |
 | Antigravity CLI | Listed `agy:` names | Sign in to `agy` | Yes. Experimental | [Antigravity](providers/agy.md) |
 | Z.ai | Qualified `zai:` names | Your GLM Coding Plan key | No. Experimental: the live protocol check is still pending | [GLM](providers/zai.md) |
@@ -26,8 +26,8 @@ Before you use a provider, read its terms and data notes on its page. [Your data
   A [model redirect](redirects.md#model-redirect) can send a request to a different provider.
 - **Together AI:** Direct requests require a `providers.together` block. They go to Together Chat Completions.
 - **Kimi Code:** The global region does not need a config block.
-- **Cursor CLI:** No config block is required.
 - **Devin CLI:** No config block is required.
+- **Grok Build:** No config block is required.
 - **Antigravity CLI:** No config block is required.
 - **Ollama:** Add a `providers.ollama` block to turn the route on.
 
@@ -39,7 +39,7 @@ An unknown model with no other route goes to Anthropic.
 Claude Code ──► Subswitch ──► OpenAI for selected OpenAI models
                          ├─► Together for together: models (your paid key)
                          ├─► Kimi for Kimi models
-                         ├─► Cursor CLI for cursor: models
+                         ├─► Grok Build for grok: models
                          ├─► Z.ai for zai: models (opt-in)
                          ├─► agy for agy: models (experimental)
                          ├─► Ollama for ollama: models (local, opt-in)
@@ -58,6 +58,16 @@ An existing `providers.gemini` block still loads. The serve banner and text `doc
 Each also lists the keys you set as ignored. Health and the model reports mark Gemini as removed.
 If an agent names a removed Gemini model, text `doctor` reports that pin as a failure.
 See [Model redirect](redirects.md#model-redirect) for the effects on existing rules.
+
+## Removed Cursor route
+
+The route through the Cursor CLI is removed, and Composer goes away with it.
+The relay returns HTTP 400 for bare `composer` and for `cursor:` names that are not saved Grok names.
+The message is: "This name belongs to a route that was removed. Subswitch has only Grok models here. Select `grok:grok`."
+A saved Grok name selects the Grok Build route.
+
+An old `providers.cursor` block does nothing. It still loads. Health and the model reports mark the route as removed.
+See [If you used Composer or the Cursor CLI](providers/grok.md#if-you-used-composer-or-the-cursor-cli).
 
 ## Removed Codex client
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, closeSync, lstatSync, openSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, openSync, rmSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -287,4 +287,20 @@ it("sweeps only the chosen provider and port", async (t) => {
   await prepare(state);
   await assert.rejects(lstat(workspace.root), { code: "ENOENT" });
   assert.ok((await lstat(sibling)).isDirectory());
+});
+
+it("goes on when the owner of a folder removes it during the scan", async (t) => {
+  const { state, workspace } = await fixture(t);
+  let calls = 0;
+  const sweep = () => {
+    // The fourth call comes after the scan read the folder name.
+    if (++calls === 4) {
+      for (const folder of folders) chmodSync(join(workspace.root, folder.path), 0o700);
+      rmSync(workspace.root, { recursive: true });
+    }
+    return true;
+  };
+  await prepare(state, profileFor(), { sweep });
+  assert.ok(calls >= 4);
+  await assert.rejects(lstat(workspace.root), { code: "ENOENT" });
 });

@@ -434,10 +434,10 @@ it("permits a retry after a start-time read times out and cleans up before it re
 
 for (const closing of [false, true]) it(`retains the workspace after a start check timeout until ${closing ? "leg close" : "the group leaves"}`, async (t) => {
   let gone = false;
-  const checks = new Set<() => void>();
+  const checks = new Set<() => void>(), intervals: number[] = [];
   const fixture = await legFixture(t, {}, {
     firstStartReadError: "timeout", firstGroupGone: () => gone, limits: { maxLiveProcesses: 1 },
-    scheduleGroupCheck: (ms, check) => { assert.equal(ms, 1_000); checks.add(check); return () => { checks.delete(check); }; },
+    scheduleGroupCheck: (ms, check) => { intervals.push(ms); checks.add(check); return () => { checks.delete(check); }; },
   });
   const workspaces = join(fixture.dir, "agy", String(fixture.port));
   const request = agyRequest("start", false);
@@ -448,9 +448,14 @@ for (const closing of [false, true]) it(`retains the workspace after a start che
   assert.equal(fixture.exits, 1);
   assert.equal((await readdir(workspaces)).length, 1);
 
+  assert.deepEqual(intervals, [1_000]);
+
   if (closing) {
     assert.equal(checks.size, 1);
-    await fixture.close();
+    const closed = fixture.close();
+    assert.deepEqual(intervals, [1_000, 20]);
+    for (let i = 0; i < 20; i++) for (const check of [...checks]) check();
+    await closed;
     assert.equal(checks.size, 0);
     assert.equal((await readdir(workspaces)).length, 1);
     return;
@@ -986,13 +991,13 @@ it("refuses an over-cap prompt without starting agy", async (t) => {
   assert.deepEqual(relay.prepares, []);
 });
 
-it("refuses unsupported agy input without a Cursor billing check and counts tokens locally", async (t) => {
-  let billing = 0;
-  const relay = await agyRelayFixture(t, {}, { onCursorBilling: () => { billing++; } });
+it("refuses unsupported agy input with no call of another route and counts tokens locally", async (t) => {
+  let otherCalls = 0;
+  const relay = await agyRelayFixture(t, {}, { onOtherRoute: () => { otherCalls++; } });
   const base = toolOpening();
-  // Positive control: a routed Cursor request reaches the same billing spy.
-  await (await relay.post({ ...base, model: "cursor:composer-2-5" })).text();
-  assert.equal(billing, 1);
+  // Positive control: a request for the other route reaches the spy.
+  await (await relay.post({ ...base, model: "grok:grok" })).text();
+  assert.equal(otherCalls, 1);
   for (const [fields, unsupported] of [
     [{ tool_choice: { type: "tool", name: "Read" } }, "forced tool choice"],
     [{ messages: [{ role: "user", content: [{ type: "image" }] }] }, "images"],
@@ -1008,7 +1013,7 @@ it("refuses unsupported agy input without a Cursor billing check and counts toke
   const count = await relay.post(base, "/count_tokens");
   assert.equal(count.status, 200);
   assert.deepEqual(await count.json(), { input_tokens: Math.ceil(Buffer.byteLength(JSON.stringify(base)) / 4) });
-  assert.equal(billing, 1);
+  assert.equal(otherCalls, 1);
   assert.deepEqual(relay.refusedStoreCalls, []);
   assert.equal(relay.starts, 0);
 });

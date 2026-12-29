@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import {
-  extendAcpHistory, hashAcpHistory, hashHistory, parseAcpRequest, readAcpEnvelope, readAcpHistory, renderAcpHistory,
+  extendAcpHistory, hashAcpHistory, parseAcpRequest, readAcpEnvelope, readAcpHistory, renderAcpHistory,
   renderHistoryLines, splitAcpRequest, systemDigest, toolDigest,
 } from "../../src/acp-history.js";
 import type { AnthropicMessage } from "../../src/anthropic-wire-types.js";
@@ -42,10 +42,9 @@ it("keeps the base system and tool digests and uses tool list order", () => {
   assert.deepEqual(toolDigest([...tools].reverse()), ok("c2aa283161b4f214eda4ba3766924381bd32599790d089968163249f93d4abff"));
 });
 
-it("keeps both base history digests, including the empty key for extension", () => {
+it("keeps the base history digest, including the empty key for extension", () => {
   const history = readAcpHistory(messages);
   assert.ok(history.ok);
-  assert.deepEqual(hashHistory(model, messages), ok("cbf1437d1c498a6d5b4602911e477994d9bca105a6a59cdff203b1482ba4b60d"));
   assert.deepEqual(hashAcpHistory(model, history.value), ok(historyHex));
   const empty = hashAcpHistory(model, []);
   assert.ok(empty.ok);
@@ -134,5 +133,55 @@ it("refuses opaque tool data beyond the JSON depth cap", () => {
   for (let depth = 0; depth < 128; depth++) input = { nested: input };
   assert.deepEqual(toolDigest([{ name: "lookup", input_schema: input }]), err("input_over_cap"));
   const history = [{ role: "assistant", blocks: [{ type: "tool_use", id: "toolu_sample_1", name: "lookup", input }] }] as const;
+  assert.deepEqual(hashAcpHistory(model, history), err("invalid_request"));
+});
+
+const keyOf = (history: readonly AnthropicMessage[], route = model) => {
+  const read = readAcpHistory(history);
+  assert.ok(read.ok);
+  const key = hashAcpHistory(route, read.value);
+  assert.ok(key.ok);
+  return key.value;
+};
+const text = (value: string) => ({ type: "text", text: value });
+const call = (id: string, name = "lookup") => ({ type: "tool_use", id, name, input: { key: "value" } });
+const answer = (id: string, content = "done", is_error = false) => ({ type: "tool_result", tool_use_id: id, content, is_error });
+const turns = (reply: object[], result: object[]): AnthropicMessage[] => [
+  { role: "user", content: "hi" }, { role: "assistant", content: reply as never }, { role: "user", content: result as never },
+];
+
+it("gives one history key if cache marks move or thinking blocks go away", () => {
+  const cache_control = { type: "ephemeral" };
+  const prior = turns([
+    { type: "thinking", thinking: "hidden", signature: "fixture" }, { type: "redacted_thinking", data: "fixture" },
+    text("reply"), call("a"),
+  ], [{ ...answer("a"), content: [{ ...text("done"), cache_control }] }]);
+  const current = turns([{ ...text("reply"), cache_control }, { ...call("a"), cache_control }],
+    [{ ...answer("a"), content: [text("done")], cache_control }]);
+  assert.equal(keyOf(prior), keyOf(current));
+});
+
+it("gives a different history key for another model, text, tool call or result", () => {
+  const base = turns([text("reply"), call("a")], [answer("a")]);
+  const others = [
+    turns([text("other reply"), call("a")], [answer("a")]),
+    turns([text("a".repeat(16 * 1024) + "A"), call("a")], [answer("a")]),
+    turns([text("a".repeat(16 * 1024) + "B"), call("a")], [answer("a")]),
+    turns([text("reply"), call("b")], [answer("a")]),
+    turns([text("reply"), call("a", "other")], [answer("a")]),
+    turns([text("reply"), call("a")], [answer("b")]),
+    turns([text("reply"), call("a")], [answer("a", "other")]),
+    turns([text("reply"), call("a")], [answer("a", "done", true)]),
+    base.slice(0, -1),
+  ];
+  const keys = [keyOf(base), keyOf(base, `${model}-other`), ...others.map((history) => keyOf(history))];
+  assert.equal(new Set(keys).size, keys.length);
+});
+
+it("refuses unknown history blocks, unknown result content and a tool input number that is not finite", () => {
+  for (const content of [[{ type: "image" }], [{ ...answer("a"), content: [{ type: "document" }] }]]) {
+    assert.deepEqual(readAcpHistory([{ role: "user", content: content as never }]), err("invalid_request"));
+  }
+  const history = [{ role: "assistant", blocks: [{ type: "tool_use", id: "a", name: "lookup", input: { n: Infinity } }] }] as const;
   assert.deepEqual(hashAcpHistory(model, history), err("invalid_request"));
 });

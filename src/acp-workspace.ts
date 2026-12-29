@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CLI_KILL_GRACE_MS } from "./cli-process.js";
 import { err, ok, type Result } from "./result.js";
-import { isPrivateFolder } from "./routing/state-dir.js";
+import { ensureStateDir, isPrivateFolder } from "./routing/state-dir.js";
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MODE = { mode: 0o700 };
@@ -301,7 +301,11 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
         if (stale === undefined) return active() ? unsafe : ok(undefined);
         for (const root of stale) {
           if (!active()) break;
-          if (!await privateParents() || !folderMode(await lstat(root), 0o700)) return unsafe;
+          if (!await privateParents()) return unsafe;
+          // The owner of a folder can remove it during the scan.
+          const folder = await lstat(root).catch((cause: unknown) => hasCode(cause, "ENOENT") ? undefined : Promise.reject(cause));
+          if (folder === undefined) continue;
+          if (!folderMode(folder, 0o700)) return unsafe;
           const gone = await staleOwnerGone(join(root, OWNER_RECORD), options, active).catch(() => false);
           if (!gone || !active()) continue;
           const removed = await removeRoot(root, active);
@@ -406,4 +410,22 @@ export const prepareAcpWorkspaces = async <Workspace extends object, Cause exten
       return removeRoot(info.root);
     },
   });
+};
+
+/** Run one command of a program in new private folders. The callback must wait for the command to stop before it returns. */
+export const withAcpCommandFolders = async <Workspace extends object, Cause extends string, Fault, T, E>(
+  stateDir: string, prepare: () => Promise<Result<AcpWorkspaces<Workspace, Cause>, Fault>>,
+  run: (folders: Workspace) => Promise<Result<T, E>>,
+): Promise<Result<T, Fault | AcpWorkspaceFault<Cause> | E>> => {
+  if (!(await ensureStateDir(stateDir)).ok) return unsafe;
+  const prepared = await prepare();
+  if (!prepared.ok) return prepared;
+  const { create, remove } = prepared.value;
+  const created = await create();
+  if (!created.ok) return created;
+  let result: Result<T, AcpWorkspaceFault | E>;
+  try { result = await run(created.value); }
+  catch { result = unsafe; }
+  const removed = await remove(created.value);
+  return removed.ok ? result : removed;
 };

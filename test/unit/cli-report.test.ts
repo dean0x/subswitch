@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { z } from "zod";
 import { loadConfig, enumerateDestinations, providerConfigFor } from "../../src/config.js";
-import { codexConfigNotices, cursorPolicy, formatProviderBanner, formatRedirectBanner, formatServeProviderBanner, modelProviderRows, modelRedirectRows } from "../../src/cli-report.js";
+import { codexConfigNotices, formatProviderBanner, formatRedirectBanner, formatServeProviderBanner, modelProviderRows, modelRedirectRows } from "../../src/cli-report.js";
 import { buildRedirectTable } from "../../src/model-redirect.js";
 import { GEMINI_TIERS } from "../../src/gemini-models.js";
 
@@ -251,22 +251,9 @@ it("keeps the Claude model in disabled and invalid named contract rows", () => {
   ]);
 });
 
-it("keeps only public fields in the rule rows and Cursor policy", () => {
-  const config = reportConfig();
-  const rows = modelRedirectRows(config);
+it("keeps only public fields in the rule rows", () => {
+  const rows = modelRedirectRows(reportConfig());
   assert.ok(z.array(redirectRow).safeParse(rows).success);
-  assert.deepEqual(cursorPolicy(config), {
-    qualifier: "cursor:", active: true, allowPaidModels: true,
-    basePool: [
-      "composer-2.5", "composer-2.5-fast",
-      "grok-4.7-high", "grok-4.7-low", "grok-4.7-medium", "grok-4.7-xhigh",
-      "grok-4.7-low-fast", "grok-4.7-medium-fast", "grok-4.7-high-fast", "grok-4.7-xhigh-fast",
-      "cursor-grok-4.6-high", "cursor-grok-4.6-low", "cursor-grok-4.6-medium", "cursor-grok-4.6-xhigh",
-      "cursor-grok-4.6-low-fast", "cursor-grok-4.6-medium-fast", "cursor-grok-4.6-high-fast", "cursor-grok-4.6-xhigh-fast",
-      "cursor-grok-4.5-high", "cursor-grok-4.5-low", "cursor-grok-4.5-medium",
-      "cursor-grok-4.5-low-fast", "cursor-grok-4.5-medium-fast", "cursor-grok-4.5-high-fast",
-    ],
-  });
 });
 
 it("lists model provider metadata without credential fields", () => {
@@ -275,9 +262,9 @@ it("lists model provider metadata without credential fields", () => {
   assert.deepEqual(rows.find((row) => row.id === "codex"), {
     id: "codex", displayName: "Codex", routing: "registry",
   });
-  assert.deepEqual(rows.find((row) => row.id === "gemini"), {
-    id: "gemini", displayName: "Gemini", routing: "registry", state: "removed",
-  });
+  for (const [id, displayName] of [["gemini", "Gemini"], ["cursor", "Cursor CLI"]]) {
+    assert.deepEqual(rows.find((row) => row.id === id), { id, displayName, routing: "registry", state: "removed" });
+  }
 });
 
 it("reports Z.ai as off or active", () => {
@@ -288,5 +275,20 @@ it("reports Z.ai as off or active", () => {
     const banner = formatServeProviderBanner(config, "zai");
     assert.match(banner, active ? /zai\s+3 models\s+→ api\.z\.ai/ : /zai\s+3 models\s+\(not turned on\)/);
     assert.doesNotMatch(banner, /auto/);
+  }
+});
+
+it("reports the grok route state and counts its models only when it is on", () => {
+  for (const [providers, modelCount, suffix] of [[{ grok: {} }, 3, "→ Grok CLI"],
+    [{ grok: { enabled: false } }, 0, "(not turned on)"], [{}, 3, "(auto)"]] as const) {
+    const loaded = loadConfig({ globalConfigPath: false, configPath: "fixture.json", env: {},
+      readFile: () => JSON.stringify({ providers }) });
+    assert.ok(loaded.ok);
+    const { config } = loaded.value;
+    assert.equal(formatServeProviderBanner(config, "grok"),
+      `  grok      ${modelCount} models  ${suffix}`);
+    assert.deepEqual(modelProviderRows(enumerateDestinations(config)).find(row => row.id === "grok"), {
+      id: "grok", displayName: "Grok", routing: "registry", state: modelCount > 0 ? "on" : "off", modelCount,
+    });
   }
 });

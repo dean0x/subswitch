@@ -8,7 +8,7 @@ import { isSameBinaryFile, readNativeBinaryStat, resolveCliBinary, supportedCliV
 import {
   createCliGroupOwner, readCliCommandOutput, trackCliProcess, type CliProcess, type CliSpawn, type SignalGroup,
 } from "./cli-process.js";
-import { cliChildEnv } from "./cursor-runner.js";
+import { cliChildEnv } from "./cli-process.js";
 import { err, ok, type Result } from "./result.js";
 
 export { createCliGroupOwner as createAgyGroupOwner } from "./cli-process.js";

@@ -39,19 +39,6 @@
       "maxAggregateBytes": 67108864,
       "allowInsecureBaseUrl": false
     },
-    "cursor": {
-      "enabled": true,
-      "aliases": {},
-      "allowPaidModels": false,
-      "requestTimeoutMs": 600000,
-      "streamIdleTimeoutMs": 300000,
-      "maxRunOutputTokens": 32000,
-      "maxConversationTokens": 2000000,
-      "toolCallWindowMs": 150,
-      "maxConversations": 32,
-      "conversationIdleMs": 14400000,
-      "maxConcurrentRuns": 4
-    },
     "devin": {
       "enabled": false,
       "aliases": {},

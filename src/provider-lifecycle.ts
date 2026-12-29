@@ -11,7 +11,6 @@ interface ProviderSlot {
   close(): Promise<void>;
 }
 type SlotFactory<T extends ProviderSlot> = (ownedPort: () => number | undefined, sweep: () => boolean) => T;
-type StartSlotClose = (close: () => Promise<void>) => Promise<void>;
 
 function startNeededSlots<K extends string>(
   slots: Record<K, { start(needed: boolean): void }>, needs: Readonly<Record<K, boolean>>,
@@ -45,17 +44,18 @@ export interface ProviderGeneration {
   acquire(): () => void;
 }
 
-export async function waitForProviderCloses(closes: readonly Promise<void>[]): Promise<void> {
+async function waitForProviderCloses(closes: readonly Promise<void>[]): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const bound = new Promise<void>((resolve) => { timer = setTimeout(resolve, PROVIDER_SHUTDOWN_MS); });
   try { await Promise.race([Promise.allSettled(closes), bound]); }
   finally { clearTimeout(timer); }
 }
 
-export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends ProviderSlot = ProviderSlot,
-  Devin extends ProviderSlot = ProviderSlot>(
-  createCursor: SlotFactory<Cursor>, createAgy?: SlotFactory<Agy>,
+export function createProviderLifecycle<Agy extends ProviderSlot = ProviderSlot,
+  Devin extends ProviderSlot = ProviderSlot, Grok extends ProviderSlot = ProviderSlot>(
+  createAgy?: SlotFactory<Agy>,
   ollama?: Pick<OllamaRuntime, "apply" | "activate" | "close">, createDevin?: SlotFactory<Devin>,
+  createGrok?: SlotFactory<Grok>,
 ) {
   const retired = new Set<Instance>();
   let current = new Map<HotProvider, Instance>();
@@ -63,7 +63,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   let closing: Promise<void> | undefined;
   let sweepEnabled = true;
 
-  const makeSlot = <T extends ProviderSlot>(create: SlotFactory<T> | undefined, startClose: StartSlotClose) => {
+  const makeSlot = <T extends ProviderSlot>(create: SlotFactory<T> | undefined) => {
     let slot: T | undefined;
     return {
       get slot() { return slot; },
@@ -72,14 +72,30 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
       },
       close(): Promise<void> | undefined {
         const instance = slot;
-        return instance === undefined ? undefined : startClose(() => instance.close());
+        // A close that throws becomes a rejected close.
+        return instance === undefined ? undefined : (async () => instance.close())();
+      },
+      /** Close the instance of a route that is now off. A later start makes a new one. */
+      stop(): Promise<void> | undefined {
+        const pending = this.close();
+        slot = undefined;
+        return pending;
       },
     };
   };
   const slots = {
-    cursor: makeSlot(createCursor, (close) => Promise.resolve().then(close)),
-    agy: makeSlot(createAgy, async (close) => close()),
-    devin: makeSlot(createDevin, async (close) => close()),
+    agy: makeSlot(createAgy),
+    devin: makeSlot(createDevin),
+    grok: makeSlot(createGrok),
+  };
+
+  /** Closes of stopped routes that shutdown still has to wait for. */
+  const stopping = new Set<Promise<void>>();
+  const stopRoute = (pending: Promise<void> | undefined): void => {
+    if (pending === undefined) return;
+    stopping.add(pending);
+    const forget = (): void => { stopping.delete(pending); };
+    void pending.then(forget, forget);
   };
 
   const close = (instance: Instance): Promise<void> => {
@@ -93,8 +109,8 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
     return instance.closing;
   };
 
-  const replace = (inputs: ProviderInputs, needsCursor = false, needsAgy = false,
-    ollamaConfig?: { readonly enabled: boolean; readonly startTimeoutMs: number }, needsDevin = false,
+  const replace = (inputs: ProviderInputs, needsAgy = false,
+    ollamaConfig?: { readonly enabled: boolean; readonly startTimeoutMs: number }, needsDevin = false, needsGrok = false,
   ): Result<ProviderGeneration, "deferred"> => {
     if (closing !== undefined) return err("deferred");
     const next = new Map<HotProvider, Instance>();
@@ -129,7 +145,9 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
       retired.add(instance);
       if (instance.users === 0) void close(instance);
     }
-    startNeededSlots(slots, { cursor: needsCursor, agy: needsAgy, devin: needsDevin });
+    // Grok holds a live process for each chat, so a reload that turns the route off ends them.
+    if (!needsGrok) stopRoute(slots.grok.stop());
+    startNeededSlots(slots, { agy: needsAgy, devin: needsDevin, grok: needsGrok });
 
     const instances = [...next.values()];
     return ok({ providers, ...(accepted === undefined ? {} : { ollama: accepted.value }), acquire: () => {
@@ -147,9 +165,9 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
   };
 
   return {
-    get cursor(): Cursor | undefined { return slots.cursor.slot; },
     get agy(): Agy | undefined { return slots.agy.slot; },
     get devin(): Devin | undefined { return slots.devin.slot; },
+    get grok(): Grok | undefined { return slots.grok.slot; },
     replace,
     activateOllama(recordAvailable = true): void { void ollama?.activate(recordAvailable); },
     disableSweep(): void { sweepEnabled = false; },
@@ -163,7 +181,7 @@ export function createProviderLifecycle<Cursor extends ProviderSlot, Agy extends
       let finish: (pending: Promise<void>) => void = () => {};
       closing = new Promise<void>((resolve) => { finish = resolve; });
       const closes = ollama === undefined ? [] : [(async () => ollama.close())()];
-      closes.push(...[...current.values(), ...retired].map(close));
+      closes.push(...[...current.values(), ...retired].map(close), ...stopping);
       current.clear();
       for (const slot of Object.values(slots)) {
         const pending = slot.close();

@@ -5,11 +5,12 @@
 Optional configuration goes in the user config or in a project `subswitch.config.json`
 (gitignored). See [`subswitch.config.example.json`](../subswitch.config.example.json) for
 examples and defaults. Some keys load only from the user config or an explicit file.
-Without a provider block, Kimi (global), Cursor, Antigravity and Devin use auto mode for direct requests.
+Without a provider block, Kimi (global), Antigravity, Devin and Grok Build use auto mode for direct requests.
 An empty block or `enabled: true` configures the provider explicitly. Remove the block to return to auto mode.
 Ollama is off without a `providers.ollama` block. See [Ollama configuration](providers/ollama.md#ollama-local-models).
+See [Grok Build config keys](providers/grok.md#grok-build-config-keys-and-limits) for the `providers.grok` settings.
 See [Removed Gemini route](providers.md#removed-gemini-route) for old `providers.gemini` blocks.
-Set `enabled: false` in the provider's block to turn it off. Older relays reject these keys and `providers.cursor.aliases`.
+Set `enabled: false` in the provider's block to turn it off. Older relays reject these keys.
 
 The config file is located by the following precedence (highest wins):
 
@@ -24,7 +25,7 @@ Explicit config paths passed by callers of `loadConfig` also bypass the merge.
 Without `--json`, `doctor` displays every loaded source, and errors identify source paths.
 
 `accessProfiles`, `routes`, `modelRedirects`, `hints`, and the whole `providers.together`,
-`providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama`, and `providers.devin` blocks
+`providers.kimi`, `providers.gemini`, `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama`, `providers.devin`, and `providers.grok` blocks
 load only from the user configuration or an explicit file.
 This rule includes each profile's `allowInsecureBaseUrl` value.
 A project file that declares any of these keys fails with an error, even for an empty value.
@@ -57,8 +58,8 @@ offending key and exits 1 rather than starting:
    rejected with a message naming exactly where each key moved.
 2. **Unknown provider ids.** A `providers.<id>` block whose id this build does not ship
    (a typo like `providers.codexx`, or a provider from a future release) is rejected, and
-   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy`, `ollama`, and `devin`.
-   Set `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama` and `providers.devin` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
+   the message lists the known ids: `codex`, `together`, `kimi`, `gemini`, `cursor`, `zai`, `agy`, `ollama`, `devin`, and `grok`.
+   Set `providers.cursor`, `providers.zai`, `providers.agy`, `providers.ollama`, `providers.devin` and `providers.grok` only in the user configuration or a file selected with `SUBSWITCH_CONFIG`.
 
 This is deliberate, and the reason is the same in both cases: the config schema **strips**
 keys it does not recognise instead of reporting them, so the only alternative to failing
@@ -125,18 +126,19 @@ It does not replace the missing source with defaults.
 | `providers.codex.aliases` | Codex model aliases on the Claude Code path |
 | `providers.together` | Removal turns off direct requests and Together sources in `authFallbacks`. An explicit metered redirect still applies. |
 | `providers.kimi` | Provider settings for Kimi |
-| `providers.cursor` mode, `aliases`, `allowPaidModels` and `maxRunOutputTokens` | See [Cursor configuration](providers/grok.md#cursor-configuration) |
 | `providers.agy.enabled` | Route state. Only `enabled: false` turns off the `agy` route. |
 | `providers.ollama` except `address` | On or off and time limits for the local route |
 | `providers.devin.enabled` and `aliases` | Route state and aliases. Only `enabled: false` turns off the `devin` route. |
+| `providers.grok.enabled` | Route state. Only `enabled: false` turns off the `grok:` route. It stops the Grok processes at once. |
 | `limits.maxBufferedBodyBytes` | Claude Code requests |
 
 These keys need a relay restart: `port`, `logLevel`, `configVersion`, `accessProfiles`, `routes`,
 `anthropic`, `limits.pingIntervalMs`, `providers.ollama.address`, and all `providers.codex` keys except `aliases`.
-The relay keeps the start values for these keys. After Cursor first starts, its other keys also need a restart.
+The relay keeps the start values for these keys.
 After `agy` first starts, changes to its binary path and limits also need a restart.
 After Devin first starts, changes to its binary path and limits also need a restart.
-To apply start values with the same Subswitch version, [stop the relay](cli.md#stop-a-relay) and start it again.
+After Grok first starts, changes to its binary path and limits also need a restart.
+See [Apply a setting that needs a restart](#apply-a-setting-that-needs-a-restart).
 A handover keeps the old port. To change ports, stop the old relay and start a relay on the new port.
 
 A rejected reload keeps the last accepted config. See [Log events](logging.md#log-events) for the reason codes.
@@ -145,7 +147,16 @@ It keeps the current config and tries again at a later check.
 
 `doctor` reads the files on disk, so its result can differ from the relay after a rejection.
 Reload adds no fields to the health reply or to `doctor --json`.
-For Cursor on and off by reload, check for `version` 0.13.0 or later in `/__subswitch/health`.
+
+### Apply a setting that needs a restart
+
+Do this when no session is busy, because a stop ends open replies.
+
+- For a relay that you started, run `subswitch stop`, then `subswitch serve --detach`.
+- For the login service, use the [service restart command](cli.md#macos-login-service).
+- For a relay that Devflow started, run `devflow proxy --disable`, then `devflow proxy --enable`.
+
+`subswitch restart` changes the version of the relay. If the relay already runs the same version, the command keeps it, and the old settings stay.
 
 ### Config reference
 
@@ -172,7 +183,7 @@ All keys and their defaults:
 | `modelRedirects` | `{}` | Up to 16 exact Claude Code source names. Use `target` or `primary: "anthropic"` with `fallbacks`. A named source also needs `claudeModel`. The `enabled` field defaults to `true`. See [Model redirect](redirects.md#model-redirect). |
 | `providers.gemini` | not set | Accepted for compatibility. No key can enable the route. |
 | `authFallbacks` | `{}` | Up to 64 exact request model names. Each entry specifies a `claudeModel`. Use the user config or `SUBSWITCH_CONFIG`. See [Switch to Claude when a provider sign-in fails](redirects.md#switch-to-claude-when-a-provider-sign-in-fails). |
-| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi, Cursor or Ollama reply when that provider is off. Gemini, `agy` and Devin ignore this hint. |
+| `hints.notEnabled` | not set | Text after the first sentence of a Together, Kimi or Ollama reply when that provider is off. `agy`, Devin, Grok and the removed routes ignore this hint. |
 | `anthropic.baseUrl` | `"https://api.anthropic.com"` | Anthropic passthrough base URL |
 | `anthropic.connectTimeoutMs` | `10000` (10 s) | **Anthropic leg only:** DNS resolution and TCP connection establishment timeout (see note below) |
 | `anthropic.maxUpstreamSockets` | `256` | **Anthropic leg only:** max sockets in the keep-alive pool (see note below) |
@@ -214,19 +225,8 @@ All keys and their defaults:
 | `providers.kimi.streamIdleTimeoutMs` | `300000` (5 min) | Kimi stream idle timeout. It resets on each SSE chunk |
 | `providers.kimi.maxSseEventBytes` | `4194304` (4 MiB) | Maximum bytes per individual SSE event from Kimi |
 | `providers.kimi.maxAggregateBytes` | `67108864` (64 MiB) | Maximum total accumulated frame bytes for non-streaming response aggregation; exceeding this returns 502 |
-| `providers.cursor` | not set | Auto mode without the block. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. |
-| `providers.cursor.enabled` | not set | Set to `false` for a fixed local off reply. An empty block enables explicit diagnostics. |
-| `providers.cursor.aliases` | `{}` | Map a name under `cursor:` to a Cursor family, version or CLI ID. Changes apply at reload. |
-| `providers.cursor.binaryPath` | not set | Absolute path to the Cursor CLI. If unset, look for `agent`, then `cursor-agent`, on `PATH`. |
-| `providers.cursor.allowPaidModels` | `false` | Set to `true` to permit verified paid Cursor models. Unknown or unverified models always get a local 400. |
-| `providers.cursor.requestTimeoutMs` | `600000` (10 min) | Wall-clock limit per Cursor Messages request. |
-| `providers.cursor.streamIdleTimeoutMs` | `300000` (5 min) | Idle limit for a Cursor run. |
-| `providers.cursor.maxRunOutputTokens` | `32000` | Maximum estimated output tokens per run. This is not a hard CLI cap. |
-| `providers.cursor.maxConversationTokens` | `2000000` | Refuse a resume if the conversation token sum exceeds this limit. |
-| `providers.cursor.toolCallWindowMs` | `150` | Time to collect related tool calls before the run stops. Maximum `2000` ms. |
-| `providers.cursor.maxConversations` | `32` | Maximum retained Cursor conversations per relay. |
-| `providers.cursor.conversationIdleMs` | `14400000` (4 h) | Idle age after which a Cursor conversation cannot resume. |
-| `providers.cursor.maxConcurrentRuns` | `4` | Maximum concurrent Cursor inference requests per relay. |
+| `providers.cursor` | not set | The route is removed. An old block loads and does nothing. See [Removed Cursor route](providers.md#removed-cursor-route). |
+| `providers.grok` | not set | Auto mode without the block. A block only changes settings. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Grok Build](providers/grok.md#grok-build-config-keys-and-limits). |
 | `providers.ollama` | not set | Off without the block. An empty block turns the route on. Set only in the user config or a file that `SUBSWITCH_CONFIG` names. See [Ollama](providers/ollama.md#ollama-local-models). |
 | `providers.ollama.enabled` | on with the block | Boolean. Set to `false` to turn the route off. |
 | `providers.ollama.address` | `127.0.0.1:11434` | Loopback IP literal and port from `1` to `65535`. An address change needs a relay restart. |

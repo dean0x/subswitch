@@ -70,7 +70,7 @@ const admits = (tool: string, id: string | undefined, tools: ReadonlySet<string>
 // ACP and HTTP have different IDs. Match names only within the same tool round.
 type PermissionGrant = { readonly tool: string; readonly round: number };
 const permissions = new WeakMap<object, Map<string, PermissionGrant>>();
-const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windowTools, reportedTool, held, turn, round }) => {
+export const admitPermission: Policy["admitPermission"] = ({ tool, callId, tools, windowTools, reportedTool, held, turn, round }) => {
   if (turn === undefined || callId === undefined || !admits(tool, callId, tools ?? windowTools)
     || (reportedTool !== undefined && reportedTool !== tool)) return false;
   const granted = permissions.get(turn) ?? new Map<string, PermissionGrant>();
@@ -177,7 +177,7 @@ const isNewText = (text: string): boolean => {
   return !value.startsWith(reminderStart) || !value.endsWith(reminderEnd)
     || value.indexOf(reminderEnd) < value.length - reminderEnd.length || value.indexOf(reminderStart, reminderStart.length) !== -1;
 };
-const lostResults: Policy["lostResults"] = ({ suffix, matchedHeld, hasForeign }) =>
+export const lostResults: Policy["lostResults"] = ({ suffix, matchedHeld, hasForeign }) =>
   !matchedHeld && !hasForeign && suffix.some(message => message.role === "user" && blocksOf(message).some(block =>
     block.type === "text" && typeof block.text === "string" && isNewText(block.text))) ? "restart" : "refuse";
 

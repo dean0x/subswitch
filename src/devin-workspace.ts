@@ -3,14 +3,14 @@ import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  prepareAcpWorkspaces, workspaceClock, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
+  prepareAcpWorkspaces, withAcpCommandFolders, workspaceClock, type AcpWorkspaceFault, type AcpWorkspaceOptions, type AcpWorkspaceProfile, type AcpWorkspaces,
 } from "./acp-workspace.js";
 import { readBoundedRegularFile } from "./bounded-file.js";
 import { DEVIN_CONFIG_PATH } from "./devin-contract.js";
 import type { DevinCommandFolders } from "./devin-runner.js";
 import { object } from "./plain-object.js";
 import { err, ok, type Result } from "./result.js";
-import { ensureStateDir, isPrivateFolder } from "./routing/state-dir.js";
+import { isPrivateFolder } from "./routing/state-dir.js";
 
 const MAX_STATE_DEPTH = 128;
 const MAX_MCP_CONFIG_BYTES = 4096;
@@ -67,7 +67,7 @@ export const checkDevinState = (stateDir: string): Result<void, StateFault> => {
 };
 
 export const devinHookFiles = (cwd: string) => ({ ready: join(dirname(cwd), "hook-ready"), blocked: join(dirname(cwd), "hook-blocked") });
-const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
+export const quoted = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 
 // The hook pattern has no lookahead. So list each point at which a name can differ from our MCP names.
 // No name here is the start of another one, and each name has only letters, digits and "_".
@@ -202,16 +202,5 @@ export const withDevinCommandFolders = async <T, E>(
   stateDir: string, run: (folders: DevinCommandFolders) => Promise<Result<T, E>>,
 ): Promise<Result<T, DevinWorkspaceFault | E>> => {
   const checked = checkDevinState(stateDir);
-  if (!checked.ok) return checked;
-  if (!(await ensureStateDir(stateDir)).ok) return unsafe;
-  const prepared = await prepare(stateDir, "commands");
-  if (!prepared.ok) return prepared;
-  const { create, remove } = prepared.value;
-  const created = await create();
-  if (!created.ok) return created;
-  let result: Result<T, DevinWorkspaceFault | E>;
-  try { result = await run(created.value); }
-  catch { result = unsafe; }
-  const removed = await remove(created.value);
-  return removed.ok ? result : removed;
+  return checked.ok ? withAcpCommandFolders(stateDir, () => prepare(stateDir, "commands"), run) : checked;
 };

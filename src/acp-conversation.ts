@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { AcpBridgeCall, AcpBridgeTurn } from "./acp-bridge.js";
 import {
-  ACP_TRAILING_TEXT_PREFACE, acpListGrew, extendAcpHistory, hashAcpHistory, onlyAcpText, prepareAcpRequest,
+  ACP_TRAILING_TEXT_PREFACE, acpListGrew, blocksOf, extendAcpHistory, hashAcpHistory, onlyAcpText, prepareAcpRequest,
   readAcpEnvelope, readAcpHistory, renderAcpHistory, splitAcpRequest, type AcpHistoryKey, type AcpHistoryMessage,
   type AcpRequest, type AcpToolResult, type AcpToolUse,
 } from "./acp-history.js";
@@ -51,6 +51,8 @@ export interface AcpSession<E extends string = never, H = never> {
   /** The model that the session named. */
   readonly resolvedModel?: () => string | undefined;
   readonly checkControls: (phase: "prompt" | "answer" | readonly string[]) => Promise<Outcome<E>>;
+  /** The last check of the agent's own calls before a new chat goes on with this one. False if one possibly ran. */
+  readonly checkOwnCalls?: () => boolean;
   readonly prompt: (text: string, timeoutMs: number) => Promise<Outcome<E, PromptEnd>>;
   readonly cancel: () => Outcome<E>;
   readonly revoke: () => void;
@@ -93,6 +95,7 @@ export interface AcpConversationDeps<E extends string = never, H = never> {
   readonly report: (error: E | AcpConversationError, stop?: AcpStopRecord) => void;
   /** The relay refused or ignored one message of the agent, and the chat goes on. */
   readonly reportSkip?: (source: AcpSkipSource) => void;
+  readonly reportHeldYield?: () => void;
   readonly recordUsage?: (sample: AcpUsageSample) => void;
 }
 
@@ -130,10 +133,15 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly reuseAfterCancel: boolean;
   readonly repeat: "non_stream" | "any";
   readonly restartKeepsLimits: boolean;
+  readonly yieldHeldAfterMs?: number;
+  /** A held call that the agent gives up keeps its IDs. Its results can then start a new chat with the history. */
+  readonly resumeDroppedCalls?: boolean;
   readonly keepStartFault: (error: E | AcpConversationError) => boolean;
   /** `lostCall`: the relay refused or ignored a call of this prompt. */
   readonly classifyEnd: (end: PromptEnd, output: { readonly textBytes: number; readonly calls: number; readonly lostCall: boolean }) => Outcome<E, PromptEnd>;
   readonly lostResults: (context: LostResultsContext) => "refuse" | "restart";
+  /** A request of a held chat that fails its check keeps its own error. Without this, the error is a tool result mismatch. */
+  readonly passRequestErrors?: boolean;
   readonly expiredHoldError?: E;
   readonly admitPermission: (context: PermissionContext) => AcpPermissionDecision;
   readonly toolIdPrefix: string;
@@ -146,6 +154,8 @@ export interface AcpConversationPolicy<H, E extends string = never> {
   readonly namesOwnTool?: AcpProfile["namesOwnTool"];
   /** The text before the first prompt of a process. It names the tools that work. */
   readonly toolGuide?: (bridge: string, tools: ReadonlySet<string>) => string;
+  /** A line before each later message of a chat, so that the text of the user does not start the prompt. */
+  readonly messagePreface?: string;
   readonly trackViolation?: (id: string | undefined, bridge: string | undefined, update: ObjectValue | undefined) => {
     readonly observe: (update: ObjectValue) => void;
     readonly report: (readHook: () => H | undefined) => void;
@@ -164,6 +174,8 @@ export interface AcpConversationLimits {
   readonly streamIdleTimeoutMs: number;
   readonly maxPromptBytes: number;
   readonly maxRunOutputTokens: number;
+  /** The time limit for a tool result. It also limits the result of a call that the agent gave up. */
+  readonly holdTimeoutMs?: number;
 }
 
 type ReportedCall = { readonly name: string; readonly free: boolean; readonly parts: ObjectValue };
@@ -288,7 +300,7 @@ export const createAcpConversations = <E extends string, H = never>(
     | { readonly type: "collecting"; readonly reply: Reply; readonly until: number }
     | { readonly type: "preparing" | "releasing"; readonly reply: Reply }
     | { readonly type: "answering"; readonly reply: Reply; readonly key: AcpHistoryKey; readonly entries: readonly Entry[] }
-    | { readonly type: "held"; readonly key: AcpHistoryKey }
+    | { readonly type: "held"; readonly key: AcpHistoryKey; readonly since: number }
     | { readonly type: "idle"; readonly key: AcpHistoryKey; readonly since: number;
         readonly cancelled?: { readonly count: number; readonly assistant: AcpHistoryKey } }
     | { readonly type: "closing"; readonly reason: "cancel" | "stop" }
@@ -341,7 +353,8 @@ export const createAcpConversations = <E extends string, H = never>(
   const randomId = deps.randomToolId ?? (() => randomBytes(16).toString("hex"));
   const slots = new Set<Slot>();
   const liveIds = new Map<string, Slot>();
-  const recentIds = new Map<string, Failure | undefined>();
+  type YieldedTurn = { readonly key: AcpHistoryKey; readonly count: number; readonly budget: MessageBudget; readonly until?: number };
+  const recentIds = new Map<string, Failure | YieldedTurn | undefined>();
   const lateFailures = createAcpFailures<Failure>(limits.maxConversations, now, policy.repeat);
   let startRetry: (FailureDetail<E> & { readonly at: number }) | undefined;
   let closed = false;
@@ -460,6 +473,44 @@ export const createAcpConversations = <E extends string, H = never>(
       reply?.fail(error, detail);
     }
   };
+  const budgetOf = (turn: Turn): MessageBudget => ({ ...turn.budget, outputBytes: turn.budget.outputBytes + turn.bufferedBytes });
+  const oldestHeld = (candidates: Iterable<Slot>): Slot | undefined => {
+    if (policy.yieldHeldAfterMs === undefined) return undefined;
+    const cutoff = now() - policy.yieldHeldAfterMs;
+    let oldest: Slot | undefined;
+    for (const slot of candidates) {
+      if (slot.state.type !== "held" || slot.state.since > cutoff || slot.turn === undefined
+        || [...slot.turn.entries.values()].some(({ call }) => !call.isOpen())) continue;
+      if (oldest?.state.type !== "held" || slot.state.since < oldest.state.since) oldest = slot;
+    }
+    return oldest;
+  };
+  /**
+   * Stop a held chat and keep its IDs. A full batch of their results can then start a new chat with the history.
+   * If an own tool of the agent possibly ran, the chat stops as a violation and never resumes.
+   */
+  const stopResumable = (slot: Slot, cause: Failure | undefined, cancel: boolean, until?: number): boolean => {
+    const { state, turn } = slot;
+    if (state.type !== "held" || turn === undefined) return false;
+    if (stopOpenOwnCall(slot)) return true;
+    const ids = [...turn.entries.keys()];
+    const record = { key: state.key, count: ids.length, budget: budgetOf(turn), ...(until === undefined ? {} : { until }) };
+    stop(slot, cause, cancel);
+    for (const id of ids) if (recentIds.has(id)) recentIds.set(id, record);
+    return true;
+  };
+  const yieldHeld = (slot: Slot): void => {
+    if (stopResumable(slot, undefined, false)) deps.reportHeldYield?.();
+  };
+  /**
+   * The agent gave up a call, ended its prompt or exited. The client still runs its tool, so a held chat stays resumable
+   * until the hold limit. Returns false if the chat can not resume. It then still runs.
+   */
+  const giveUp = (slot: Slot, error: Failure): boolean => {
+    const held = slot.state.type === "held" ? slot.state : undefined;
+    const until = held === undefined || limits.holdTimeoutMs === undefined ? undefined : held.since + limits.holdTimeoutMs;
+    return policy.resumeDroppedCalls === true && stopResumable(slot, error, true, until);
+  };
   const stopAt = (slot: Slot, source: AcpStopSource, error: Failure = "acp_protocol"): void => {
     slot.stopSource ??= source;
     stop(slot, error);
@@ -525,6 +576,12 @@ export const createAcpConversations = <E extends string, H = never>(
     slot.violation = { record };
     if (update !== undefined) record?.observe(update);
     stopAt(slot, source, "builtin_tool_blocked");
+  };
+  /** Call this only when nothing else can refuse the new chat. The check clears its reports, so a second one passes. */
+  const stopOpenOwnCall = (slot: Slot): boolean => {
+    if (slot.session?.checkOwnCalls?.() !== false) return false;
+    violate(slot, "controls_check");
+    return true;
   };
   const noteSkip = (slot: Slot, source: AcpSkipSource): void => {
     if (slot.state.type === "dead" || (slot.state.type === "closing" && slot.state.reason === "stop")) return;
@@ -754,7 +811,7 @@ export const createAcpConversations = <E extends string, H = never>(
       const key = assistantKey(turn, uses);
       if (!key.ok) { stopAt(slot, "history_key"); return; }
       for (const entry of entries) entry.sent = true;
-      phase(slot, { type: "held", key: key.value });
+      phase(slot, { type: "held", key: key.value, since: now() });
       stopSilence(turn);
       clearReply(slot);
       reply.usage?.(segmentUsage(turn));
@@ -781,7 +838,10 @@ export const createAcpConversations = <E extends string, H = never>(
     }
     dropPending(slot, turn);
     if (slot.turn !== turn) return;
-    if (turn.entries.size > 0 || state.type === "answering") { stop(slot, "result_not_used"); return; }
+    if (turn.entries.size > 0 || state.type === "answering") {
+      if (result.value.stopReason !== "end_turn" || !giveUp(slot, "result_not_used")) stop(slot, "result_not_used");
+      return;
+    }
     const reply = replyOf(state);
     if (reply === undefined) return;
     const classified = policy.classifyEnd(result.value, { textBytes: promptOutputBytes(turn), calls: turn.requests.size, lostCall: turn.lostCall });
@@ -871,10 +931,14 @@ export const createAcpConversations = <E extends string, H = never>(
     if (slot.tools.digest !== body.toolDigest) return refuse(slot, "tool_list_changed");
     if (slot.systemDigest !== body.systemDigest) return refuse(slot, "system_text_changed");
     if (state.type === "idle") {
-      if ([...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
-      const text = userText(tail);
-      if (text === undefined) return err("invalid_request");
+      const full = [...slots].filter(({ state }) => active(state)).length >= limits.maxActivePrompts;
+      const evict = full ? oldestHeld(slots) : undefined;
+      if (full && evict === undefined) return err("busy");
+      const typed = userText(tail);
+      if (typed === undefined) return err("invalid_request");
+      const text = policy.messagePreface === undefined ? typed : `${policy.messagePreface}\n${typed}`;
       if (Buffer.byteLength(text) > limits.maxPromptBytes) return err("prompt_too_large");
+      if (evict !== undefined) yieldHeld(evict);
       const turn = makeTurn(slot, body, key);
       // After a clean cancel the last assistant can predate this conversation's
       // last user message. Its prefix can even be empty. Lock only the matched history.
@@ -939,7 +1003,10 @@ export const createAcpConversations = <E extends string, H = never>(
         if (turn === event.turn) {
           const entries = slot.state.type === "answering" ? slot.state.entries : turn.entries.values();
           const error = (event.expired ? policy.expiredHoldError : undefined) ?? "result_not_used";
-          for (const { call } of entries) if (call === event.call) { stop(slot, error); break; }
+          for (const { call } of entries) if (call === event.call) {
+            if (event.expired || !giveUp(slot, error)) stop(slot, error);
+            break;
+          }
         }
         break;
       case "update": handleUpdate(slot, event.update); break;
@@ -956,7 +1023,10 @@ export const createAcpConversations = <E extends string, H = never>(
         } else if (event.reason === undefined) violate(slot, "permission_refused", event.id);
         else stop(slot, event.reason);
         break;
-      case "failure": stop(slot, event.error, true, true, event.detail, event.retryAfterSeconds); break;
+      case "failure":
+        // Only the end of the program keeps the calls. A chat with another fault never resumes.
+        if (event.error !== "process_exited" || !giveUp(slot, event.error)) stop(slot, event.error, true, true, event.detail, event.retryAfterSeconds);
+        break;
       case "shutdown": stop(slot, "relay_shutting_down"); break;
       default: { const unreachable: never = event; return unreachable; }
     }
@@ -976,14 +1046,17 @@ export const createAcpConversations = <E extends string, H = never>(
     const reportedTool = reported?.name;
     return policy.admitPermission({ tool, callId, tools, windowTools, reportedTool, held, turn, round: turn?.permissionRound ?? 0 });
   };
-  const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict?: Slot,
-    budget?: MessageBudget): void => {
+  const start = (slot: Slot, body: AcpRequest, key: AcpHistoryKey, text: string, reply: Reply, evict: Slot | undefined,
+    budget: MessageBudget | undefined, yieldPlace: boolean): void => {
     if (evict !== undefined) slot.eviction = evict;
     slots.add(slot);
     const turn = makeTurn(slot, body, key, budget);
     const end = budget?.end;
     const expired = () => end !== undefined && now() >= end;
-    if (evict !== undefined) stop(evict, undefined, false);
+    if (evict !== undefined) {
+      if (yieldPlace) yieldHeld(evict);
+      else stop(evict, undefined, false);
+    }
     const launch = async (): Promise<void> => {
       if (slot.state.type !== "starting") return;
       if (expired()) { stop(slot, "turn_timeout"); return; }
@@ -1032,6 +1105,21 @@ export const createAcpConversations = <E extends string, H = never>(
     deps.onStart?.();
   };
 
+  const yieldedResult = (key: AcpHistoryKey, ids: readonly string[], suffix: LostResultsContext["suffix"]): YieldedTurn | undefined => {
+    const record = recentIds.get(ids[0] ?? "");
+    if (typeof record !== "object" || record.key !== key || record.count !== ids.length
+      || new Set(ids).size !== ids.length || !ids.every(id => recentIds.get(id) === record)) return undefined;
+    // The split lists only this route's IDs. A result of another route cannot resume this turn.
+    const count = suffix.flatMap(blocksOf).filter(block => block.type === "tool_result").length;
+    if (count !== ids.length) return undefined;
+    // After a limit the IDs give its error, and a new message starts a new chat.
+    const past = (limit: number | undefined): boolean => limit !== undefined && now() >= limit;
+    const messageEnded = past(record.budget.end);
+    if (!messageEnded && !past(record.until)) return record;
+    for (const id of ids) recentIds.set(id, messageEnded ? "turn_timeout" : policy.expiredHoldError);
+    return undefined;
+  };
+
   const submit = (canonicalModel: string, input: unknown, reply: Reply): AcpSubmitResult<E> => {
     if (closed) return err("relay_shutting_down");
     if (reply.signal.aborted) return err("conversation_busy");
@@ -1060,18 +1148,23 @@ export const createAcpConversations = <E extends string, H = never>(
       const owner = liveIds.get(id);
       return owner !== undefined && owner !== held;
     });
-    if (lostIds.length > 0 || hasForeign) {
+    const yielded = lostIds.length > 0 && !hasForeign && held === undefined && priorKey.ok
+      ? yieldedResult(priorKey.value, lostIds, suffix) : undefined;
+    if (yielded === undefined && (lostIds.length > 0 || hasForeign)) {
       const decision = policy.lostResults({ suffix, lostIds, matchedHeld: held !== undefined, hasForeign });
       if (decision !== "restart" || hasForeign || held !== undefined) {
         if (held !== undefined) stop(held, "result_not_used", true, false);
-        const error = hasForeign || held !== undefined ? undefined : lostIds.map(id => recentIds.get(id)).find(value => value !== undefined);
+        const error = hasForeign || held !== undefined ? undefined : lostIds.map(id => recentIds.get(id)).find(value => typeof value === "string");
         return err(error ?? "result_not_used");
       }
     }
     if (!priorKey.ok) return err(priorKey.error);
     if (held !== undefined && !hasResults) return err("conversation_busy");
     const parsed = prepareAcpRequest(envelope.value);
-    if (!parsed.ok) return held === undefined ? parsed : refuse(held, "tool_results_mismatch");
+    if (!parsed.ok) {
+      if (held === undefined) return parsed;
+      return refuse(held, policy.passRequestErrors === true ? parsed.error : "tool_results_mismatch");
+    }
     const body = parsed.value;
     const tail = readAcpHistory(suffix);
     if (!tail.ok) {
@@ -1129,28 +1222,40 @@ export const createAcpConversations = <E extends string, H = never>(
     // A replacement and its closing process share one process slot and one conversation slot until cleanup ends.
     const live = current.filter(({ state, eviction }) => state.type !== "dead"
       && (eviction === undefined || eviction.state.type === "dead"));
+    const processFull = live.length >= limits.maxLiveProcesses;
+    const activeFull = current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts;
     let evict = replaced;
-    if (evict === undefined && live.length >= limits.maxLiveProcesses) {
+    if (evict === undefined && processFull) {
       for (const slot of live) {
         if (slot.state.type !== "idle") continue;
         if (evict?.state.type !== "idle" || slot.state.since < evict.state.since) evict = slot;
       }
-      if (evict === undefined) return err("process_cap");
     }
-    if (current.filter(({ state }) => active(state)).length >= limits.maxActivePrompts) return err("busy");
+    // An idle chat cannot give an active prompt place.
+    if (replaced === undefined && (activeFull || (processFull && evict === undefined))) evict = oldestHeld(live) ?? evict;
+    const yieldPlace = evict?.state.type === "held" && evict !== replaced;
+    if (processFull && evict === undefined) return err("process_cap");
+    if (activeFull && !yieldPlace) return err("busy");
     if (live.length >= limits.maxConversations) return err("conversation_cap");
     for (const slot of current) if (slot.state.type === "dead") slots.delete(slot);
     const text = renderAcpHistory(body.systemText, history, limits.maxPromptBytes, body.listed);
     // This request can never pass. A held process must not wait for its result.
     if (!text.ok) return replaced?.state.type === "held" ? refuse(replaced, text.error) : text;
     if (next >= Number.MAX_SAFE_INTEGER) return err("conversation_cap");
-    const slot: Slot = { id: `${policy.conversationIdPrefix}${++next}`, model, tools: { names: new Set(body.tools.map(({ name }) => name)), digest: body.toolDigest },
-      systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply }, skips: 0 };
+    const names = new Set(body.tools.map(({ name }) => name));
+    if (policy.yieldHeldAfterMs !== undefined && evict !== undefined && evict !== replaced && policy.toolGuide !== undefined) {
+      // All bridge names have the same byte count. Check the guide before the old chat stops.
+      const guide = policy.toolGuide("ssaaaaaaaaaaaaaaaa", names);
+      if (Buffer.byteLength(guide) + 2 + Buffer.byteLength(text.value) > limits.maxPromptBytes) return err("prompt_too_large");
+    }
+    if (replaced?.state.type === "held" && stopOpenOwnCall(replaced)) return err("builtin_tool_blocked");
     const previous = policy.restartKeepsLimits && replaced?.state.type === "held" ? replaced.turn : undefined;
-    const budget = previous === undefined ? undefined : { ...previous.budget,
-      outputBytes: previous.budget.outputBytes + previous.bufferedBytes };
-    start(slot, body, key.value, text.value, reply, evict, budget);
-    if (replaced !== undefined) slot.turn?.keys.add(priorKey.value);
+    const budget = yielded === undefined ? previous && budgetOf(previous) : { ...yielded.budget };
+    if (yielded !== undefined) for (const id of lostIds) recentIds.set(id, undefined);
+    const slot: Slot = { id: `${policy.conversationIdPrefix}${++next}`, model, tools: { names, digest: body.toolDigest },
+      systemDigest: body.systemDigest, startup: new AbortController(), state: { type: "starting", reply }, skips: 0 };
+    start(slot, body, key.value, text.value, reply, evict, budget, yieldPlace);
+    if (replaced !== undefined || yielded !== undefined) slot.turn?.keys.add(priorKey.value);
     return ok(undefined);
   };
   return { submit, close: async (): Promise<void> => {

@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { IncomingMessage, ServerResponse } from "node:http";
-import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, loadConfigCandidate } from "../../src/config.js";
 import { prepareConfigReload } from "../../src/config-reload.js";
 import { createConsoleLogger } from "../../src/logger.js";
-import { buildTestDeps, missingCursorBinaryDeps } from "../helpers/server-deps.js";
+import { buildTestDeps } from "../helpers/server-deps.js";
 
 function parsed(input: object) {
   const result = loadConfig({ configPath: "fixture.json", env: {}, readFile: () => JSON.stringify(input) });
@@ -163,48 +161,15 @@ it("rejects a hot alias that conflicts with a restart-only route", () => {
   assert.deepEqual(lines, []);
 });
 
-it("keeps the restart settings after the first Cursor start attempt", async t => {
-  const { deps, reload, lines } = fixture({ providers: { cursor: { allowPaidModels: false, maxConcurrentRuns: 1 } } }, 22001,
-    { providerDeps: { cursor: missingCursorBinaryDeps } });
-  t.after(deps.shutdownProviders);
+it("asks for no restart when the old block of a removed route changes, and keeps its reply (TP-11)", () => {
+  const { deps, reload, lines } = fixture({ providers: { cursor: { maxConcurrentRuns: 1 } } }, 22001);
   assert.ok(deps.recordBoundPort);
   deps.recordBoundPort(22001);
-  const changed = { providers: { cursor: {
-    binaryPath: "/unused/fixture", maxConcurrentRuns: 2, allowPaidModels: true, maxRunOutputTokens: 73,
-  } } };
-  const beforeStart = reload(changed);
-  assert.equal(beforeStart.ok, true);
-  assert.deepEqual(beforeStart.value.config.providers.cursor, parsed(changed).config.providers.cursor);
+  for (const cursor of [{ binaryPath: "/unused/fixture", maxConcurrentRuns: 2, allowPaidModels: true }, { enabled: false },
+    { aliases: { quick: "composer" } }, undefined]) {
+    const result = reload({ providers: { cursor } });
+    assert.ok(result.ok);
+    assert.equal(result.value.providers.cursor, deps.providers.cursor);
+  }
   assert.deepEqual(lines, []);
-
-  const req = new IncomingMessage(new Socket());
-  const res = new ServerResponse(req);
-  const body = { model: "cursor:composer-2.5", max_tokens: 16, messages: [{ role: "user", content: "Fixture" }] };
-  await deps.providers.cursor.handleMessages(req, res, Buffer.from(JSON.stringify(body)), body, "composer-2.5");
-  assert.equal(res.statusCode, 503);
-  const startup = "level=warn event=cursor_binary_missing";
-  assert.deepEqual(lines, [startup]);
-
-  const auto = reload({ hints: { notEnabled: "Ask about {id}." } });
-  assert.equal(auto.ok, true);
-  assert.equal(auto.value.config.providers.cursor.optedIn, false);
-  assert.equal(auto.value.config.providers.cursor.maxConcurrentRuns, 1);
-  assert.notEqual(auto.value.providers.cursor, deps.providers.cursor);
-  assert.deepEqual(lines, [startup, restart]);
-  const keyless = reload({ providers: { cursor: { maxConcurrentRuns: 1 } } }, parsed({}), auto.value);
-  assert.equal(keyless.ok, true);
-  assert.equal(keyless.value.config.providers.cursor.optedIn, true);
-  assert.equal(keyless.value.config.providers.cursor.allowPaidModels, false);
-  assert.deepEqual(lines, [startup, restart]);
-  const on = reload(changed, parsed({}), auto.value);
-  assert.equal(on.ok, true);
-  assert.deepEqual(on.value.config.providers.cursor, {
-    ...deps.config.providers.cursor, optedIn: true, allowPaidModels: true, maxRunOutputTokens: 73,
-  });
-  assert.notEqual(on.value.providers.cursor, deps.providers.cursor);
-  assert.equal(on.value.providers.cursor.close, deps.providers.cursor.close);
-  assert.deepEqual(lines, [startup, restart, restart]);
-  const unchanged = reload({ providers: { cursor: { allowPaidModels: true, maxConcurrentRuns: 1 } } });
-  assert.equal(unchanged.ok, true);
-  assert.deepEqual(lines, [startup, restart, restart]);
 });

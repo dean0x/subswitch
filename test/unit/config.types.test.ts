@@ -23,7 +23,6 @@ const credentialKindsRequireHandlers = (credential: Credential): string => {
     "oauth-file": (source: Extract<typeof credential, { kind: "oauth-file" }>) => source.authFile,
     "api-key": (source: Extract<typeof credential, { kind: "api-key" }>) => source.keySpec.envName,
     "plan-key": (source: Extract<typeof credential, { kind: "plan-key" }>) => source.keySpec.envName,
-    "cli-signin": (source: Extract<typeof credential, { kind: "cli-signin" }>) => source.loginCommand,
     "acp-cli": (source: Extract<typeof credential, { kind: "acp-cli" }>) => {
       // @ts-expect-error the ACP CLI owns its sign-in; Subswitch has no auth file for it.
       void source.authFile;
@@ -66,10 +65,10 @@ const codexSlice: CodexProviderConfig = {
 const providerConfigsIsTotalOverProviderId = (
   together: ProviderConfigs["together"], kimi: ProviderConfigs["kimi"], gemini: ProviderConfigs["gemini"],
   cursor: ProviderConfigs["cursor"], zai: ProviderConfigs["zai"], agy: ProviderConfigs["agy"], ollama: ProviderConfigs["ollama"],
-  devin: ProviderConfigs["devin"],
+  devin: ProviderConfigs["devin"], grok: ProviderConfigs["grok"],
 ): void => {
   // A record covering every ProviderId is the only accepted shape.
-  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor, zai, agy, ollama, devin };
+  const complete: ProviderConfigs = { codex: codexSlice, together, kimi, gemini, cursor, zai, agy, ollama, devin, grok };
   void complete;
 
   // @ts-expect-error a ProviderId with no slice must not compile.

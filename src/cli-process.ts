@@ -1,8 +1,20 @@
+import { dirname } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { err, ok, type Result } from "./result.js";
 
 export const CLI_KILL_GRACE_MS = 2_000;
 export const CLOSE_AFTER_KILL_MS = 500;
+const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+const ENV_NAME = /^(?:HOME|USER|LOGNAME|LANG|LC_[A-Za-z0-9_]*|TMPDIR)$/;
+
+export const cliChildEnv = (source: Readonly<NodeJS.ProcessEnv>, binary: string): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = { ...source };
+  for (const name of Object.keys(env)) {
+    if (!ENV_NAME.test(name)) Reflect.deleteProperty(env, name);
+  }
+  env["PATH"] = `${dirname(binary)}:${SYSTEM_PATH}`;
+  return env;
+};
 
 interface CliExit {
   readonly code: number | null;
@@ -228,6 +240,10 @@ const readCommand = async <T, E>(child: CliProcess<E>, {
 
 export const readCliCommandOutput = <E>(child: CliProcess<E>, options: CommandOutputOptions<E>): Promise<Result<Buffer, E>> =>
   readCommand(child, options, bufferReader(), true);
+
+/** The output of a command that can end with each exit code. The caller reads the code from `child.exited`. */
+export const readCliAnyExitOutput = <E>(child: CliProcess<E>, options: CommandOutputOptions<E>): Promise<Result<Buffer, E>> =>
+  readCommand(child, options, bufferReader(), false);
 
 /** Count every byte. Pass only the first line to the classifier. */
 export const readCliFirstLine = <T, E>(child: CliProcess<E>, options: CommandOutputOptions<E>,

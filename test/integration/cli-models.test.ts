@@ -6,21 +6,23 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { CURSOR_POOL_MODEL_IDS } from "../../src/cursor-models.js";
+import { DEVIN_FAMILIES } from "../../src/devin-models.js";
 import { runCli } from "../helpers/cached-cli-child.js";
 import { cliChildFolders, readExecLog, runCliChild } from "../helpers/cli-child.js";
-import { writeFakeCursorAgent } from "../helpers/cursor-fake-agent.js";
+
+const devinReport = { qualifier: "devin:", state: "on", modelCount: DEVIN_FAMILIES.length,
+  families: DEVIN_FAMILIES.map(({ id }) => id) };
 
 describe("CLI models", { concurrency: 3 }, () => {
-  for (const [mode, label] of [["auto", "auto (no block)"], ["off", "turned off (enabled: false)"]] as const) {
-    it(`reports ${mode} Cursor without a provider file call, command or host probe`, async (t) => {
+  for (const [mode, row] of [["auto", "12 models  (auto)"], ["off", "0 models  (not turned on)"]] as const) {
+    it(`reports ${mode} agy without a provider file call, command or host probe`, async (t) => {
       const folders = await cliChildFolders();
       t.after(() => rm(folders.home, { recursive: true, force: true }));
-      const binaryPath = join(folders.configHome, "agent");
+      const binaryPath = join(folders.configHome, "agy");
       await mkdir(folders.configHome);
       await writeFile(binaryPath, "", { mode: 0o700 });
       if (mode === "off") {
-        await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { enabled: false, binaryPath } } }));
+        await writeFile(folders.configFile, JSON.stringify({ providers: { agy: { enabled: false, binaryPath } } }));
       }
 
       const result = await runCliChild(folders, ["models"], {
@@ -29,9 +31,7 @@ describe("CLI models", { concurrency: 3 }, () => {
 
       assert.equal(result.code, 0, result.stderr);
       assert.deepEqual(await readExecLog(folders), ["preload"]);
-      assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("  cursor:<model-id>")), [
-        `  cursor:<model-id>  →  ${label}`,
-      ]);
+      assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("  agy ")), [`  agy       ${row}`]);
     });
   }
 
@@ -216,7 +216,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
     const parsed = z.record(z.string(), z.unknown()).parse(JSON.parse(result.stdout));
     assert.equal(parsed["schemaVersion"], 1);
     assert.deepEqual(Object.keys(parsed).sort(), [
-      "configFileFound", "configPath", "cursor", "devin", "fallbackProvider", "kind", "modelRedirects",
+      "configFileFound", "configPath", "devin", "fallbackProvider", "grok", "kind", "modelRedirects",
       "models", "name", "providers", "schemaVersion", "subswitchVersion",
     ]);
     assert.deepEqual(parsed["modelRedirects"], []);
@@ -492,27 +492,10 @@ describe("CLI models --json", { concurrency: 3 }, () => {
         targets: [{ provider: "together", id: "fixture/model", metered: true }, { provider: "codex", id: "gpt-6.2-sol", metered: false }],
         status: "on", reason: "ok" },
     ]);
-    assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: false, allowPaidModels: false,
-      basePool: [...CURSOR_POOL_MODEL_IDS],
-    });
+    assert.deepEqual(parsed["devin"], devinReport);
   });
 
-  it("displays only verified Cursor CLI IDs under the correct billing group", async (t) => {
-    const folders = await cliChildFolders();
-    t.after(() => rm(folders.home, { recursive: true, force: true }));
-    const binaryPath = await writeFakeCursorAgent(folders.home, { models: { stdout: [
-      "Available models", "", "grok-4.7-high - Included", "claude-opus-5-5-high - Paid", "grok-4.7 - Version", "unknown-id - Unknown",
-      "", "Tip: Fixture catalog", "",
-    ].join("\n") } });
-    await writeFile(folders.configFile, JSON.stringify({ providers: { cursor: { binaryPath, allowPaidModels: true } } }));
-    const run = await runCliChild(folders, ["models"], { env: { NO_COLOR: "1", SUBSWITCH_TEST_CURSOR_FAKE: "1" } });
-    assert.equal(run.code, 0);
-    assert.match(run.stdout, /base pool: cursor:grok-4\.7-high; paid: cursor:claude-opus-5-5-high \(can incur charges\)/);
-    assert.doesNotMatch(run.stdout, /cursor:(?:unknown-id|grok-4\.7\b(?!-high))/);
-  });
-
-  it("P5 — reports the static Cursor policy without a process, credential read or network probe", async (t) => {
+  it("P5 — reports the static Devin facts without a process, credential read or network probe", async (t) => {
     const folders = await cliChildFolders();
     t.after(() => rm(folders.home, { recursive: true, force: true }));
     const watch = folders.configHome;
@@ -520,7 +503,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
     const authFile = join(watch, "auth.json");
     const kimiCredentials = join(watch, "credentials");
     const kimiAuthFile = join(kimiCredentials, "kimi-code.json");
-    const binaryPath = join(watch, "agent");
+    const binaryPath = join(watch, "devin");
     await mkdir(kimiCredentials, { recursive: true, mode: 0o700 });
     await writeFile(authFile, "{}", { mode: 0o600 });
     await writeFile(kimiAuthFile, "{}", { mode: 0o600 });
@@ -544,7 +527,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
         codex: { authFile, baseUrl: `${baseUrl}/backend-api/codex` },
         together: { baseUrl: `${baseUrl}/v1` },
         kimi: { region: "mainland-cn", authFile: kimiAuthFile },
-        cursor: { binaryPath },
+        devin: { binaryPath },
       },
       modelRedirects: {
         "claude-haiku-5-5": { target: "codex:sol" },
@@ -573,10 +556,7 @@ describe("CLI models --json", { concurrency: 3 }, () => {
         { provider: "together", id: "fixture/model", metered: true },
       ],
     });
-    assert.deepEqual(parsed["cursor"], {
-      qualifier: "cursor:", active: true, allowPaidModels: false,
-      basePool: [...CURSOR_POOL_MODEL_IDS],
-    });
+    assert.deepEqual(parsed["devin"], devinReport);
 
     // Doctor uses the same config and exercises all three recorders.
     const control = await runCliChild(folders, ["doctor"], options);

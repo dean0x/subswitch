@@ -62,11 +62,11 @@ void fallbackFieldTypes;
 const authFallbackFieldTypes = (): void => {
   type Fields = Pick<LogFields, "provider" | "entry" | "reason">;
   type Expected = {
-    readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor" | "zai" | "agy" | "ollama" | "devin";
+    readonly provider?: "codex" | "together" | "kimi" | "gemini" | "cursor" | "zai" | "agy" | "ollama" | "devin" | "grok";
     readonly entry?: number;
     readonly reason?: "parse" | "schema" | "size" | "host" | "read" | "ollama_alias" |
       "upstream_auth" |
-      "unknown_model" | "not_claude" | "provider_off" | "local_provider" | "history_thinking";
+      "unknown_model" | "not_claude" | "provider_off" | "source_not_allowed" | "local_provider" | "history_thinking";
   };
   type Matches = [Fields, Expected] extends [Expected, Fields] ? true : false;
   const matches: Matches = true;

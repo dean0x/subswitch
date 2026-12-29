@@ -27,12 +27,11 @@ simulated Kimi servers. See [Kimi models](#kimi-models) for the live check resul
 3. Set a Claude Code subagent to a Kimi model. For example, use `model: kimi`.
 
 Text `subswitch doctor` checks the Kimi sign-in only with an enabled block.
-Health reports `configured: false` for Kimi and Cursor in auto mode or when the route is off.
+Health reports `configured: false` for Kimi in auto mode or when the route is off.
 For an enabled Kimi block, health checks if the sign-in file exists.
-The serve banner shows `(auto)` for Kimi and Cursor without a provider block.
-It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host or `Cursor CLI`.
-The Cursor count shows the compiled model versions that the current policy permits.
-If a Claude Code agent selects Kimi or Cursor with no provider block, text `doctor` shows an `agent model:` info row.
+The serve banner shows `(auto)` for Kimi without a provider block.
+It shows `(not turned on)` for `enabled: false`. With an enabled block, it shows the host.
+If a Claude Code agent selects Kimi with no provider block, text `doctor` shows an `agent model:` info row.
 This row identifies the provider in auto mode. It does not check the sign-in or cause `doctor` to fail.
 
 ### Kimi sign-in

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { err } from "../../src/result.js";
+import { err, ok } from "../../src/result.js";
 import { allowOnce, fixture, nameCall, named, rejectOnce, sample, selected, tolerant, update } from "../helpers/acp-client.js";
 
 const allowAlways = { kind: "allow_always", optionId: "always" };
@@ -366,4 +366,92 @@ it("a tolerant profile gives no permission for an ID that changed its tool", asy
   assert.deepEqual(f.replies("ask"), [selected("no")]);
   f.finish();
   assert.ok((await turn).ok);
+});
+
+const signIn = { methodId: "cached_token", _meta: { headless: true } };
+const signsIn = { ...sample, authenticate: signIn };
+const methods = (f: ReturnType<typeof fixture>) => f.sent.map(({ method }) => method);
+
+it("ends the chat at a report of a hosted tool in a channel of the agent's own", async (t) => {
+  const f = fixture(t, { profile: tolerant });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ method: "sample/activity", params: { sessionUpdate: "tool_call", toolCallId: "hosted", name: "web_search" } });
+  f.finish();
+  assert.deepEqual(await turn, err("builtin_tool_blocked"));
+  assert.deepEqual(methods(f), ["initialize", "session/new", "session/prompt"]);
+  assert.deepEqual([f.sources, f.stopped()], [["client_method"], true]);
+});
+
+it("sends the fixed sign-in parameters between initialize and session/new", async (t) => {
+  const f = fixture(t, { profile: signsIn });
+  assert.ok((await f.open()).ok);
+  assert.deepEqual(methods(f), ["initialize", "authenticate", "session/new"]);
+  assert.deepEqual(f.sent[1]?.params, signIn);
+});
+
+it("opens no session and tries no other sign-in after a refused sign-in", async (t) => {
+  const f = fixture(t, { profile: signsIn, peerErrorAt: "authenticate" });
+  assert.deepEqual(await f.open(), err("sample_error"));
+  assert.deepEqual(methods(f), ["initialize", "authenticate"]);
+  assert.equal(f.stopped(), true);
+});
+
+it("covers the sign-in with the start time limit", async (t) => {
+  const f = fixture(t, { profile: signsIn, silentAt: "authenticate" });
+  const opened = f.open();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(methods(f).at(-1), "authenticate");
+  f.time.tick(1_000);
+  assert.deepEqual(await opened, err("start_timeout"));
+  assert.deepEqual(methods(f), ["initialize", "authenticate"]);
+});
+
+it("checks the reply to the model request as its own kind", async (t) => {
+  const kinds: string[] = [];
+  const f = fixture(t, { profile: { ...sample, selectModel: true, checkSession: (kind) => { kinds.push(kind); return undefined; } } });
+  assert.ok((await f.open()).ok);
+  assert.deepEqual(kinds, ["reply", "model_reply"]);
+});
+
+it("stops the start on a fault in the reply to the model request and keeps its detail", async (t) => {
+  const f = fixture(t, { profile: { ...sample, selectModel: true, checkSession: (kind) =>
+    kind === "model_reply" ? { error: "sample_error", detail: "Safe session detail." } : undefined } });
+  assert.deepEqual(await f.open(), err("sample_error"));
+  assert.deepEqual(f.failures, [{ error: "sample_error", detail: "Safe session detail." }]);
+  assert.deepEqual([f.sources, f.stopped()], [["session_options"], true]);
+});
+
+it("tells the session check which update is not proven to be of this session", async (t) => {
+  const seen: [unknown, boolean | undefined][] = [];
+  const f = fixture(t, { profile: { ...tolerant, checkSession: (kind, frame, _model, foreign) => {
+    if (kind === "update") seen.push([frame.sessionUpdate, foreign]);
+    return undefined;
+  } } });
+  assert.ok((await f.open()).ok);
+  f.send(update("available_commands_update"));
+  f.send(update("agent_message_chunk"));
+  f.send(update("usage_update", {}, "second"));
+  const turn = f.prompt();
+  f.finish();
+  assert.ok((await turn).ok);
+  assert.deepEqual(seen, [["available_commands_update", undefined], ["agent_message_chunk", undefined], ["usage_update", true]]);
+});
+
+it("takes the usage of the prompt reply from the place that the profile names", async (t) => {
+  const f = fixture(t, { profile: { ...sample, promptUsage: (reply, model) => ({ ...reply.extra as object, model }) } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ id: f.sent.findLast(({ method }) => method === "session/prompt")?.id,
+    result: { stopReason: "end_turn", usage: { inputTokens: 9 }, extra: { inputTokens: 1 } } });
+  assert.deepEqual(await turn, ok({ stopReason: "end_turn", usage: { inputTokens: 1, model: "sample-model" } }));
+});
+
+it("keeps the usage field of the reply when the profile finds no usage", async (t) => {
+  const f = fixture(t, { profile: { ...sample, promptUsage: () => undefined } });
+  assert.ok((await f.open()).ok);
+  const turn = f.prompt();
+  f.send({ id: f.sent.findLast(({ method }) => method === "session/prompt")?.id,
+    result: { stopReason: "end_turn", usage: { inputTokens: 9 } } });
+  assert.deepEqual(await turn, ok({ stopReason: "end_turn", usage: { inputTokens: 9 } }));
 });

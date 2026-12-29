@@ -1,4 +1,4 @@
-import { describe, it, after } from "node:test";
+import { describe, it, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
@@ -26,6 +26,19 @@ const setup = async (
   const subswitch = await startSubswitch({ anthropic: { baseUrl: anthropic.url }, limits });
   cleanups.push(subswitch.close, anthropic.close);
   return { anthropic, subswitch };
+};
+
+const UNANSWERED_HOST = "unanswered.invalid";
+const UNANSWERED_URL = `http://${UNANSWERED_HOST}:80`;
+/** Hold each connection to UNANSWERED_URL in its connect phase, with no name query and no dial. */
+const holdUnansweredConnects = (t: TestContext): void => {
+  const connect = http.Agent.prototype.createConnection;
+  t.mock.method(http.Agent.prototype, "createConnection", function (this: http.Agent, ...args: Parameters<typeof connect>) {
+    if (args[0].host !== UNANSWERED_HOST) return connect.apply(this, args);
+    const socket = new net.Socket().connect({ host: "localhost", port: 80, lookup: () => {} });
+    t.after(() => { socket.destroy(); });
+    return socket;
+  });
 };
 
 /** Convert a flat [name, value, ...] raw-header array to [name, value] pairs. */
@@ -761,31 +774,23 @@ describe("anthropic passthrough", () => {
   // connectTimeoutMs non-vacuity — proves the timer fires during TCP connect
   // ---------------------------------------------------------------------------
   //
-  // This test requires a host/port that accepts SYN packets but never sends
-  // SYN-ACK, keeping socket.connecting === true for the duration of the budget.
-  // 192.0.2.1 (TEST-NET-1, RFC 5737) is used: it is documentation-only, has no
-  // real host, and on systems with a default route the SYN is forwarded but
-  // never answered — a true blackhole.
-  //
-  // CI note: on isolated containers with NO default route the kernel returns
-  // ENETUNREACH immediately, producing a 502 error rather than a 504 timeout.
-  // If this test fails with 502 on CI, the host has no route to 192.0.2.1 and
-  // the blackhole approach is not viable there.
+  // This test requires a socket that stays in socket.connecting === true for the
+  // duration of the budget. holdUnansweredConnects gives one without network use.
   //
   // Non-vacuity: without the fix (upstream.setTimeout instead of socket.setTimeout),
-  // this test hangs until the macOS/Linux kernel TCP timeout (~75 s) or the
-  // 30 s --test-timeout limit, confirming the test discriminates the two states.
+  // this test hangs until the 30 s --test-timeout limit, confirming the test
+  // discriminates the two states.
 
-  it("connectTimeoutMs fires during TCP connect to a non-routable upstream (192.0.2.1)", async () => {
+  it("connectTimeoutMs fires during TCP connect to an upstream that does not answer", async (t) => {
+    holdUnansweredConnects(t);
     const CONNECT_MS = 250;
     const captured: Array<{ level: LogLevel; event: string }> = [];
 
     // Call createAnthropicForwarder directly so we can use plain HTTP without
-    // the config-layer HTTPS-or-loopback validation.  The agent test seam is
-    // not needed here — the real socket must connect (and fail) so socket.connecting
-    // is genuinely true during the budget window.
+    // the config-layer HTTPS-or-loopback validation.  The socket is a real
+    // one, so socket.connecting is genuinely true during the budget window.
     const forwarder = createAnthropicForwarder({
-      baseUrl: "http://192.0.2.1:80",
+      baseUrl: UNANSWERED_URL,
       connectTimeoutMs: CONNECT_MS,
       maxUpstreamSockets: 1,
       logger: {
@@ -809,18 +814,13 @@ describe("anthropic passthrough", () => {
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
 
-    assert.ok(
-      response.status === 504 || response.status === 502,
-      `expected 504 (connect timeout) or 502 (ENETUNREACH — host has no route to TEST-NET-1 on this network); ` +
-        `got ${response.status} after ${elapsed} ms`,
-    );
+    assert.equal(response.status, 504, `expected the connect timeout after ${elapsed} ms`);
 
-    // Without the fix this hangs ~75 000 ms (macOS kernel TCP timeout) or until
-    // the 30 s test timeout — well above the 4× upper bound below.
+    // Without the fix this hangs until the 30 s test timeout — well above the 4× upper bound below.
     assert.ok(
       elapsed < CONNECT_MS * 4,
       `connect should time out at ~${CONNECT_MS} ms; elapsed ${elapsed} ms is too high — ` +
-        `connectTimeoutMs is not bounding TCP connect (unfixed code hangs ~75 000 ms or test-timeout)`,
+        `connectTimeoutMs is not bounding TCP connect (unfixed code hangs until the test timeout)`,
     );
     assert.ok(
       elapsed >= CONNECT_MS * 0.5,
@@ -858,16 +858,12 @@ describe("anthropic passthrough", () => {
   // x-subswitch-synthesized is stripped from proxied responses so an origin
   // setting it cannot impersonate the relay's marker.
 
-  it("L3: x-subswitch-synthesized: 1 is present on a relay-synthesised 504 timeout response", async () => {
-    // Produce a 504 via TCP connect timeout to 192.0.2.1 (TEST-NET-1, RFC 5737:
-    // documentation-only, no real host — SYN is forwarded but never answered).
-    // This is the only way to trigger a relay-synthesized 504 after the removal of
+  it("L3: x-subswitch-synthesized: 1 is present on a relay-synthesised 504 timeout response", async (t) => {
+    // Produce a 504 via TCP connect timeout. This is the only way to trigger a relay-synthesized 504 after the removal of
     // headerTimeoutMs (ADR-010): the connect-phase timer is the only remaining timer.
-    //
-    // CI note: on containers with no default route, the kernel returns ENETUNREACH
-    // immediately (502, not 504). In that case the marker is still present on the 502.
+    holdUnansweredConnects(t);
     const forwarder = createAnthropicForwarder({
-      baseUrl: "http://192.0.2.1:80",
+      baseUrl: UNANSWERED_URL,
       connectTimeoutMs: 150,
       maxUpstreamSockets: 1,
       logger: { log: () => undefined },
@@ -883,12 +879,7 @@ describe("anthropic passthrough", () => {
       body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
     });
 
-    // The relay produces a 504 (connect timeout) or 502 (no route on CI).
-    // Either way x-subswitch-synthesized: 1 must be present.
-    assert.ok(
-      response.status === 504 || response.status === 502,
-      `expected 504 or 502, got ${response.status}`,
-    );
+    assert.equal(response.status, 504);
     assert.equal(
       response.headers.get("x-subswitch-synthesized"),
       "1",
@@ -1199,8 +1190,7 @@ describe("anthropic passthrough", () => {
 //        — "forwards method, path+query, auth headers, and body verbatim" and the
 //          header-fidelity tests, none of which tolerate an upstream warn
 //   connect timeout            → 1 event (anthropic_upstream_timeout)
-//        — "connectTimeoutMs fires during TCP connect to a non-routable upstream
-//          (192.0.2.1)"
+//        — "connectTimeoutMs fires during TCP connect to an upstream that does not answer"
 //   client disconnect          → 0 upstream events
 //        — "aborting the client mid-request produces no anthropic_upstream_error warn"
 //          (pre-headers) and "mid-stream client abort reclaims the upstream socket (B6)"
@@ -1944,11 +1934,12 @@ describe("anthropic passthrough — a client error on the unbuffered path claims
 describe("anthropic passthrough — an unbuffered 504 reclaims a client that is still uploading (B13)", () => {
   it("delivers the whole 504 and closes the connection instead of holding it for requestTimeout", async (t) => {
     const CONNECT_MS = 250;
-    // 192.0.2.1 is TEST-NET-1 (RFC 5737): the SYN is forwarded and never answered, so
-    // the connect budget is the only thing that can end the request.  createAnthropicForwarder
+    holdUnansweredConnects(t);
+    // The connection never completes, so the connect budget is the only thing that can
+    // end the request.  createAnthropicForwarder
     // is called directly because the config layer requires HTTPS-or-loopback base URLs.
     const forwarder = createAnthropicForwarder({
-      baseUrl: "http://192.0.2.1:80",
+      baseUrl: UNANSWERED_URL,
       connectTimeoutMs: CONNECT_MS,
       maxUpstreamSockets: 1,
       logger: { log: () => undefined },
@@ -1990,13 +1981,9 @@ describe("anthropic passthrough — an unbuffered 504 reclaims a client that is 
     });
 
     const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(outcome.wire)?.[1] ?? 0);
+    assert.equal(status, 504, `from wire ${JSON.stringify(outcome.wire.slice(0, 200))}`);
     assert.ok(
-      status === 504 || status === 502,
-      `expected 504 (connect timeout) or 502 (ENETUNREACH — host has no route to TEST-NET-1); got ${status} ` +
-        `from wire ${JSON.stringify(outcome.wire.slice(0, 200))}`,
-    );
-    assert.ok(
-      outcome.wire.includes("upstream timed out") || outcome.wire.includes("upstream connection failed"),
+      outcome.wire.includes("upstream timed out"),
       `the synthesized error body must reach the client whole; got ${JSON.stringify(outcome.wire)}`,
     );
     assert.ok(
@@ -2004,13 +1991,6 @@ describe("anthropic passthrough — an unbuffered 504 reclaims a client that is 
       `the response must be terminated, not truncated by a teardown mid-write; got ${JSON.stringify(outcome.wire.slice(-40))}`,
     );
 
-    if (status === 502) {
-      // The host answered with ICMP unreachable, so the connect budget never ran and
-      // the error path produced the response.  The reclaim below belongs to the
-      // timeout path; the sibling connect-timeout tests document the same caveat.
-      t.skip("host has no route to TEST-NET-1 (ENETUNREACH → 502); the connect-timeout path is unreachable here");
-      return;
-    }
     assert.ok(
       outcome.closedAfterMs > 1_500 && outcome.closedAfterMs < 4_000,
       `the drain's time bound must reclaim the connection; closed after ${outcome.closedAfterMs} ms ` +

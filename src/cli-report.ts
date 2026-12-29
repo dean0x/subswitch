@@ -1,5 +1,4 @@
 import { directProviderState, isRemovedProvider, providerConfigFor, providerState, type Config, type LoadConfigResult, type ProviderRuntimeConfig, type RoutingDestination } from "./config.js";
-import { CURSOR_FAMILIES, CURSOR_MODEL_QUALIFIER, CURSOR_POOL_MODEL_IDS, cursorBillingState } from "./cursor-models.js";
 import {
   createRedirectRuleResolver, nonDefaultTriggers, redirectTargets,
   type PrimaryRedirect, type RedirectTable, type redirectSummary,
@@ -7,6 +6,7 @@ import {
 import { agyRouteReport, MODEL_REGISTRY, routableModelCount, type ProviderId } from "./models.js";
 
 import { devinRouteReport } from "./devin-models.js";
+import { grokRouteReport } from "./grok-models.js";
 import { CONTROL_CHARS } from "./logger.js";
 import { redactCredentials } from "./errors.js";
 
@@ -18,7 +18,6 @@ const bannerHost = (credential: ProviderRuntimeConfig): string => {
       try { return new URL(credential.baseUrl).hostname; }
       catch { return credential.baseUrl; }
     }
-    case "cli-signin": return "Cursor CLI";
     case "acp-cli": return credential.displayName.endsWith(" CLI") ? credential.displayName : `${credential.displayName} CLI`;
     case "local": return "local";
   }
@@ -37,11 +36,6 @@ export const formatProviderBanner = (
   return `  ${id.padEnd(8)}  ${modelCount} model${modelCount === 1 ? "" : "s"}${suffix}`;
 };
 
-const cursorBannerCount = (allowPaidModels: boolean): number => CURSOR_FAMILIES.filter((version) => {
-  const billing = cursorBillingState(version);
-  return billing === "pool" || (billing === "paid-only" && allowPaidModels);
-}).length;
-
 /** Use only config, compiled versions and the saved local model count. */
 export const formatServeProviderBanner = (config: Config, id: ProviderId, ollamaCount = 0): string => {
   const state = directProviderState(config, id);
@@ -56,7 +50,7 @@ export const formatServeProviderBanner = (config: Config, id: ProviderId, ollama
   switch (id) {
     case "agy": count = agyRouteReport(state.requestable).modelCount; break;
     case "devin": count = devinRouteReport(state.requestable).modelCount; break;
-    case "cursor": count = state.requestable ? cursorBannerCount(config.providers.cursor.allowPaidModels) : 0; break;
+    case "grok": count = grokRouteReport(state.requestable).modelCount; break;
     default: count = routableModelCount(MODEL_REGISTRY, id);
   }
   // A metered redirect has its own line. This line reports the direct route.
@@ -136,6 +130,7 @@ export const modelProviderRows = (destinations: readonly RoutingDestination[]) =
     if (isRemovedProvider(id)) return { ...row, state: "removed" as const };
     if (id === "agy") return { ...row, ...agyRouteReport(destination.requestable) };
     if (id === "devin") return { ...row, ...devinRouteReport(destination.requestable) };
+    if (id === "grok") return { ...row, ...grokRouteReport(destination.requestable) };
     return row;
   });
 
@@ -160,9 +155,3 @@ export const modelRedirectRows = (config: Config) => {
   });
 };
 
-export const cursorPolicy = ({ providers: { cursor } }: Config) => ({
-  qualifier: CURSOR_MODEL_QUALIFIER,
-  active: cursor.optedIn,
-  allowPaidModels: cursor.allowPaidModels,
-  basePool: [...CURSOR_POOL_MODEL_IDS],
-});

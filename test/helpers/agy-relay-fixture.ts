@@ -6,9 +6,9 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { prepareAgyWorkspaces } from "../../src/agy-workspace.js";
 import { loadConfig } from "../../src/config.js";
-import { cursorModelLookups } from "../../src/cursor-models.js";
 import { err, ok } from "../../src/result.js";
-import { createCursorHandlerView, createProxyServer, listenServer } from "../../src/server.js";
+import type { ProviderHandler } from "../../src/provider-handler.js";
+import { createProxyServer, listenServer } from "../../src/server.js";
 import { fakeAgy } from "./agy-fake-acp.js";
 import { buildTestDeps } from "./server-deps.js";
 
@@ -30,8 +30,8 @@ const workspaceOptions = (entryPath = "/mock/hook.js", nodePath = "/mock/node") 
 });
 
 export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeof fakeAgy>[1],
-  { initial = {}, failFirstStart = false, env, prefix = "subswitch-agy-relay-", onCursorBilling }: {
-    initial?: object | false; failFirstStart?: boolean; env?: NodeJS.ProcessEnv; prefix?: string; onCursorBilling?: () => void;
+  { initial = {}, failFirstStart = false, env, prefix = "subswitch-agy-relay-", onOtherRoute }: {
+    initial?: object | false; failFirstStart?: boolean; env?: NodeJS.ProcessEnv; prefix?: string; onOtherRoute?: () => void;
   } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   const fake = fakeAgy(dir, scenario, env);
@@ -61,13 +61,11 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
   assert.ok(built.ok);
   const deps = built.value;
   let current = deps.initialSnapshot;
-  if (onCursorBilling !== undefined) {
-    const cursor = createCursorHandlerView({ startup: () => undefined, isClosing: () => false, close: async () => {} },
-      file.config.providers.cursor, { log: () => {} }, { ...cursorModelLookups, billing: (id) => {
-        onCursorBilling();
-        return cursorModelLookups.billing(id);
-      } });
-    current = { ...current, providers: { ...current.providers, cursor } };
+  if (onOtherRoute !== undefined) {
+    const reply: ProviderHandler["handleCountTokens"] = (_req, res) => { onOtherRoute(); res.writeHead(204).end(); };
+    const other: ProviderHandler = { handleCountTokens: reply,
+      handleMessages: async (req, res, raw) => { reply(req, res, raw); return undefined; } };
+    current = { ...current, providers: { ...current.providers, grok: other } };
   }
   const server = createProxyServer(deps, () => current);
   t.after(async () => {
@@ -95,6 +93,6 @@ export const agyRelayFixture = async (t: TestContext, scenario: Parameters<typeo
       current = result.value;
       file = next;
     },
-    disableSweep: deps.disableCursorSweep, shutdown: deps.shutdownProviders, trace: () => readFile(join(dir, "trace.jsonl"), "utf8"),
+    disableSweep: deps.disableSweep, shutdown: deps.shutdownProviders, trace: () => readFile(join(dir, "trace.jsonl"), "utf8"),
   };
 };

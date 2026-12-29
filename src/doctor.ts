@@ -9,13 +9,15 @@ import type { DevinCommandDeps } from "./devin-runner.js";
 import { DEVIN_SYSTEM_FILE, inspectDevin, inspectDevinLayout } from "./devin-sign-in.js";
 import { AGY_CONTROL_MATRIX } from "./agy-controls.js";
 import { AGY_ERRORS } from "./agy-errors.js";
+import { inspectGrok, type GrokCommandDeps, type GrokInspection } from "./grok-doctor.js";
+import { GROK_ERRORS } from "./grok-errors.js";
 import type { AgyRunner, AgyStartError } from "./agy-runner.js";
 import type { AgyWorkspaceFault, AgyWorkspaces } from "./agy-workspace.js";
 import { formatRedirectRule } from "./cli-report.js";
 import {
   aliasesByProvider, codexCredentialFor, credentialKeyProvider, directProviderState, isRemovedProvider, kimiCredentialFor,
   providerConfigFor, providerState, withCredential, PROJECT_ALIAS_REJECTED,
-  type CodexProviderConfig, type Config, type CredentialKindTable, type CursorProviderConfig, type KimiProviderConfig, type ProviderConfigs,
+  type CodexProviderConfig, type Config, type CredentialKindTable, type KimiProviderConfig, type ProviderConfigs,
   type TogetherProviderConfig, type ZaiProviderConfig,
 } from "./config.js";
 import { inspectAuthFile, type AuthInspection } from "./codex-auth.js";
@@ -37,11 +39,7 @@ import { redactCredentials } from "./errors.js";
 import { kimiErrorCodeOf, toKimiProxyError, type KimiErrorCode } from "./kimi-errors.js";
 import { kimiRenewalDue, type KimiStoreDeps } from "./kimi-native-auth.js";
 import type { KimiTokenRecord } from "./kimi-native-store.js";
-import { CURSOR_ERRORS, type CursorErrorCode } from "./cursor-errors.js";
-import { cursorBilling, cursorBillingState } from "./cursor-models.js";
-import { readCursorCommandOutput, readCursorModels, type CursorRunner } from "./cursor-runner.js";
-import { readCursorSignIn, type CursorSignIn } from "./cursor-sign-in.js";
-import { GEMINI_ROUTE_REMOVED_TEXT } from "./provider-opt-in.js";
+import { isRemovedRoute, REMOVED_ROUTE_TEXTS } from "./provider-opt-in.js";
 import { inspectOllama, type OllamaDoctorDeps } from "./doctor-json.js";
 import { OLLAMA_ERRORS } from "./ollama-errors.js";
 import type { OllamaNotRoutable } from "./ollama-models.js";
@@ -88,6 +86,7 @@ export type DoctorAuthInspection =
   | { readonly kind: "devin-off" }
   | { readonly kind: "devin-auto"; readonly layout: ReturnType<typeof inspectDevinLayout> }
   | { readonly kind: "devin"; readonly check: Awaited<ReturnType<typeof inspectDevin>> }
+  | GrokInspection
   | { readonly kind: "removed" }
   | { readonly kind: "local"; readonly check: Awaited<ReturnType<typeof inspectOllama>> }
   | {
@@ -99,21 +98,7 @@ export type DoctorAuthInspection =
   | {
       readonly kind: "api-key";
       readonly key: { readonly kind: "present"; readonly source: string } | { readonly kind: "missing" | "malformed" | "aborted" };
-    }
-  | { readonly kind: "cli-signin"; readonly check: Result<CursorInspection, CursorStartupFault> };
-
-type CursorStartupFault = Extract<CursorErrorCode, "binary_missing" | "state_folder">;
-const CURSOR_DOCTOR_FAILURE_TEXT = {
-  binary_missing: "Subswitch could not find a usable Cursor CLI binary. Set providers.cursor.binaryPath to its absolute path.",
-  state_folder: CURSOR_ERRORS.state_folder.text,
-} satisfies Readonly<Record<CursorStartupFault, string>>;
-
-interface CursorInspection {
-  readonly binaryPath: string;
-  readonly version: string;
-  readonly signIn: CursorSignIn;
-  readonly catalog: Result<readonly string[], CursorErrorCode>;
-}
+    };
 
 /** The Codex summary as a neutral row. inspectAuthFile and AuthInspection stay Codex's own. */
 const codexAuthRow = (info: AuthInspection): DoctorAuthRow => ({
@@ -202,21 +187,6 @@ const inspectKimiAuth = async (slice: KimiProviderConfig, io: DoctorIO): Promise
   }
 };
 
-const CURSOR_DOCTOR_LIMIT = { timeoutMs: 5_000, maxBytes: 4 * 1024 } as const;
-
-const inspectCursor = async (slice: CursorProviderConfig, io: DoctorIO): Promise<DoctorAuthInspection> => {
-  if (!slice.optedIn) return { kind: "not-opted-in" };
-  const ready = io.cursorRunner ?? err("binary_missing" as const);
-  if (!ready.ok) return { kind: "cli-signin", check: ready };
-  const { binaryPath, runner } = ready.value;
-  const version = await readCursorCommandOutput(runner, { kind: "version" }, CURSOR_DOCTOR_LIMIT);
-  const signIn = await readCursorSignIn(runner);
-  const catalog = await readCursorModels(runner);
-  const versionText = version.ok ? version.value.toString("utf8") : "";
-  return { kind: "cli-signin", check: ok({ binaryPath, version: /^\d{4}\.\d{1,2}\.\d{1,2}/.exec(versionText)?.[0] ?? "unknown",
-    signIn, catalog }) };
-};
-
 type AgyLayout = ReturnType<AgyRunner["checkLayout"]>;
 type AgyVersion = Awaited<ReturnType<AgyRunner["checkVersion"]>>;
 type AgyCheckError = AgyStartError | AgyWorkspaceFault;
@@ -279,7 +249,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
   together: inspectTogetherKey,
   kimi: inspectKimiAuth,
   gemini: async () => ({ kind: "removed" }),
-  cursor: inspectCursor,
+  cursor: async () => ({ kind: "removed" }),
   zai: inspectZaiKey,
   agy: inspectAgy,
   devin: async (slice, io) => {
@@ -289,6 +259,7 @@ export const PROVIDER_AUTH_INSPECTORS: {
     if (kind === "auto") return { kind: "devin-auto", layout: inspectDevinLayout(slice, io.devin) };
     return { kind: "devin", check: await inspectDevin(slice, io.devin) };
   },
+  grok: (slice, io) => inspectGrok(providerState("grok", slice).kind, slice, io.grok),
   ollama: async (slice, io) => ({ kind: "local", check: await inspectOllama(slice, io.ollama, providerState("ollama", slice).requestable) }),
 };
 
@@ -444,9 +415,9 @@ export interface DoctorIO {
   /** The Kimi store maker and the clock. Doctor gets no fetch, so it can not renew a sign-in. */
   readonly kimiStore?: Pick<KimiStoreDeps, "openStore" | "now">;
   /** One registered runner for the three neutral-folder commands. */
-  readonly cursorRunner?: Result<{ readonly binaryPath: string; readonly runner: CursorRunner }, CursorStartupFault> | undefined;
   readonly agy?: AgyDoctorDeps;
   readonly devin?: DevinCommandDeps;
+  readonly grok?: GrokCommandDeps;
   readonly ollama?: OllamaDoctorDeps;
   readonly providerConfigFor?: typeof providerConfigFor;
   readonly httpGet: (url: string) => Promise<HttpGetResult>;
@@ -527,6 +498,41 @@ const redirectDoctorRows = (table: RedirectTable, live: SubswitchStatus): readon
   return lines;
 };
 
+/** The result of one provider check. */
+interface ProviderCheck {
+  readonly lines: readonly string[];
+  readonly failed: boolean;
+  readonly credentialUsable: boolean;
+}
+
+/** A path or a name of the user, on one line. */
+const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
+
+/** The Grok rows. Only a configured route can fail the check. */
+export const grokCheck = (inspection: GrokInspection, color: boolean): ProviderCheck => {
+  const pc = createColors(color);
+  const fail = (text: string): string => pc.red(`FAIL (${text})`);
+  const check = (lines: readonly string[], failed = false): ProviderCheck => ({ lines, failed, credentialUsable: false });
+  if (inspection.kind === "grok-off") {
+    return check([row("grok auth:", pc.dim("not turned on") + " (set `providers.grok.enabled` to `true`)")]);
+  }
+  const needs = `the tool guard of Subswitch needs ${inspection.missing.join(", ")}`;
+  const guard = (value: string): readonly string[] => inspection.missing.length === 0 ? [] : [row("grok guard:", value)];
+  if (inspection.kind === "grok-auto") {
+    const { layout } = inspection;
+    const found = layout.ok ? "program found; sign-in not checked" : GROK_ERRORS[layout.error].text;
+    // With no usable program, a missing guard program has no effect on the user.
+    return check([row("grok auth:", `${pc.dim("auto (no block)")}; ${found}`), ...(layout.ok ? guard(pc.yellow(`WARN (${needs})`)) : [])]);
+  }
+  const { binaryPath, version, missing } = inspection;
+  const program = !version.ok && version.error === "state_in_repository"
+    ? [row("grok state:", fail(GROK_ERRORS[version.error].text))]
+    : [row("grok.binary:", binaryPath === undefined ? "unavailable" : quotedLabel(binaryPath)),
+      row("grok version:", version.ok ? pc.green(version.value.version) : fail(GROK_ERRORS[version.error].text)),
+      row("grok sign-in:", "not checked")];
+  return check([...program, ...guard(fail(needs))], !version.ok || missing.length > 0);
+};
+
 /**
  * Run all doctor checks and write output to io.write.
  * Returns 0 if all checks passed, 1 if any check failed. (applies PF-006)
@@ -563,17 +569,16 @@ export const runDoctor = async (
   // Build the routing table once for display and agent-scan. The displayed alias table
   // reads the same per-provider record, so the two cannot disagree about the input.
   const aliases = aliasesByProvider(config);
-  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { cursorFamilies: true });
+  const { table, rejectedAliases, shadowedAliases, danglingAliases } = buildRoutingTable(MODEL_REGISTRY, aliases, { bareNames: true });
 
   // Alias table — shows effective alias → canonical mapping for the current config.
-  const acpRoutes = ["agy", "devin"] as const;
+  const acpRoutes = ["agy", "devin", "grok"] as const;
   const aliasLines = formatModelsReport({ registry: MODEL_REGISTRY, aliasesByProvider: aliases, isRemoved: isRemovedProvider,
     isDisabled: id => acpRoutes.some(route => route === id && !directProviderState(config, route).requestable) });
   for (const line of aliasLines) {
     io.write(`    ${line}`);
   }
 
-  const quotedLabel = (name: string): string => JSON.stringify(name).replace(CONTROL_CHARS, "?");
   const aliasWarning = (text: string): void => io.write(row("alias warning:", pc.yellow(text)));
   for (const alias of config.rejectedProjectAliases ?? []) {
     aliasWarning(`${quotedLabel(alias)} — ${PROJECT_ALIAS_REJECTED}`);
@@ -607,11 +612,6 @@ export const runDoctor = async (
   //
   // Each check RETURNS its output instead of writing it, so N concurrent checks
   // cannot interleave — rows are written afterwards in PROVIDER_IDS order.
-  interface ProviderCheck {
-    readonly lines: readonly string[];
-    readonly failed: boolean;
-    readonly credentialUsable: boolean;
-  }
 
   const fieldRow = ({ label, value, pass }: DoctorAuthField): string => row(label, pass === true ? passStr(value) : value);
 
@@ -677,6 +677,9 @@ export const runDoctor = async (
         if (keys !== undefined) {
           lines.push(row("gemini config:", `ignored keys: ${keys.map(key => `providers.gemini.${key}`).join(", ")}`));
         }
+        if (id !== "gemini" && config.removedBlocks?.includes(id)) {
+          lines.push(row(`${id} config:`, `An old \`providers.${id}\` block does nothing. You can delete it.`));
+        }
         return { lines, failed: false, credentialUsable: false };
       }
       case "agy-off": return {
@@ -714,6 +717,7 @@ export const runDoctor = async (
         lines: [row("devin auth:", pc.dim("not turned on") + " (set `providers.devin.enabled` to `true`)")],
         failed: false, credentialUsable: false,
       };
+      case "grok-off": case "grok-auto": case "grok": return grokCheck(inspection, io.color);
       case "devin-auto": {
         const { layout } = inspection;
         const found = layout.ok ? "program found; sign-in not checked" : devinErrorReply(layout.error).text;
@@ -748,32 +752,6 @@ export const runDoctor = async (
       };
       case "oauth-file": return oauthFileCheck(id, inspection, optedIn);
       case "api-key": return keyProvider.value === undefined ? keyTableMismatch(id) : apiKeyCheck(keyProvider.value, inspection, optedIn);
-      case "cli-signin": {
-        const { check: result } = inspection;
-        if (!result.ok) return {
-          lines: [row("cursor.binary:", failStr(`FAIL (${CURSOR_DOCTOR_FAILURE_TEXT[result.error]})`))],
-          failed: true, credentialUsable: false,
-        };
-        const { binaryPath, version, signIn, catalog } = result.value;
-        const paid = config.providers.cursor.allowPaidModels;
-        const billing = paid ? "paid-only" : "pool";
-        const count = catalog.ok
-          ? catalog.value.filter((id) => cursorBillingState(cursorBilling(id)) === billing).length
-          : undefined;
-        const modes = paid ? "enabled" : "disabled";
-        const availability = count === undefined ? "model list unknown" : `${count}${paid ? " paid" : " base pool"} available`;
-        const statusText = {
-          "signed in": passStr("signed in"),
-          "signed out": failStr("FAIL (signed out)"),
-          unknown: pc.yellow("WARN (unknown)"),
-        }[signIn];
-        return {
-          lines: [row("cursor.binary:", JSON.stringify(binaryPath)), row("cursor version:", version),
-            row("cursor sign-in:", statusText),
-            row("cursor paid models:", `${modes} (${availability}) — providers.cursor.allowPaidModels`)],
-          failed: signIn === "signed out", credentialUsable: signIn === "signed in",
-        };
-      }
     }
   };
 
@@ -882,20 +860,22 @@ export const runDoctor = async (
 
   // A pin to an API key provider fails the check if its key is absent.
   const pinNeedsKey: CredentialKindTable<boolean> = {
-    "oauth-file": () => false, "api-key": () => true, "plan-key": () => true, "cli-signin": () => false, "acp-cli": () => false,
+    "oauth-file": () => false, "api-key": () => true, "plan-key": () => true, "acp-cli": () => false,
     removed: () => false, local: () => false,
   };
   const keyRequiredProviders = new Set(runtimeProviders.filter(({ credential }) => withCredential(credential, pinNeedsKey)).map(({ id }) => id));
-  const cursor = config.providers.cursor;
   const namedSources = new Set(Object.keys(config.modelRedirects).filter(source => !isReservedAnthropicName(source)));
   // Auto mode is not credential evidence. Text doctor leaves its sign-in check to the request path.
   const autoProviders = new Set(PROVIDER_IDS.filter(id => directProviderState(config, id).kind === "auto"));
   // ACP pins depend on opt-in, not on sign-in or a local start check.
   const pinProviders = new Set(providersWithCredentials);
   for (const id of acpRoutes) if (directProviderState(config, id).requestable) pinProviders.add(id);
+  // A project pin to one of these routes sends workspace content to a plan of the user.
+  const planProviders = new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id));
+  if (directProviderState(config, "grok").requestable) planProviders.add("grok");
   const agentFindings = checkAgentModels(fileTexts, table, pinProviders,
-    cursor.optedIn && cursor.allowPaidModels, MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
-    new Set(projectFiles), new Set(runtimeProviders.filter(({ credential }) => credential.kind === "plan-key").map(({ id }) => id)));
+    MODEL_REGISTRY, keyRequiredProviders, namedSources, autoProviders,
+    new Set(projectFiles), planProviders);
   const findingTags = { fail: failStr("FAIL"), info: pc.dim("info") };
 
   // Label the first finding row; blank-label subsequent rows to avoid N identical "agent model:"
@@ -942,7 +922,10 @@ export const runDoctor = async (
         break;
 
       case "provider_removed":
-        io.write(row(label, `${tag} ${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}. ${GEMINI_ROUTE_REMOVED_TEXT}`));
+        if (isRemovedRoute(finding.provider)) {
+          const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
+          io.write(row(label, `${tag} ${pin}. ${REMOVED_ROUTE_TEXTS[finding.provider]}`));
+        }
         break;
 
       case "provider_auto": {
@@ -956,13 +939,6 @@ export const runDoctor = async (
         const { displayName } = providerConfigFor(config, finding.provider);
         const pin = `${quotedLabel(finding.file)}: model ${quotedLabel(finding.model)}`;
         io.write(redactCredentials(row(label, `${tag} ${pin} can send workspace content to your ${displayName} plan.`)));
-        break;
-      }
-
-      case "cursor_paid_model": {
-        const note = finding.billing === "paid-only" ? "is outside the Cursor base pool and can incur charges on your Cursor account"
-          : "has no verified Cursor billing and cannot run";
-        io.write(row(label, `${tag} ${where} ${note}`));
         break;
       }
 

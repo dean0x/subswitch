@@ -15,12 +15,11 @@ import { readBoundedRegularFile } from "../../src/bounded-file.js";
 import { loadConfig, MAX_CONFIG_BYTES } from "../../src/config.js";
 import { readDoctorFile } from "../../src/doctor-file-read.js";
 import { runDoctorJson, type DoctorJsonDeps } from "../../src/doctor-json.js";
-import { createKeychainReader, type KeychainReaderDeps } from "../../src/keychain-read.js";
 import { KIMI_REGION_TABLE } from "../../src/kimi-constants.js";
 import { PROVIDER_IDS, type ProviderId } from "../../src/models.js";
 import { err, ok } from "../../src/result.js";
 import { createTogetherKeyReader, type TogetherKeyReaderDeps } from "../../src/together-auth.js";
-import { createApiKeyReader } from "../../src/api-key-reader.js";
+import { createApiKeyReader, type ApiKeyReaderDeps } from "../../src/api-key-reader.js";
 import { ZAI_KEY_SPEC } from "../../src/zai-auth.js";
 import { SUBSWITCH_VERSION } from "../../src/version.js";
 import { parseOllamaAddress } from "../../src/ollama-address.js";
@@ -30,8 +29,7 @@ import { doctorEndpoint, doctorEvidence, doctorInstall, doctorOwner, doctorTag, 
 const now = Date.UTC(2026, 0, 1);
 const expiresAt = "2025-12-31T23:59:59.000Z";
 const home = join(tmpdir(), "doctor-json-fixture");
-const keychain = join(home, "Library/Keychains/login.keychain-db");
-const cursorPath = join(home, ".cursor/auth.json");
+const privatePath = join(home, ".private/auth.json");
 const codexPath = join(home, ".codex/auth.json");
 const kimiPath = join(home, ".kimi", "credentials", KIMI_REGION_TABLE.global.credentialFile);
 const account = "fixture-account-9d37c6";
@@ -40,8 +38,8 @@ const codexRaw = JSON.stringify({ tokens: {
   access_token: `fixture.${payload}.fixture`, refresh_token: "fixture-renewal", account_id: account,
 } });
 const present = { stdout: '    "mdat"<timedate>=0x32303234303232393132333435365A00  "20240229123456Z\\000"\n' };
-const fileError = (code: string) => Object.assign(new Error(cursorPath), { code });
-const setTimer: KeychainReaderDeps["setTimer"] = (expire, ms) => {
+const fileError = (code: string) => Object.assign(new Error(privatePath), { code });
+const setTimer: ApiKeyReaderDeps["setTimer"] = (expire, ms) => {
   const timer = setTimeout(expire, ms);
   return () => clearTimeout(timer);
 };
@@ -56,7 +54,8 @@ const togetherProbe = (probe: DoctorJsonDeps["apiKeys"]["together"]["probe"]): D
   ({ together: { ...emptyApiKey, probe }, zai: emptyApiKey });
 type LayoutFault = "binary_missing" | "launcher_unverified";
 /** Fake runners for the layout checks. Each records every call, so a program start can not hide. */
-const layouts = (agy: () => LayoutFault | undefined, devin: () => LayoutFault | undefined, calls: string[] = []) => {
+const layouts = (agy: () => LayoutFault | undefined, devin: () => LayoutFault | undefined, calls: string[] = [],
+  grok: () => LayoutFault | undefined = () => "binary_missing") => {
   const refused = async () => { calls.push("program start"); return err("start_failed" as const); };
   return {
     agyRunner: (binaryPath: string | undefined) => ({
@@ -79,7 +78,15 @@ const layouts = (agy: () => LayoutFault | undefined, devin: () => LayoutFault | 
         start: async () => { calls.push("program start"); return err({ code: "start_failed" as const }); },
       }),
     },
-  } satisfies Pick<DoctorJsonDeps, "agyRunner" | "devin">;
+    grokRunner: (binaryPath: string | undefined) => ({
+      checkLayout: () => {
+        calls.push(`grok layout ${binaryPath ?? "from PATH"}`);
+        const fault = grok();
+        return fault === undefined ? ok({ binaryPath: "/fixture/grok" }) : err(fault);
+      },
+      checkVersion: refused, start: refused,
+    }),
+  } satisfies Pick<DoctorJsonDeps, "agyRunner" | "devin" | "grokRunner">;
 };
 const notInstalled = () => "binary_missing" as const;
 const installed = () => undefined;
@@ -88,14 +95,13 @@ const defaults = (overrides: Partial<DoctorJsonDeps> = {}): DoctorJsonDeps => ({
   ...layouts(notInstalled, notInstalled),
   readBoundedFile: async () => ok(undefined), readKimi: async () => err("credential_missing"),
   lstat: async () => { throw fileError("ENOENT"); },
-  probeKeychain: async () => err("missing"),
   ollama: noOllama,
   ...overrides,
 });
 const expected = (id: ProviderId, enabled: boolean, state: string, expiry: string | null = null, renewable = false) => ({
   id, enabled, state, expiresAt: expiry, renewable,
 });
-const programRow = (id: "agy" | "devin", enabled: boolean, state: string, program: string | null) =>
+const programRow = (id: "agy" | "devin" | "grok", enabled: boolean, state: string, program: string | null) =>
   ({ ...expected(id, enabled, state), program });
 
 const report = (deps: DoctorJsonDeps, loaded = config()) => runDoctorJson(loaded, deps);
@@ -106,19 +112,6 @@ const decode = async (deps: DoctorJsonDeps, loaded = config()) => {
 };
 const row = async (id: ProviderId, deps: DoctorJsonDeps, loaded = config()) =>
   (await decode(deps, loaded)).providers.find((value) => value.id === id);
-
-const fakeKeychain = (result: KeychainReaderDeps["exec"]) => {
-  const calls: { file: string; args: readonly string[] }[] = [];
-  const { probe } = createKeychainReader({ platform: "darwin", env: { HOME: home }, loginKeychainPath: keychain, setTimer,
-    exec: (file, args, options) => {
-      calls.push({ file, args });
-      assert.equal(options.shell, false);
-      assert.ok(options.signal instanceof AbortSignal);
-      return result(file, args, options);
-    },
-  });
-  return { probe, calls };
-};
 
 test("checks the Z.ai key with a block or with none, and never when the config says off", async () => {
   const calls: string[] = [];
@@ -159,24 +152,25 @@ test("Z.ai with no block asks only for Keychain item attributes", async () => {
     args: ["find-generic-password", "-s", "Subswitch Z.ai Coding Plan key", "-a", "subswitch"] }]);
 });
 
-test("reports the program of agy and Devin from the layout check, and starts no program", async () => {
+test("reports the program of agy, Devin and Grok from the layout check, and starts no program", async () => {
   const cases = [
     [installed, "found"],
     [notInstalled, "not_found"],
     [() => "launcher_unverified" as const, "unknown"],
-    [() => { throw new Error(cursorPath); }, "unknown"],
+    [() => { throw new Error(privatePath); }, "unknown"],
   ] as const;
   for (const [layout, program] of cases) {
     const calls: string[] = [];
-    const loaded = config({ agy: { binaryPath: "/fixture/agy" }, devin: { binaryPath: "/fixture/devin" } });
-    const result = await report(defaults(layouts(layout, layout, calls)), loaded);
+    const loaded = config({ agy: { binaryPath: "/fixture/agy" }, devin: { binaryPath: "/fixture/devin" },
+      grok: { binaryPath: "/fixture/grok" } });
+    const result = await report(defaults(layouts(layout, layout, calls, layout)), loaded);
     assert.ok(result.ok);
     const { schema, providers } = JSON.parse(result.value) as { schema: number; providers: ReturnType<typeof expected>[] };
     assert.equal(schema, 1);
-    assert.deepEqual(providers.filter(({ id }) => id === "agy" || id === "devin"),
-      [programRow("agy", true, "not_checked", program), programRow("devin", true, "signed_out", program)]);
-    assert.deepEqual(providers.filter(value => "program" in value).map(({ id }) => id), ["agy", "devin"]);
-    assert.deepEqual(calls, ["agy layout /fixture/agy", "devin layout /fixture/devin"]);
+    assert.deepEqual(providers.filter(value => "program" in value),
+      [programRow("agy", true, "not_checked", program), programRow("devin", true, "signed_out", program),
+        programRow("grok", true, "not_checked", program)]);
+    assert.deepEqual(calls, ["agy layout /fixture/agy", "devin layout /fixture/devin", "grok layout /fixture/grok"]);
     assert.equal(result.value.includes("/fixture"), false, "The report must omit program paths");
     assert.equal(result.value.includes(home), false, "The report must omit program text");
   }
@@ -185,27 +179,30 @@ test("reports the program of agy and Devin from the layout check, and starts no 
 test("gives a null program and runs no layout check when the route is off", async () => {
   const calls: string[] = [];
   const deps = defaults(layouts(installed, installed, calls));
-  const off = config({ agy: { enabled: false }, devin: { enabled: false } });
+  const off = config({ agy: { enabled: false }, devin: { enabled: false }, grok: { enabled: false } });
   assert.deepEqual(await row("agy", deps, off), programRow("agy", false, "not_checked", null));
   assert.deepEqual(await row("devin", deps, off), programRow("devin", false, "not_checked", null));
+  assert.deepEqual(await row("grok", deps, off), programRow("grok", false, "not_checked", null));
   assert.deepEqual(calls, []);
 });
 
-test("checks the agy and Devin programs with no block, because the routes are on", async () => {
+test("checks the agy, Devin and Grok programs with no block, because the routes are on", async () => {
   const calls: string[] = [];
-  const { providers } = await decode(defaults(layouts(installed, installed, calls)));
-  assert.deepEqual(providers.filter(({ id }) => id === "agy" || id === "devin"),
-    [programRow("agy", false, "not_checked", "found"), programRow("devin", false, "signed_out", "found")]);
-  assert.deepEqual(calls, ["agy layout from PATH", "devin layout from PATH"]);
+  const { providers } = await decode(defaults(layouts(installed, installed, calls, installed)));
+  assert.deepEqual(providers.filter(value => "program" in value),
+    [programRow("agy", false, "not_checked", "found"), programRow("devin", false, "signed_out", "found"),
+      programRow("grok", false, "not_checked", "found")]);
+  assert.deepEqual(calls, ["agy layout from PATH", "devin layout from PATH", "grok layout from PATH"]);
 });
 
 test("reports an unknown program when no layout check is wired", async () => {
-  const { agyRunner: _agyRunner, devin: _devin, ...deps } = defaults();
+  const { agyRunner: _agyRunner, devin: _devin, grokRunner: _grokRunner, ...deps } = defaults();
   assert.deepEqual(await row("agy", deps, config({ agy: {} })), programRow("agy", true, "not_checked", "unknown"));
   assert.deepEqual(await row("devin", deps), programRow("devin", false, "signed_out", "unknown"));
+  assert.deepEqual(await row("grok", deps, config({ grok: {} })), programRow("grok", true, "not_checked", "unknown"));
 });
 
-test("runs the layout checks after every other check, agy first", async () => {
+test("runs the layout checks after every other check, in the order agy, Devin, Grok", async () => {
   const calls: string[] = [];
   const later = async (name: string) => { await new Promise<void>((resolve) => setImmediate(resolve)); calls.push(name); };
   const deps = defaults({ ...layouts(installed, installed, calls),
@@ -213,8 +210,8 @@ test("runs the layout checks after every other check, agy first", async () => {
     lstat: async () => { await later("lstat"); throw fileError("ENOENT"); },
   });
   await decode(deps, config({ agy: {} }));
-  assert.deepEqual(calls.slice(-2), ["agy layout from PATH", "devin layout from PATH"]);
-  assert.ok(calls.length > 2, "Record the other checks");
+  assert.deepEqual(calls.slice(-3), ["agy layout from PATH", "devin layout from PATH", "grok layout from PATH"]);
+  assert.ok(calls.length > 3, "Record the other checks");
 });
 
 test("after the time limit, the next layout check does not run and gives unknown", async (t) => {
@@ -243,10 +240,6 @@ test("after cancel, no further layout check runs", async () => {
   }
 });
 
-const checkedLookup = (service: string, accountName: string) => ({
-  file: "/usr/bin/security", args: ["find-generic-password", "-s", service, "-a", accountName, keychain],
-});
-
 const pendingProbe = () => {
   let active = 0;
   const wait = <T>(signal: AbortSignal): Promise<T> => new Promise((_, reject) => {
@@ -268,18 +261,17 @@ test("writes one schema 1 object with every provider and no file or account text
       return ok(Buffer.from(codexRaw));
     },
     readKimi: async (path) => { assert.equal(path, kimiPath); return err("reauthorization_required"); },
-    probeKeychain: async (item) => err(item.service === "cursor-access-token" ? "denied" : "missing"),
   });
   const result = await report(deps, config({ codex: { authFile: codexPath }, kimi: { authFile: kimiPath } }));
   assert.ok(result.ok);
-  for (const marker of [home, account, "fixture-renewal", payload, "cursor-access-token", "cursor-user"]) {
+  for (const marker of [home, account, "fixture-renewal", payload]) {
     assert.equal(result.value.includes(marker), false, `The report must omit ${marker}`);
   }
   assert.deepEqual(JSON.parse(result.value), { schema: 1, version: SUBSWITCH_VERSION, checkedAt: new Date(now).toISOString(), providers: [
     expected("codex", true, "signed_in", expiresAt, true), expected("together", false, "not_checked"),
-    expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "unknown"), expected("zai", false, "signed_out"),
+    expected("kimi", true, "expired"), expected("gemini", false, "removed"), expected("cursor", false, "removed"), expected("zai", false, "signed_out"),
     programRow("agy", false, "not_checked", "not_found"),
-    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"),
+    expected("ollama", false, "not_checked"), programRow("devin", false, "signed_out", "not_found"), programRow("grok", false, "not_checked", "not_found"),
   ] });
 });
 
@@ -375,46 +367,27 @@ test("Together uses attribute-only lookup and treats only exit 44 as absent", as
   }
 });
 
-test("reports Gemini as removed and probes only Cursor for every Gemini block form", async () => {
-  for (const gemini of [undefined, {}, { enabled: true }, { enabled: false }]) {
-    const { probe, calls } = fakeKeychain(async () => present);
-    const result = await decode(defaults({ probeKeychain: probe }), config({ gemini }));
-    assert.deepEqual(calls, [checkedLookup("cursor-access-token", "cursor-user")]);
-    assert.deepEqual(result.providers.find(({ id }) => id === "gemini"), expected("gemini", false, "removed"));
-  }
-});
-
-test("Cursor on and off use one lstat and one exact attribute-only lookup", async () => {
-  for (const enabled of [false, true]) {
-    const { probe, calls } = fakeKeychain(async () => present);
+test("reports each removed provider with no file read, for every block form", async () => {
+  for (const block of [undefined, {}, { enabled: true }, { enabled: false }]) {
     const paths: string[] = [];
-    const deps = defaults({ probeKeychain: (item, signal) => item.service === "cursor-access-token" ? probe(item, signal) : Promise.resolve(err("missing")),
-      lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); },
-    });
-    // Devin is off, so each lstat belongs to Cursor.
-    const loaded = config({ devin: { enabled: false }, ...(enabled ? { cursor: {} } : {}) });
-    assert.deepEqual(await row("cursor", deps, loaded), expected("cursor", enabled, "signed_in"));
-    assert.deepEqual(calls, [checkedLookup("cursor-access-token", "cursor-user")]);
-    assert.deepEqual(paths, [cursorPath]);
+    const deps = defaults({ lstat: async (path) => { paths.push(path); throw fileError("ENOENT"); },
+      readBoundedFile: async (path) => { if (!path.endsWith(join(".codex", "auth.json"))) paths.push(path); return ok(undefined); } });
+    // Devin is off, so no lstat belongs to a route that is on.
+    const result = await decode(deps, config({ devin: { enabled: false }, gemini: block, cursor: block }));
+    for (const id of ["gemini", "cursor"] as const) {
+      assert.deepEqual(result.providers.find((value) => value.id === id), expected(id, false, "removed"));
+    }
+    assert.deepEqual(paths, []);
   }
 });
 
-test("Cursor combines presence, absence and faults without following a file link", async t => {
+test("maps Devin file presence without following a file link", async t => {
   const file = { isFile: () => true };
   const link = { isFile: () => false, isSymbolicLink: () => true };
-  const folder = { isFile: () => false, isDirectory: () => true };
-  for (const [code, entry, state] of [[44, "ENOENT", "signed_out"], [36, "ENOENT", "unknown"], [44, "EACCES", "unknown"],
-    [44, "ENOTDIR", "unknown"], [44, link, "unknown"], [44, folder, "unknown"], [36, file, "signed_in"],
-    [44, file, "signed_in"], [0, "EACCES", "signed_in"]] as const) {
-    const { probe } = fakeKeychain(async () => { if (code !== 0) throw { code }; return present; });
-    const deps = defaults({ probeKeychain: probe, lstat: async () => { if (typeof entry === "string") throw fileError(entry); return entry; } });
-    assert.deepEqual(await row("cursor", deps), expected("cursor", false, state));
-  }
   for (const [entry, state] of [["ENOENT", "signed_out"], ["EACCES", "unknown"], [link, "unknown"], [file, "signed_in"]] as const) {
     await t.test(`TP-36 maps Devin presence for ${state} without an API key read`, async () => {
       const paths: string[] = [];
       const deps = defaults({ env: { WINDSURF_API_KEY: randomUUID() }, lstat: async (path) => {
-        if (path === cursorPath) throw fileError("ENOENT");
         paths.push(path);
         if (typeof entry === "string") throw fileError(entry);
         return entry;
@@ -426,7 +399,7 @@ test("Cursor combines presence, absence and faults without following a file link
   for (const invalid of [undefined, "relative"]) {
     const paths: string[] = [];
     const deps = defaults({ home: invalid, lstat: async (path) => { paths.push(path); return file; } });
-    assert.deepEqual(await row("cursor", deps), expected("cursor", false, "unknown"));
+    assert.deepEqual(await row("devin", deps, config({ devin: { enabled: true } })), programRow("devin", true, "unknown", "not_found"));
     assert.deepEqual(paths, []);
   }
 });
@@ -574,40 +547,31 @@ for (const end of ["cancel", "deadline"] as const) {
   });
 }
 
-test("Cursor makes no Keychain calls off Darwin", async () => {
-  const { probe, calls } = fakeKeychain(async () => present);
-  const deps = defaults({ platform: "linux", probeKeychain: probe });
-  const result = await decode(deps);
-  assert.deepEqual(calls, []);
-  assert.deepEqual(result.providers.filter(({ id }) => id === "gemini" || id === "cursor"), [expected("gemini", false, "removed"), expected("cursor", false, "unknown")]);
-  assert.deepEqual(await row("cursor", { ...deps, lstat: async () => ({ isFile: () => true }) }), expected("cursor", false, "signed_in"));
-});
-
-test("deadlines cancel stalled credential probes in parallel and preserve Cursor file evidence", async () => {
+test("deadlines cancel stalled credential probes in parallel and preserve file evidence", async () => {
   const stalled = pendingProbe();
-  const { probe, calls } = fakeKeychain((_file, _args, options) => stalled.wait(options.signal));
   const { keychainItemPresence } = createTogetherKeyReader({ platform: "darwin", env: {}, setTimer,
     exec: (_file, _args, options) => stalled.wait(options.signal),
   });
-  const deps = defaults({ probeKeychain: probe, apiKeys: togetherProbe(keychainItemPresence), readBoundedFile: (_path, _cap, signal) => stalled.wait(signal),
+  const deps = defaults({ apiKeys: togetherProbe(keychainItemPresence), readBoundedFile: (_path, _cap, signal) => stalled.wait(signal),
     readKimi: (_path, signal) => stalled.wait(signal), lstat: async () => ({ isFile: () => true }),
   });
   const start = performance.now();
   const pending = decode(deps, config({ together: {} }));
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(stalled.active(), 4);
+  assert.equal(stalled.active(), 3);
   const { providers } = await pending;
   assert.ok(performance.now() - start < 2_000, "All probes must end near the one-second deadline");
   assert.equal(stalled.active(), 0, "No stalled read or Keychain child can remain active");
-  assert.equal(calls.length, 1);
   assert.deepEqual(providers, [expected("codex", true, "unknown"), expected("together", true, "unknown"),
-    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "signed_in"), expected("zai", false, "signed_out"),
-    programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found")]);
+    expected("kimi", false, "unknown"), expected("gemini", false, "removed"), expected("cursor", false, "removed"), expected("zai", false, "signed_out"),
+    programRow("agy", false, "not_checked", "not_found"), expected("ollama", false, "not_checked"), programRow("devin", false, "signed_in", "not_found"),
+    programRow("grok", false, "not_checked", "not_found")]);
 });
 
-test("Cursor returns unknown when lstat stalls and Keychain confirms absence", async () => {
+test("gives unknown for Devin when lstat stalls", async () => {
   const stalled = pendingProbe();
-  assert.deepEqual(await row("cursor", defaults({ lstat: (_path, signal) => stalled.wait(signal) })), expected("cursor", false, "unknown"));
+  const deps = defaults({ lstat: (_path, signal) => stalled.wait(signal) });
+  assert.deepEqual(await row("devin", deps, config({ devin: { enabled: true } })), programRow("devin", true, "unknown", "not_found"));
   assert.equal(stalled.active(), 0);
 });
 

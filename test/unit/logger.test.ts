@@ -24,8 +24,8 @@ describe("auth fallback log lines", () => {
   const cases = [
     { event: "auth_fallback", fields: { provider: "codex", model: "gpt-6.1-terra", target: "gpt-6.1-terra", reason: "upstream_auth" },
       suffix: "model=gpt-6.1-terra provider=codex target=gpt-6.1-terra reason=upstream_auth" },
-    { event: "auth_fallback", fields: { provider: "cursor", target: "composer-2.5", reason: "upstream_auth" },
-      suffix: "provider=cursor target=composer-2.5 reason=upstream_auth" },
+    { event: "auth_fallback", fields: { provider: "grok", target: "grok-4.7", reason: "upstream_auth" },
+      suffix: "provider=grok target=grok-4.7 reason=upstream_auth" },
     { event: "auth_fallback", fields: { provider: "together", entry: 2, target: "entry=2", reason: "upstream_auth" },
       suffix: 'provider=together target="entry=2" entry=2 reason=upstream_auth' },
     { event: "auth_fallback_ignored", fields: { entry: 3, reason: "unknown_model" },
@@ -48,7 +48,7 @@ describe("auth fallback log lines", () => {
     });
   }
 
-  for (const target of ["fixture/marker", "claude-sonnet-5-5", "claude-unknown-model", "entry=0", "entry=1.5", "entry=9007199254740992"]) {
+  for (const target of ["fixture/marker", "claude-sonnet-5-5", "claude-unknown-model", "composer-2.5", "entry=0", "entry=1.5", "entry=9007199254740992"]) {
     it(`omits a target outside the catalog and entry labels (${target})`, () => {
       assert.equal(renderLogLine("warn", "auth_fallback", { target } as unknown as LogFields),
         "level=warn event=auth_fallback");

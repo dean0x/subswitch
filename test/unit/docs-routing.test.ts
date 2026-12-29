@@ -10,7 +10,11 @@ import { FileConfigSchema, providerState } from "../../src/config.js";
 import { DEVIN_DEFAULT_HOLD_MS, DEVIN_DEFAULT_MESSAGE_MS, DEVIN_MAX_MESSAGE_CALLS, DEVIN_MIN_VERSION } from "../../src/devin-contract.js";
 import { DEVIN_ERRORS } from "../../src/devin-errors.js";
 import { DEVIN_FAMILIES, DEVIN_MODEL_QUALIFIER } from "../../src/devin-models.js";
+import { GROK_HOMEBREW_CASK, GROK_MIN_VERSION } from "../../src/grok-contract.js";
+import { GROK_MODEL_QUALIFIER, GROK_MODELS } from "../../src/grok-models.js";
 import { PROVIDER_IDS } from "../../src/models.js";
+import { GROK_EVENTS } from "../../src/provider-events.js";
+import { REMOVED_ROUTE_TEXTS } from "../../src/provider-opt-in.js";
 
 const REPO = new URL("../../", import.meta.url);
 const readPage = (page: string): string => readFileSync(new URL(page, REPO), "utf8");
@@ -22,12 +26,16 @@ const SECTION_PAGES: Readonly<Record<string, string>> = {
   "### Use Anthropic first, with model fallback": "docs/redirects.md",
   "### Switch to Claude when a provider sign-in fails": "docs/redirects.md",
   "## Removed Gemini route": "docs/providers.md",
+  "## Removed Cursor route": "docs/providers.md",
   "### Pictures on the Codex route": "docs/providers/codex.md",
   "### Token counting on the Codex leg": "docs/providers/codex.md",
   "## Kimi Code (Kimi CLI sign-in)": "docs/providers/kimi.md",
-  "## Cursor (CLI)": "docs/providers/grok.md",
-  "### Cursor models": "docs/providers/grok.md",
-  "### Cursor requests and recovery": "docs/providers/grok.md",
+  "## Set up Grok Build": "docs/providers/grok.md",
+  "### Grok Build models": "docs/providers/grok.md",
+  "### Grok Build tool calls and chats": "docs/providers/grok.md",
+  "### Grok Build data and local files": "docs/providers/grok.md",
+  "### Grok Build config keys and limits": "docs/providers/grok.md",
+  "## If you used Composer or the Cursor CLI": "docs/providers/grok.md",
   "## Z.ai (GLM Coding Plan)": "docs/providers/zai.md",
   "### Together key": "docs/providers/together.md",
   "## Ollama (local models)": "docs/providers/ollama.md",
@@ -60,6 +68,11 @@ const assertClaims = (heading: string, claims: readonly string[]): void => {
   const text = section(heading);
   for (const claim of claims) assert.ok(text.includes(claim), `${SECTION_PAGES[heading]} ${heading}: missing ${claim}`);
 };
+
+it("documents the unmatched Grok failure event and its lack of fields", () => {
+  const text = readPage("docs/logging.md");
+  assert.ok(new RegExp(`\`${GROK_EVENTS.ownCallUnmatched}\`[^\\n]+has no fields\\.`).test(text), "Document the event with no fields");
+});
 
 const fallbackHeading = "### Switch to Claude when a provider sign-in fails";
 const zaiHeading = "## Z.ai (GLM Coding Plan)";
@@ -385,32 +398,16 @@ it("lists each provider sign-in command", () => {
     "| Codex | `codex login` |",
     "| Kimi (global) | `kimi login` |",
     "| Kimi (mainland China) | `kimi login --region mainland-cn` |",
-    "| Cursor | `agent login` |",
   ]);
-});
-
-it("lists the Cursor billing groups and the rules for paid models", () => {
-  assertClaims("### Cursor models", [
-    "| Cursor models in the compiled table | Billing |",
-    "| Composer 2.5 and Grok 4.5, 4.6, and 4.7 (including listed Fast variants) | Included |",
-    "| Claude Opus 5 and 5.5, Sonnet 5.5, Fable 5.2, and Haiku 5.5 | Paid only |",
-    "| GPT-6.3 Astra | Paid only |",
-    "| Gemini 4 Carbon and Neon | Paid only |",
-    "To use a verified paid model, set `providers.cursor.allowPaidModels` to `true`",
-    "Subswitch refuses unknown and unverified IDs, even when the paid setting is `true`.",
-    "The relay checks the final CLI ID after effort selection.",
-  ]);
-  assertClaims("### Config reference", ["| `providers.cursor.allowPaidModels` | `false` |"]);
 });
 
 it("describes auto mode and the explicit off key for each auto provider", () => {
   assertClaims("## Configuration", [
-    "Without a provider block, Kimi (global), Cursor, Antigravity and Devin use auto mode for direct requests.",
+    "Without a provider block, Kimi (global), Antigravity, Devin and Grok Build use auto mode for direct requests.",
     "An empty block or `enabled: true` configures the provider explicitly.",
     "Remove the block to return to auto mode.",
   ]);
   assertClaims("## Kimi Code (Kimi CLI sign-in)", ["`providers.kimi.enabled: false` to turn Kimi off"]);
-  assertClaims("## Cursor (CLI)", ["`providers.cursor.enabled: false` to turn Cursor off"]);
 });
 
 it("describes project alias overrides and alias shadow warnings", () => {
@@ -423,19 +420,19 @@ it("describes project alias overrides and alias shadow warnings", () => {
   assertClaims("### Routable set and aliases", [
     "Exact model IDs stay pinned.",
     "logs `alias_shadowed` when an exact ID takes precedence over an alias",
-    "an existing alias takes precedence over a bare Cursor family",
-    "A bare Cursor family does not change an existing alias route.",
+    "an existing alias takes precedence over a bare name such as `grok`",
+    "A bare name does not change an existing alias route.",
   ]);
 });
 
 it("states when the relay can switch to Claude and which sources qualify", () => {
   assertClaims(fallbackHeading, [
     "Without a matching entry, the relay does not switch.",
-    "A Kimi or Cursor source does not need a provider block.",
+    "A Kimi source does not need a provider block.",
+    "Grok Build cannot be a source.", "with the reason `source_not_allowed`",
     "An explicit off setting excludes the source.",
     "Together needs its block for direct requests and for this table.",
     "| Codex, Kimi, Together | A final model call returns HTTP 401. |",
-    "| Cursor | The relay does not switch on a Cursor failure. |",
     "A missing or expired sign-in returns the provider's sign-in instructions. It does not cause a switch.",
     "An HTTP 401 from a setup call or a token service does not qualify.",
     "An HTTP 403 from the model call does not cause a switch.",
@@ -452,13 +449,12 @@ it("states that a missing or malformed Together key does not cause a switch", ()
   ]);
 });
 
-it("documents the restart command, drain bound, Cursor limit, and fixed exit codes", () => {
+it("documents the restart command, drain bound and fixed exit codes", () => {
   const knowledge = readFileSync(new URL("../../.devflow/features/cli-ux/KNOWLEDGE.md", import.meta.url), "utf8");
   const exitCodes = knowledge.split("\n## Exit-code Contract\n")[1]?.split("\n## ")[0] ?? "";
   assertClaims("### Restart a relay", [
     "subswitch restart [--port N] [--by label]", "900 seconds", "launchd", "0.14.0",
-    "Restart when no session is busy.", "A restart does not move open Cursor chats.",
-    "A Cursor tool result for the old chat gets HTTP 400 from the new relay. Start a new chat, or use `/compact`.",
+    "Restart when no session is busy.",
   ]);
   for (const text of [section("### CLI reference"), exitCodes]) {
     for (const code of [0, 1, 3, 4]) assert.match(text, new RegExp(`\\| \`restart\` \\| [^|]+ \\| ${code} \\|`));
@@ -467,8 +463,7 @@ it("documents the restart command, drain bound, Cursor limit, and fixed exit cod
   assert.match(exitCodes, /launchd/);
 });
 
-it("states when Cursor needs a fresh chat and which CLI can stop the relay", () => {
-  assertClaims("### Cursor requests and recovery", ["If an effort change selects another CLI ID, start a fresh chat."]);
+it("states which CLI can stop the relay", () => {
   assertClaims("### CLI reference", [
     "A 0.14.0 CLI cannot verify a 0.15.0 relay and refuses to stop it.",
     "Use the 0.15.0 CLI to stop that relay.",
@@ -507,4 +502,89 @@ it("uses the newest catalog model of a family in each example rule", () => {
     assert.ok(model, `${name} is not in the Claude catalog`);
     assert.equal(id, resolve(model.family), `${name} is not the newest ${model.family} model`);
   }
+});
+
+const grokHeading = "## Set up Grok Build";
+const grokSecurity = (heading: string): string =>
+  readPage("SECURITY.md").split(`\n${heading}\n`)[1]?.split("\n## ", 1)[0]?.replace(/\s+/g, " ") ?? "";
+
+it("leads the Grok page with Grok Build and states its setup, off switch and config rule", () => {
+  assert.equal(providerState("grok", { optedIn: false }).kind, "auto");
+  const page = readPage("docs/providers/grok.md");
+  assert.equal(page.match(/^## .+$/m)?.[0], grokHeading);
+  const lead = page.split(`\n${grokHeading}\n`)[1]?.split("\n## ", 1)[0];
+  assert.ok(lead);
+  assert.doesNotMatch(lead, /cursor/i);
+  assertClaims(grokHeading, [
+    "The route is on when the `grok` program is installed. You do not need a config block.",
+    `version ${GROK_MIN_VERSION.join(".")} or later in major version ${GROK_MIN_VERSION[0]}`,
+    `Homebrew cask \`${GROK_HOMEBREW_CASK}\``, "The formula `grok` is a different tool.",
+    "Start `grok` in your terminal and sign in there.", "`subswitch login grok`",
+    "`~/.local/bin`, `~/.grok/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, in this order.", "`providers.grok.binaryPath`",
+    "Another admin user of the same Mac can replace Grok Build from Homebrew.",
+    "A project config file cannot set `providers.grok`.",
+    "To turn the route off, set `providers.grok.enabled` to `false`.",
+    "If you only remove the `providers.grok` block, the route stays on.",
+    "At a reload, this setting stops the Grok processes at once.",
+    "a change of another `providers.grok` setting needs a [stop and a start of the relay](../configuration.md#apply-a-setting-that-needs-a-restart)",
+    "All rows of the live check of this route have passed, in two checks on different commits.",
+  ]);
+  assertClaims("### Grok Build models", [
+    ...GROK_MODELS.map(({ id }) => `\`${GROK_MODEL_QUALIFIER}${id}\``),
+    "`grok:grok` selects `grok:grok-4.7`.", "Do not use a `grok:` name as a redirect target or a fallback.",
+  ]);
+});
+
+it("states what the end of the removed route means for a user of it", () => {
+  const removedText = REMOVED_ROUTE_TEXTS.cursor;
+  assertClaims("## If you used Composer or the Cursor CLI", [
+    "Composer goes away.", "install Grok Build and sign in", "A saved Grok name still works.",
+    "Its effort level and `-fast` have no effect.", removedText,
+    "`providers.cursor.enabled: false` has no effect. To turn the Grok route off, set `providers.grok.enabled` to `false`.",
+    "An alias whose name starts with `grok:` does not work any more. Rename it.",
+    "A saved redirect to a removed route loads and does nothing.", "`source_not_allowed`",
+    "`subswitch models --json` has no `cursor` field.",
+    "`<stateDir>/cursor`, `<stateDir>/cursor-config`, `<stateDir>/cursor-cwd` and `<stateDir>/cursor-usage`",
+    "You can delete them.",
+  ]);
+  assertClaims("## Removed Cursor route", [removedText, "An old `providers.cursor` block does nothing."]);
+  const example = readFileSync(new URL("../../subswitch.config.example.json", import.meta.url), "utf8");
+  assert.doesNotMatch(example, /"cursor"\s*:/);
+});
+
+it("TP-73 states the Grok Build data flow, stored chats, limits and config keys", () => {
+  assertClaims("### Grok Build tool calls and chats", [
+    "Subswitch refuses the tools of Grok itself.", "Only its tool lookup runs.", "The web, image and subagent tools of Grok do not run.",
+    "Each chat has its own Grok process.", "Plan for one tool call at a time",
+    "The tool lookup and Grok's own instructions use input tokens.", "starts a new Grok chat",
+    "`file` or `tool_input_file`", "images, documents, stop sequences and forced tool choices", "1 MiB",
+    "Subswitch did not test the connectors of a Grok account.",
+  ]);
+  assertClaims("### Grok Build data and local files", [
+    "full Claude Code request text, `CLAUDE.md` files, tool descriptions and tool results go to xAI",
+    "Your own Grok settings and hooks load.", "`~/.grok/sessions`", "Subswitch does not use `GROK_HOME`",
+    "looks signed out", "cannot see your Grok balance, or if Grok changes to paid use",
+    "`<stateDir>/grok-usage/<port>/grok-usage.jsonl`",
+  ]);
+  const schema = FileConfigSchema.shape.providers.unwrap().shape.grok;
+  const defaults = schema.parse(undefined);
+  const table = section("### Grok Build config keys and limits");
+  for (const key of Object.keys(schema.unwrap().shape)) {
+    const value = Reflect.get(defaults, key) as unknown;
+    const row = typeof value === "number" ? `| \`providers.grok.${key}\` | \`${value}\` |` : `| \`providers.grok.${key}\` |`;
+    assert.ok(table.includes(row), `missing ${row}`);
+  }
+});
+
+it("states one fact about agent files for all routes that start a program", () => {
+  const fact = "An agent file in a cloned repository can select a route that starts a program of yours";
+  const security = readPage("SECURITY.md").replace(/\s+/g, " ");
+  assert.equal(security.split(fact).length - 1, 1);
+  assert.ok(security.includes(`${fact}, such as Grok Build, \`agy\` or Devin. The program then runs with your sign-in.`));
+  const grok = grokSecurity("## Grok Build sign-in");
+  for (const claim of ["The route is on by default.", "Only `providers.grok.enabled: false` turns it off.",
+    "If you only remove the `providers.grok` block, the route stays on.",
+    "an agent file or settings file in a cloned repository, can start `grok` with your sign-in.",
+    "Subswitch does not read or renew your Grok sign-in.", "A project config file cannot set `providers.grok`",
+    "Any local process that can reach the relay can use the route."]) assert.ok(grok.includes(claim), `SECURITY: missing ${claim}`);
 });

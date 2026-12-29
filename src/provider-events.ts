@@ -1,6 +1,6 @@
 import type { ProviderId } from "./models.js";
 
-type EventScope = ProviderId | "claude" | "anthropic" | "ollama" | "devin";
+type EventScope = ProviderId | "claude" | "anthropic" | "ollama" | "devin" | "grok";
 
 /**
  * Log event names for one provider leg, derived from that provider's id.
@@ -271,41 +271,6 @@ export const KIMI_EVENTS = {
   credentialWaitEnded: "kimi_credential_wait_ended",
 } as const satisfies Readonly<Record<string, `kimi_${string}`>>;
 
-/** Cursor leg events: shared leg names and one fixed name per local failure. */
-export const CURSOR_EVENTS = {
-  ...providerEvents("cursor"),
-  modelNotInPool: "cursor_model_not_in_pool",
-  badModelId: "cursor_bad_model_id",
-  binaryMissing: "cursor_binary_missing",
-  historyMismatch: "cursor_history_mismatch",
-  historyUnusable: "cursor_history_unusable",
-  toolResultsMismatch: "cursor_tool_results_mismatch",
-  systemTextChanged: "cursor_system_text_changed",
-  toolListChanged: "cursor_tool_list_changed",
-  busyChat: "cursor_busy_chat",
-  concurrentRunsExceeded: "cursor_concurrent_runs_exceeded",
-  conversationTokensExceeded: "cursor_conversation_tokens_exceeded",
-  unknownModel: "cursor_unknown_model",
-  runFailed: "cursor_run_failed",
-  timeout: "cursor_timeout",
-  signedOut: "cursor_signed_out",
-  signInUnknown: "cursor_sign_in_unknown",
-  signInSource: "cursor_sign_in_source",
-  toolNotAllowed: "cursor_tool_not_allowed",
-  builtinResultNotDenied: "cursor_builtin_result_not_denied",
-  deniedBuiltinLimit: "cursor_denied_builtin_limit",
-  preflightFailed: "cursor_preflight_failed",
-  stateFolder: "cursor_state_folder",
-  mcpEntryMissing: "cursor_mcp_entry_missing",
-  inputOverCap: "cursor_input_over_cap",
-  invalidRequest: "cursor_invalid_request",
-  forcedToolChoice: "cursor_forced_tool_choice",
-  stopSequencesUnsupported: "cursor_stop_sequences_unsupported",
-  imageUnsupported: "cursor_image_unsupported",
-  documentUnsupported: "cursor_document_unsupported",
-  relayShuttingDown: "cursor_relay_shutting_down",
-} as const satisfies Readonly<Record<string, `cursor_${string}`>>;
-
 export const OLLAMA_EVENTS = {
   ...scopedEvents("ollama"),
   unreadModel: "ollama_unread_model",
@@ -336,3 +301,67 @@ export const OLLAMA_EVENTS = {
 
 export const OLLAMA_FIELD_DROP_CODES = ["tool_choice_none", "budget_tokens", "context_management"] as const;
 export type OllamaFieldDropCode = (typeof OLLAMA_FIELD_DROP_CODES)[number];
+
+export const GROK_EVENTS = {
+  ...scopedEvents("grok"),
+  acpProtocol: "grok_acp_protocol",
+  badModelId: "grok_bad_model_id",
+  binaryMissing: "grok_binary_missing",
+  builtinToolBlocked: "grok_builtin_tool_blocked",
+  busy: "grok_busy",
+  controlsUnavailable: "grok_controls_unavailable",
+  conversationBusy: "grok_conversation_busy",
+  conversationCap: "grok_conversation_cap",
+  deadlineExceeded: "grok_deadline_exceeded",
+  documentUnsupported: "grok_document_unsupported",
+  evictionPending: "grok_eviction_pending",
+  forcedToolChoice: "grok_forced_tool_choice",
+  guardAllowed: "grok_guard_allowed",
+  guardFailed: "grok_guard_failed",
+  guardRefused: "grok_guard_refused",
+  guardTimeout: "grok_guard_timeout",
+  heldYield: "grok_held_yield",
+  holdTimeout: "grok_hold_timeout",
+  hooksUnconfirmed: "grok_hooks_unconfirmed",
+  imageUnsupported: "grok_image_unsupported",
+  invalidRequest: "grok_invalid_request",
+  lateToolCall: "grok_late_tool_call",
+  launcherUnverified: "grok_launcher_unverified",
+  modelAccepted: "grok_model_accepted",
+  modelConfirmed: "grok_model_confirmed",
+  modelDiffers: "grok_model_differs",
+  modelUnavailable: "grok_model_unavailable",
+  ownCallUnmatched: "grok_own_call_unmatched",
+  permissionDenied: "grok_permission_denied",
+  permissionUnanswerable: "grok_permission_unanswerable",
+  processCap: "grok_process_cap",
+  processCheckTimeout: "grok_process_check_timeout",
+  processExited: "grok_process_exited",
+  programChanged: "grok_program_changed",
+  promptBlocked: "grok_prompt_blocked",
+  promptTooLarge: "grok_prompt_too_large",
+  quota: "grok_quota",
+  refusal: "grok_refusal",
+  relayShuttingDown: "grok_relay_shutting_down",
+  reportSkipped: "grok_report_skipped",
+  requestAlreadyFailed: "grok_request_already_failed",
+  resultNotUsed: "grok_result_not_used",
+  routeOff: "grok_route_off",
+  serverStopping: "grok_server_stopping",
+  sessionNotFound: "grok_session_not_found",
+  startFailed: "grok_start_failed",
+  stateInRepository: "grok_state_in_repository",
+  stopSequencesUnsupported: "grok_stop_sequences_unsupported",
+  streamIdle: "grok_stream_idle",
+  systemTextChanged: "grok_system_text_changed",
+  toolIdCollision: "grok_tool_id_collision",
+  toolListChanged: "grok_tool_list_changed",
+  toolListUnknown: "grok_tool_list_unknown",
+  toolResultTooLarge: "grok_tool_result_too_large",
+  toolResultsMismatch: "grok_tool_results_mismatch",
+  tooManyToolCalls: "grok_too_many_tool_calls",
+  turnTimeout: "grok_turn_timeout",
+  unavailable: "grok_unavailable",
+  versionUnsupported: "grok_version_unsupported",
+  versionUntested: "grok_version_untested",
+} as const satisfies Readonly<Record<string, `grok_${string}`>>;

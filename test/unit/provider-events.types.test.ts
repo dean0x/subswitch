@@ -14,7 +14,7 @@
  * `@ts-expect-error` fails in both directions: it errors if the line below it compiles
  * (the guarantee was lost) and the line itself errors if the annotation is removed.
  */
-import { KIMI_EVENTS, ZAI_EVENTS, providerEvents } from "../../src/provider-events.js";
+import { GROK_EVENTS, KIMI_EVENTS, ZAI_EVENTS, providerEvents } from "../../src/provider-events.js";
 import type { ProviderId } from "../../src/models.js";
 
 const onlyProviderIdsCanBecomeEventNames = (): void => {
@@ -104,3 +104,13 @@ const kimiEventsKeepTheKimiPrefix = (): void => {
   void codexName;
 };
 void kimiEventsKeepTheKimiPrefix;
+
+const grokEventsKeepTheGrokPrefix = (): void => {
+  const promptBlocked: "grok_prompt_blocked" = GROK_EVENTS.promptBlocked;
+  void promptBlocked;
+
+  // @ts-expect-error a Grok event name is not the name of the same event for another provider.
+  const devinName: "devin_upstream_error" = GROK_EVENTS.upstreamError;
+  void devinName;
+};
+void grokEventsKeepTheGrokPrefix;

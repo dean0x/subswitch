@@ -57,11 +57,12 @@ export const allowOnce = { kind: "allow_once", optionId: "yes" };
 export const rejectOnce = { kind: "reject_once", optionId: "no" };
 export const selected = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 
-export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew, peerErrorAt, hooks, models }: {
+export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew, peerErrorAt, silentAt, hooks, models }: {
   beforeNew?: readonly object[];
   profile?: AcpProfile<"sample_error">;
   afterNew?: readonly object[];
   peerErrorAt?: string;
+  silentAt?: string;
   hooks?: Partial<Pick<AcpClientDeps<"sample_error">, "admitPermission" | "onPermissionRejected" | "onFact" | "agentBudget">>;
   models?: readonly string[];
 } = {}) => {
@@ -85,6 +86,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
     const frame = object(JSON.parse(chunk.toString()));
     if (frame === undefined) return;
     sent.push(frame);
+    if (frame.method === silentAt && silentAt !== undefined) return;
     if (frame.method === peerErrorAt && peerErrorAt !== undefined) {
       send({ id: frame.id, error: { code: -32000, message: "Private sample detail.", data: { reason: "private-sample-reason" } } });
     } else if (frame.method === "initialize") {
@@ -92,7 +94,7 @@ export const fixture = (t: TestContext, { profile = sample, beforeNew, afterNew,
     } else if (frame.method === "session/new") {
       const result = { sessionId, models: models && { availableModels: models.map((modelId) => ({ modelId })) } };
       stdout.write([...(beforeNew ?? []), { id: frame.id, result }, ...(afterNew ?? [])].map(wire).join(""));
-    } else if (frame.method === "session/set_model") send({ id: frame.id, result: {} });
+    } else if (frame.method === "authenticate" || frame.method === "session/set_model") send({ id: frame.id, result: {} });
   });
   const acp = createAcpClient(child, profile, {
     bridgeName: server.name, clock: time.clock, tools: () => tools, onUpdate: (value) => updates.push(value),
