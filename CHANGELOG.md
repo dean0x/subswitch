@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `subswitch doctor --json` adds a `grok` row. Its `program` field reports `found`, `not_found`, `unknown` or `null` if the route is off. The check starts no program.
 - `subswitch models --json --schema-version 4` adds a Grok provider row. When the route is on, `families` has one row for `grok` and one for each of its three models.
 
+### Changed
+
+- `subswitch restart` no longer reports `already_current`. A successful restart always reports `done`.
+
 ### Removed
 
 - **BREAKING:** The route through the Cursor CLI. Composer goes away. The `providers.cursor` block has no effect, and Subswitch does not start the Cursor CLI.
@@ -33,10 +37,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - In `subswitch models --json --schema-version 4`, the `cursor` provider row has no `allowPaidModels` field. `families` has no Cursor rows, and `billing` no longer has the value `paid`.
   - In `subswitch doctor --json`, the `cursor` row now has `state: "removed"` and `enabled: false` instead of a sign-in result.
   - The old state folders stay on the disk: `cursor`, `cursor-config`, `cursor-cwd` and `cursor-usage` in `~/.cache/subswitch`, or in `subswitch` under `XDG_CACHE_HOME`. Stop the old relay first. You can delete them.
-
-### Changed
-
-- `subswitch restart` no longer reports `already_current`. A successful restart always reports `done`.
 
 ### Fixed
 
